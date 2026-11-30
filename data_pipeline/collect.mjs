@@ -115,10 +115,11 @@ async function one(job){
   const options={provider:providerFor(q.id,taskKey),role:'teacher',outputDir:join(target,'runs'),...(directSpillDir?{spillHostDir:directSpillDir}:{}),followups:bundle.followups??[],maxRequests:ex.maxRequests??96,timeoutMs:ex.timeoutMs??1800000,sandbox:'bubblewrap',thinkingLevel:profile.thinking,editMode:profile.editMode??'line',appendSystemPrompt:profile.appendSystemPrompt,promptSuffix:profile.promptSuffix??'',...(webTools?{webTools}:{}),...(profile.historyMode?{historyMode:profile.historyMode,epoch:{...(profile.epochBudgetTokens?{budgetTokens:profile.epochBudgetTokens}:{}),...(profile.epochKeepRecentPairs?{keepRecentPairs:profile.epochKeepRecentPairs}:{}),...(profile.epochMaxResultTokens?{maxResultTokens:profile.epochMaxResultTokens}:{})}}:{})};
   try{
    let result;
-   if(bundle.task.domain==='agent-orchestration'){
+   if(bundle.task.domain==='agent-orchestration'||bundle.task.domain==='security-audit-orchestration'){
     if(!ex.delegationModule)throw Error('Real delegation adapter required; simulator fallback is forbidden');
     const {runDelegatedTask}=await import(pathToFileURL(ex.delegationModule).href);const student=read(ex.studentConfig);
-    result=await runDelegatedTask(bundle.task,{...options,runtime:ex.runtime,teacherIdentity:{provider:profile.provider,id:profile.model},studentModel:student.modelId,studentEndpoint:student.baseUrl,childLimits:{concurrency:2,maxRequests:32,timeoutSeconds:900,maxTasks:6,sandbox:'bwrap',mount:'/srv/workspace'},immutableFiles:bundle.review?.immutableFiles});
+    const isSecAudit=bundle.task.domain==='security-audit-orchestration';
+    result=await runDelegatedTask(bundle.task,{...options,mode:isSecAudit?'security-audit':'delegation',exportWorkerTraces:isSecAudit,runtime:ex.runtime,teacherIdentity:{provider:profile.provider,id:profile.model},studentModel:student.modelId,studentEndpoint:student.baseUrl,childLimits:{concurrency:isSecAudit?8:2,maxRequests:isSecAudit?16:32,timeoutSeconds:900,maxTasks:isSecAudit?12:6,sandbox:'bwrap',mount:'/srv/workspace'},immutableFiles:bundle.review?.immutableFiles});
    }else if(ex.daggerModule){
     const {runDaggerTask}=await import(pathToFileURL(ex.daggerModule).href);
     const studentProvider=await getDaggerStudentProvider();

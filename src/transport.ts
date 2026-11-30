@@ -6,6 +6,7 @@ import { foldEpochRequest } from "./epoch.js";
 import { lightningFetch } from "./lightning.js";
 import { object } from "./tasks.js";
 import { foldWorklistRequest } from "./worklist.js";
+import { foldWorkingSetRequest } from "./working-set.js";
 
 function sanitizeRwkvPayload(payload: Record<string, unknown>): Record<string, unknown> {
   const raw = Array.isArray(payload.messages) ? (payload.messages as Record<string, any>[]) : undefined;
@@ -110,7 +111,12 @@ export function withRwkvTransport(
                   keepRecentPairs: config.worklistKeepRecentPairs,
                   foldTriggerTokens: config.worklistFoldTriggerTokens,
                 }).request
-              : sanitized;
+              : config?.historyMode === "working-set"
+                ? foldWorkingSetRequest(sanitized, {
+                    budgetTokens: config.workingSetBudgetTokens,
+                    docChars: config.workingSetDocChars,
+                  }).request
+                : sanitized;
         if (object(nextPayload) && Array.isArray(nextPayload.messages)) {
           onPayloadMessages?.(nextPayload.messages as Record<string, any>[]);
         }

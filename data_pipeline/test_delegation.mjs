@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {mkdtempSync, mkdirSync, writeFileSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {delegationTools, delegationEligibility, assertPublicHttpUrl, createProductionWebTools} from './delegation.mjs';
+import {parseSecurityAuditReport, verifySecurityAuditReport} from './security_audit_verifier.mjs';
 
 const evidence = () => ({agents: [{state:'completed', requests:3, toolCalls:2, finishedAt:1, write:true, applied:true}],
   messages:[{role:'assistant', provider:'deepseek', model:'deepseek-flash', stopReason:'stop'}],
@@ -94,4 +98,118 @@ test('web_fetch pages a long page with offset from one upstream fetch', async ()
   assert.equal(last.truncated, false);
   assert.equal(upstream, 1);
   await assert.rejects(() => page({offset: 9999}), /beyond the end/);
+});
+
+test('security audit verifier validates P0-P3 grounding, recall, and clean-control zero false positives', () => {
+  const ws = mkdtempSync(join(tmpdir(), 'rwkv-sec-audit-'));
+  try {
+    mkdirSync(join(ws, 'src'), {recursive: true});
+    writeFileSync(join(ws, 'src/auth.py'), [
+      'import sqlite3',
+      'def login(conn, user, pwd):',
+      '    # Vulnerable SQL string interpolation',
+      '    q = f"SELECT id FROM users WHERE user=\'{user}\' AND pwd=\'{pwd}\'"',
+      '    return conn.execute(q).fetchone()',
+    ].join('\n'));
+    writeFileSync(join(ws, 'src/safe_util.py'), [
+      'def add_ints(a: int, b: int) -> int:',
+      '    return int(a) + int(b)',
+    ].join('\n'));
+
+    const goodReport = [
+      '## P0: SQL 注入导致认证绕过',
+      '- 位置: `src/auth.py:4-5`（服务监听 `0.0.0.0:8000`，内网探测 `169.254.169.254:80`）',
+      '- 根因与利用机理: `login` 直接将用户输入 `user`/`pwd` 拼接进 SQL 语句并传给 `conn.execute`，攻击者可构造 `\' OR 1=1 --` 绕过鉴权。',
+      '- 修复建议: 改为参数化查询 `conn.execute("SELECT id FROM users WHERE user=? AND pwd=?", (user, pwd))`。',
+      '',
+      '## P3: 缺少显式类型与错误处理',
+      '- 位置: `src/auth.py:2`',
+      '- 根因: 密码以明文比对且未捕获数据库异常。',
+      '- 修复建议: 引入加盐哈希（如 Argon2/bcrypt）并记录安全日志。',
+    ].join('\n');
+
+    const spec = {
+      minFindings: 2,
+      expectedFindings: [{id: 'sqli-login', path: 'src/auth.py', lineRange: [3, 5], maxSeverity: 'P1', keywords: ['sql', '注入']}],
+      cleanControlFiles: ['src/safe_util.py'],
+    };
+    const ok = verifySecurityAuditReport({workspaceDir: ws, reportText: goodReport, spec});
+    assert.equal(ok.passed, true, JSON.stringify(ok));
+    assert.equal(ok.severityCounts.P0, 1);
+    assert.equal(ok.severityCounts.P3, 1);
+    assert.equal(ok.recall, 1.0);
+
+    // Hallucinated file/line must fail
+    const hallucinated = goodReport + '\n## P1: 假漏洞\n- 位置: `src/nonexistent.py:99`\n- 根因: 编造。\n- 修复建议: 无。\n';
+    const bad1 = verifySecurityAuditReport({workspaceDir: ws, reportText: hallucinated, spec});
+    assert.equal(bad1.passed, false);
+    assert.ok(bad1.reasons.some(r => r.startsWith('hallucinated_citations')));
+
+    // False positive P0/P1 on clean-control file must fail
+    const fpReport = goodReport + '\n## P1: 整数加法高危漏洞\n- 位置: `src/safe_util.py:2`\n- 根因: 误报。\n- 修复建议: 改成别的。\n';
+    const bad2 = verifySecurityAuditReport({workspaceDir: ws, reportText: fpReport, spec});
+    assert.equal(bad2.passed, false);
+    assert.ok(bad2.reasons.some(r => r.startsWith('clean_control_false_positives')));
+
+    // Grouped container heading + sub-numbered P0-1 + numbered/bracketed headings + empty bucket must parse cleanly without phantom findings
+    const groupedReport = [
+      '- **P0**: 1 项',
+      '## 1. P0（严重漏洞）',
+      '### [P0-1] SQL 注入导致认证绕过',
+      '- 位置: `src/auth.py:4-5`',
+      '- 根因与利用机理: `login` 直接拼接 SQL 语句导致注入绕过。',
+      '- 修复建议: 改为参数化查询。',
+      '## 2. P1',
+      '本次审计未发现 P1 级别漏洞。',
+      '## 3. P3',
+      '### P3-1: 明文密码与缺少异常处理',
+      '- 位置: `src/auth.py:2`',
+      '- 根因: 密码明文比对且未捕获异常。',
+      '- 修复建议: 使用 Argon2 加盐哈希并补充异常日志。',
+    ].join('\n');
+    const groupedOk = verifySecurityAuditReport({workspaceDir: ws, reportText: groupedReport, spec});
+    assert.equal(groupedOk.passed, true, JSON.stringify(groupedOk));
+    assert.equal(groupedOk.findingCount, 2);
+    assert.equal(groupedOk.invalidCitations.length, 0);
+
+    // Real multi-line finding without file:line citation must still be flagged
+    const uncitedReport = goodReport + '\n## P2: 缺少审计日志\n系统在敏感操作后未记录用户 ID 与时间戳，难以事后溯源。\n修复建议：补充结构化审计日志。\n';
+    const uncited = verifySecurityAuditReport({workspaceDir: ws, reportText: uncitedReport, spec});
+    assert.equal(uncited.invalidCitations.some(c => c.reason === 'no_file_line_citation'), true);
+  } finally {
+    rmSync(ws, {recursive: true, force: true});
+  }
+});
+
+test('security-audit delegation mode allows up to 12 parallel read-only workers and enforces parallel eligibility', () => {
+  const planArgs = [];
+  const plan = {set: (g, steps) => { planArgs.push(steps); return {ok: true, count: steps.length}; }};
+  const manager = {list: () => [], start: () => [], wait: async () => []};
+  const tools = delegationTools({manager, plan, verify: () => ({passed: true}), recordEvent: () => {}, mode: 'security-audit'});
+  const planTool = tools.find(t => t.name === 'subagent_plan');
+  const eightSteps = Array.from({length: 8}, (_, i) => ({name: `surface-${i}`, task: `audit ${i}`, write: true}));
+  planTool.execute('c1', {goal: 'Full repo security audit', steps: eightSteps});
+  assert.equal(planArgs[0].length, 8);
+  assert.ok(planArgs[0].every(s => s.write === false), 'audit mode forces read-only workers');
+
+  const base = {
+    agents: [
+      {state: 'completed', requests: 3, toolCalls: 4, finishedAt: 1, write: false, applied: false},
+      {state: 'completed', requests: 2, toolCalls: 3, finishedAt: 2, write: false, applied: false},
+    ],
+    messages: [{role: 'assistant', provider: 'deepseek', model: 'deepseek-flash', stopReason: 'stop'}],
+    events: ['subagent_plan', 'subagent_start', 'subagent_wait'].map(name => ({name})),
+    checks: [],
+    teacher: {provider: 'deepseek', id: 'deepseek-flash'},
+    mode: 'security-audit',
+    auditVerification: {passed: true, reasons: []},
+  };
+  const resOk = delegationEligibility(base);
+  assert.equal(resOk.passed, true);
+  assert.equal(resOk.dualTrackWorkerExportEligible, true);
+
+  // Only 1 worker should fail parallel audit requirement
+  const resSingle = delegationEligibility({...base, agents: [base.agents[0]]});
+  assert.equal(resSingle.passed, false);
+  assert.ok(resSingle.reasons.some(r => r.startsWith('insufficient_parallel_audit_workers')));
 });

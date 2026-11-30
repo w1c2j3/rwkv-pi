@@ -63,6 +63,7 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
       if (s.alphaFrequency !== undefined) wire.alpha_frequency = s.alphaFrequency;
       if (s.alphaDecay !== undefined) wire.alpha_decay = s.alphaDecay;
     }
+    if (config.stateId !== undefined) wire.state_id = config.stateId;
     for (const key of ["temperature", "top_p", "top_k", "alpha_presence", "alpha_frequency", "alpha_decay", "adapter_id", "adapter_version", "adapter_scale", "state_id"]) if (chat[key] !== undefined) wire[key] = chat[key];
     // OpenAI-style temperature zero means greedy; native Lightning requires > 0.
     if (wire.temperature === 0) { wire.temperature = 1; wire.top_k = 1; wire.top_p = 1; }

@@ -9,6 +9,7 @@ import { readConfig } from "./config.js";
 import { createRwkvModel } from "./provider.js";
 import { SubagentPlan } from "./subagent-plan.js";
 import { SubagentManager, type Subagent } from "./subagents.js";
+import type { RwkvInspectorStore } from "./rwkv-inspector.js";
 
 const WIDGET_KEY = "rwkv-subagent-hud";
 const STATUS_KEY = "rwkv-subagents";
@@ -177,7 +178,7 @@ const jsonResult = (value: unknown) => ({
   details: value,
 });
 
-export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string): void {
+export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, inspector?: RwkvInspectorStore): void {
   if (
     process.env.RWKV_IS_CHILD_SUBAGENT === "1" ||
     process.argv.some((arg) => /(?:^|[/\\])(subagent|orchestrator)-extension\.[jt]s$/.test(arg))
@@ -280,6 +281,15 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string): v
   }
 
   function refreshHud(ctx?: ExtensionContext) {
+    if (inspector) {
+      const dsLabel = enabled
+        ? `主规划: ${activeDsVariant === "reasoner" ? "deepseek-reasoner" : "deepseek-chat"} ⇄ 子执行: RWKV-7 7.2B (${rwkvConfig.modelId})`
+        : "";
+      inspector.syncSubagents(manager?.list() ?? [], {
+        modeLabel: dsLabel,
+        getDiff: manager ? (id) => manager!.diff(id, 6000) : undefined,
+      });
+    }
     const ui = (ctx ?? lastCtx)?.ui;
     if (!ui) return;
     if (!enabled) {

@@ -963,7 +963,7 @@ export interface HarborTrialRecord {
   model: string;
   promptVersion?: string;
   editMode?: EditMode;
-  historyMode: "full" | "epoch" | "worklist";
+  historyMode: "full" | "epoch" | "worklist" | "working-set";
   thinkingLevel: "high" | "off";
   status: HarborTrialStatus;
   reward: number;
@@ -987,7 +987,7 @@ export interface HarborSummary {
   concurrency: number;
   endpoints: string[];
   repetitions: number;
-  historyMode: "full" | "epoch" | "worklist";
+  historyMode: "full" | "epoch" | "worklist" | "working-set";
   thinkingLevel: "high" | "off";
   totals: {
     planned: number;
@@ -1025,7 +1025,7 @@ export interface HarborBenchmarkOptions {
   enableWebTools?: boolean;
   webTools?: ToolDefinition[];
   editMode?: EditMode;
-  historyMode?: "full" | "epoch" | "worklist";
+  historyMode?: "full" | "epoch" | "worklist" | "working-set";
   thinkingLevel?: "high" | "off";
   maxRequests?: number;
   maxAgentTimeoutSec?: number;
@@ -1164,7 +1164,7 @@ function buildSummary(
     concurrency: number;
     endpoints: string[];
     repetitions: number;
-    historyMode: "full" | "epoch" | "worklist";
+    historyMode: "full" | "epoch" | "worklist" | "working-set";
     thinkingLevel: "high" | "off";
   },
 ): HarborSummary {

@@ -23,6 +23,7 @@ data_pipeline/execution.py
 data_pipeline/outputs.md
 data_pipeline/products.py
 data_pipeline/profile.example.json
+data_pipeline/security_audit_verifier.mjs
 data_pipeline/test_collection.py
 data_pipeline/test_delegation.mjs
 data_pipeline/test_pipeline.py
@@ -111,6 +112,7 @@ src/project-participation.ts
 src/prompt.ts
 src/provenance.ts
 src/provider.ts
+src/rwkv-inspector.ts
 src/rwkv-subagent-command.ts
 src/sandbox.ts
 src/stall-detector.ts
@@ -128,6 +130,7 @@ src/tolerant-tools.ts
 src/tools.ts
 src/transport.ts
 src/web-tools.ts
+src/working-set.ts
 src/worklist.ts
 src/xml.ts
 tasks/smoke.jsonl
@@ -156,6 +159,7 @@ test/plugins.test.mjs
 test/profile.test.mjs
 test/project-participation.test.mjs
 test/recovery.test.mjs
+test/rwkv-inspector.test.mjs
 test/rwkv-subagent-command.test.mjs
 test/sandbox-search.test.mjs
 test/sandbox-mount.test.mjs
@@ -171,5 +175,6 @@ test/token-budget.test.mjs
 test/tolerant-tools.test.mjs
 test/tool-adapter.test.mjs
 test/web-tools.test.mjs
+test/working-set.test.mjs
 test/worklist.test.mjs
 tsconfig.json

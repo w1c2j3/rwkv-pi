@@ -31,14 +31,16 @@ export interface RwkvConfig {
   toolTolerance: boolean;
   /** line (default, Anchored Batch Line-Edit v2): 1-based numbered `read` (<=150 lines) + atomic anchored `edit(path, edits:[{start_line, end_line, start_text, new_text}])`; text: substring `edit(path, edits:[{oldText, newText}])`. */
   editMode: "line" | "text";
-  /** epoch (default): zero-tool-intrusion deterministic State Ledger folding at 9.6k; full: complete conversation history; worklist: Stateful Work List folding (`todo_plan` + `todo_update`). */
-  historyMode: "full" | "epoch" | "worklist";
+  /** epoch (default): zero-tool-intrusion deterministic State Ledger folding at 9.6k; full: complete conversation history; worklist: Stateful Work List folding (`todo_plan` + `todo_update`); working-set: structure-aware indexed retrieval + sandwich working set. */
+  historyMode: "full" | "epoch" | "worklist" | "working-set";
   epochBudgetTokens: number;
   epochKeepRecentPairs: number;
   epochMaxResultTokens: number;
   worklistBudgetTokens: number;
   worklistKeepRecentPairs: number;
   worklistFoldTriggerTokens: number;
+  workingSetBudgetTokens?: number;
+  workingSetDocChars?: number;
   sampling?: RwkvSamplingConfig;
   /** Sticky session affinity header (`X-RWKV-Session-Id`) for RWKV_Lightning_CUDA_router prefix caching. */
   sessionId?: string;
@@ -47,6 +49,8 @@ export interface RwkvConfig {
   adapterId?: string;
   adapterVersion?: string;
   adapterScale?: number;
+  /** Optional pre-uploaded Lightning initial state ID (`RWKV_STATE_ID`, from `/v1/state/upload`). */
+  stateId?: string;
 }
 
 /** Unsigned decimal integer from the environment, at least `min`. */
@@ -144,13 +148,15 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
   const editMode = env.RWKV_EDIT_MODE?.trim() || "line";
   if (!["line", "text"].includes(editMode)) throw new Error("RWKV_EDIT_MODE must be line or text.");
   const historyMode = env.RWKV_HISTORY_MODE?.trim() || "epoch";
-  if (!["full", "epoch", "worklist"].includes(historyMode)) throw new Error("RWKV_HISTORY_MODE must be full, epoch, or worklist.");
+  if (!["full", "epoch", "worklist", "working-set"].includes(historyMode)) throw new Error("RWKV_HISTORY_MODE must be full, epoch, worklist, or working-set.");
   const epochBudgetTokens = positiveInteger("RWKV_EPOCH_BUDGET_TOKENS", 9600);
   const epochKeepRecentPairs = envInteger(env, "RWKV_EPOCH_KEEP_RECENT_PAIRS", 2, 1);
   const epochMaxResultTokens = envInteger(env, "RWKV_EPOCH_MAX_RESULT_TOKENS", 2000, 0);
   const worklistBudgetTokens = positiveInteger("RWKV_WORKLIST_BUDGET_TOKENS", 9600);
   const worklistKeepRecentPairs = envInteger(env, "RWKV_WORKLIST_KEEP_RECENT_PAIRS", 2, 0);
   const worklistFoldTriggerTokens = envInteger(env, "RWKV_WORKLIST_FOLD_TRIGGER_TOKENS", 6144, 0);
+  const workingSetBudgetTokens = env.RWKV_WORKING_SET_BUDGET_TOKENS?.trim() ? positiveInteger("RWKV_WORKING_SET_BUDGET_TOKENS", 6000) : undefined;
+  const workingSetDocChars = env.RWKV_WORKING_SET_DOC_CHARS?.trim() ? positiveInteger("RWKV_WORKING_SET_DOC_CHARS", 2600) : undefined;
   if (maxTokens >= contextWindow) {
     throw new Error("RWKV_MAX_TOKENS must be smaller than RWKV_CONTEXT_WINDOW to leave room for the prompt.");
   }
@@ -165,6 +171,9 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
   if ((adapterVersion || adapterScale !== undefined) && !adapterId) throw new Error("RWKV_ADAPTER_ID is required for adapter version or scale.");
   if (adapterScale !== undefined && !Number.isFinite(adapterScale)) throw new Error("RWKV_ADAPTER_SCALE must be finite.");
   if (adapterId && backend !== "lightning") throw new Error("Adapter selection requires the Lightning backend.");
+  const stateId = env.RWKV_STATE_ID?.trim() || undefined;
+  if (stateId && /[\r\n\0]/.test(stateId)) throw new Error("RWKV_STATE_ID must not contain control characters.");
+  if (stateId && backend !== "lightning") throw new Error("RWKV_STATE_ID requires the Lightning backend.");
   return {
     backend: backend as RwkvConfig["backend"],
     baseUrl: url.toString().replace(/\/+$/, ""),
@@ -185,12 +194,15 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
     worklistBudgetTokens,
     worklistKeepRecentPairs,
     worklistFoldTriggerTokens,
+    ...(workingSetBudgetTokens !== undefined ? { workingSetBudgetTokens } : {}),
+    ...(workingSetDocChars !== undefined ? { workingSetDocChars } : {}),
     ...(sampling ? { sampling } : {}),
     ...(sessionId ? { sessionId } : {}),
     localTokenizer: localTokRaw === "1",
     ...(adapterId ? { adapterId } : {}),
     ...(adapterVersion ? { adapterVersion } : {}),
     ...(adapterScale !== undefined ? { adapterScale } : {}),
+    ...(stateId ? { stateId } : {}),
     toolFormat: toolFormat as RwkvConfig["toolFormat"],
     promptTemplate: promptTemplate as RwkvConfig["promptTemplate"],
   };

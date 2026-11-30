@@ -52,12 +52,21 @@ export type SubagentState = "queued" | "running" | "completed" | "failed" | "bud
 export interface SubagentSpec { task: string; name?: string; write?: boolean; maxRequests?: number; timeoutSeconds?: number }
 export interface FileChange { path: string; kind: "added" | "modified" | "deleted" }
 
+export interface SubagentToolTrace {
+  ts: number;
+  toolName: string;
+  argsPreview: string;
+  isError?: boolean;
+  durationMs?: number;
+}
+
 export interface Subagent {
   id: string; name: string; task: string; write: boolean; maxRequests: number; timeoutSeconds: number;
   state: SubagentState; dir: string; createdAt: number; startedAt?: number; finishedAt?: number;
   requests: number; toolCalls: number; toolErrors: number; lastTool?: string; answer?: string;
   stopReason?: string; error?: string; exitCode?: number | null; changes?: FileChange[]; applied?: boolean;
   work: WorkCounters; appliedFiles?: string[]; addedLines?: number; removedLines?: number;
+  recentTools?: SubagentToolTrace[];
 }
 
 // Version-control internals and interpreter caches are never reported or applied as changes.
@@ -254,8 +263,20 @@ export class SubagentManager {
           generationPending = false; countMessage(agent.work, event.message);
           agent.requests++; lastAssistant = event.message;
           if (agent.requests >= agent.maxRequests && event.message.stopReason === "toolUse") this.kill(agent, "budget", `Reached ${agent.maxRequests} model requests.`);
-        } else if (event.type === "tool_execution_start") { agent.toolCalls++; agent.work.toolCalls++; agent.lastTool = `${event.toolName} ${JSON.stringify(event.args ?? {}).slice(0, 160)}`; }
-        else if (event.type === "tool_execution_end" && event.isError) { agent.toolErrors++; agent.work.toolErrors++; }
+        } else if (event.type === "tool_execution_start") {
+          const argsPreview = JSON.stringify(event.args ?? {}).slice(0, 160);
+          agent.toolCalls++; agent.work.toolCalls++; agent.lastTool = `${event.toolName} ${argsPreview}`;
+          agent.recentTools ??= [];
+          agent.recentTools.push({ ts: Date.now(), toolName: String(event.toolName ?? ""), argsPreview });
+          if (agent.recentTools.length > 24) agent.recentTools.shift();
+        } else if (event.type === "tool_execution_end") {
+          if (event.isError) { agent.toolErrors++; agent.work.toolErrors++; }
+          const last = agent.recentTools?.[agent.recentTools.length - 1];
+          if (last && last.durationMs === undefined) {
+            last.isError = Boolean(event.isError);
+            last.durationMs = typeof event.durationMs === "number" ? event.durationMs : Math.max(0, Date.now() - last.ts);
+          }
+        }
         this.changed(agent);
       }
     });

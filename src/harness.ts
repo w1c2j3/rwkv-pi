@@ -16,6 +16,7 @@ import { materializeEnvironment } from "./environment.js";
 import { parseToolList, PI_TOOL_NAMES, type PiToolName } from "./tools.js";
 import type { RwkvConfig } from "./config.js";
 import { foldEpochRequest, type FoldOpenAIEpochOptions } from "./epoch.js";
+import { foldWorkingSetRequest } from "./working-set.js";
 import { budgetRwkvRequest, type TokenBudget } from "./token-budget.js";
 import { createLineModeTools, type EditMode, LineViewTracker } from "./line-edit.js";
 import { promptVersion } from "./prompt.js";
@@ -47,7 +48,7 @@ export interface RunRecord {
   toolTolerance?: "rwkv-tolerant-tools-v1";
   editMode?: EditMode;
   toolCallRecovery?: "pi-native-validation";
-  historyMode?: "full" | "epoch" | "worklist";
+  historyMode?: "full" | "epoch" | "worklist" | "working-set";
   appendSystemPrompt?: string;
   promptSuffix?: string;
   conversation?: { allTurnsCompleted: boolean; turns: { index: number; userPrompt: string; completed: boolean }[] };
@@ -84,7 +85,7 @@ export interface HarnessOptions {
   /** Optional explicit edit mode (`line` or `text`) overriding provider configuration. */
   editMode?: EditMode;
   /** Optional explicit history compaction mode for teacher/collector runs (student runs inherit from provider). */
-  historyMode?: "full" | "epoch" | "worklist";
+  historyMode?: "full" | "epoch" | "worklist" | "working-set";
   epoch?: FoldOpenAIEpochOptions;
   worklist?: FoldOpenAIWorklistOptions;
 }
@@ -155,7 +156,7 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
     ...(tolerant ? { toolTolerance: "rwkv-tolerant-tools-v1" as const } : {}),
     ...(effectiveEditMode === "line" || options.editMode !== undefined ? { editMode: effectiveEditMode } : {}),
     ...(rwkv.rwkvPiToolCallRecovery ? { toolCallRecovery: "pi-native-validation" as const } : {}),
-    ...(options.historyMode !== undefined || effectiveHistoryMode === "epoch" || effectiveHistoryMode === "worklist" ? { historyMode: effectiveHistoryMode } : {}),
+    ...(options.historyMode !== undefined || effectiveHistoryMode === "epoch" || effectiveHistoryMode === "worklist" || effectiveHistoryMode === "working-set" ? { historyMode: effectiveHistoryMode } : {}),
     ...(options.appendSystemPrompt !== undefined ? { appendSystemPrompt: options.appendSystemPrompt } : {}),
     ...(options.promptSuffix !== undefined ? { promptSuffix: options.promptSuffix } : {}),
     ...(options.inference ? { inference: options.inference } : {}),
@@ -236,6 +237,8 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
         request = foldEpochRequest(request, effectiveEpochConfig).request;
       } else if (effectiveHistoryMode === "worklist") {
         request = foldWorklistRequest(request, effectiveWorklistConfig).request;
+      } else if (effectiveHistoryMode === "working-set") {
+        request = foldWorkingSetRequest(request).request;
       }
     }
     let tokenBudget: TokenBudget | undefined;

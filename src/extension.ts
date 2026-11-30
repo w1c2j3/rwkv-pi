@@ -16,6 +16,7 @@ import { PI_TOOL_NAMES } from "./tools.js";
 import { createWebToolsController } from "./web-tools.js";
 import { createWorklistTools, isWorklistTool, PiWorklistState } from "./worklist.js";
 import { installRwkvSubagentCommand } from "./rwkv-subagent-command.js";
+import { installRwkvInspector } from "./rwkv-inspector.js";
 
 function selectsTool(name: string, argv: readonly string[] = process.argv, env: NodeJS.ProcessEnv = process.env): boolean {
   const idx = argv.findIndex((arg) => arg === "--tools" || arg === "-t");
@@ -42,6 +43,10 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
   const hostCwdPromptTag = `<cwd>\n${hostCwd.replace(/\\/g, "/")}\n</cwd>`;
   const sandboxCwdPromptTag = sandbox ? `<cwd>\n${sandbox.cwd}\n</cwd>` : "";
   let latestUserQuestion = "";
+  const inspector = installRwkvInspector(pi, config, {
+    hostCwd,
+    sandboxMode: useBwrap ? "bwrap" : "host",
+  });
 
   pi.registerProvider(createRwkvProvider(config, {
     onPayloadMessages: (msgs) => {
@@ -56,6 +61,7 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
         }
       }
       lineTracker?.syncWithActiveMessages(msgs);
+      inspector.recordPayloadMessages(msgs);
     },
   }));
 
@@ -174,10 +180,15 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
       const reason = (worklistMode ? repeatedWorklistSpin(messages, name) : undefined)
         ?? (config.identicalCallLimit > 0 ? repeatedIdenticalCall(messages, name, args, config.identicalCallLimit) : undefined)
         ?? (config.targetFailureLimit > 0 ? repeatedTargetFailure(messages, name, args, config.targetFailureLimit, config.editMode) : undefined);
-      return reason ? { block: true, reason } : undefined;
+      if (reason) {
+        const actor = ctx.model?.provider && ctx.model.provider !== "rwkv" ? ctx.model.provider : "rwkv";
+        inspector.recordBlockedTool(event.toolCallId, name, args, reason, actor);
+        return { block: true, reason };
+      }
+      return undefined;
     });
   }
-  installRwkvSubagentCommand(pi, hostCwd);
+  installRwkvSubagentCommand(pi, hostCwd, inspector);
 
   const tuiStateFile = process.env.RWKV_TUI_STATE_FILE?.trim();
   if (tuiStateFile) {
