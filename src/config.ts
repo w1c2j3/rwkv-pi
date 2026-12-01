@@ -31,16 +31,25 @@ export interface RwkvConfig {
   toolTolerance: boolean;
   /** line (default, Anchored Batch Line-Edit v2): 1-based numbered `read` (<=150 lines) + atomic anchored `edit(path, edits:[{start_line, end_line, start_text, new_text}])`; text: substring `edit(path, edits:[{oldText, newText}])`. */
   editMode: "line" | "text";
-  /** epoch (default): zero-tool-intrusion deterministic State Ledger folding at 9.6k; full: complete conversation history; worklist: Stateful Work List folding (`todo_plan` + `todo_update`); working-set: structure-aware indexed retrieval + sandwich working set. */
+  /** epoch (default): zero-tool-intrusion deterministic State Ledger folding at 12k; full: complete conversation history; worklist: Stateful Work List folding (`todo_plan` + `todo_update`); working-set: structure-aware indexed retrieval + sandwich working set. */
   historyMode: "full" | "epoch" | "worklist" | "working-set";
   epochBudgetTokens: number;
+  epochHardSlackTokens?: number;
+  epochBackboneMaxTokens?: number;
   epochKeepRecentPairs: number;
   epochMaxResultTokens: number;
+  epochPinnedReadTokens?: number;
   worklistBudgetTokens: number;
   worklistKeepRecentPairs: number;
   worklistFoldTriggerTokens: number;
   workingSetBudgetTokens?: number;
+  workingSetToolBudgetTokens?: number;
   workingSetDocChars?: number;
+  workingSetExternalizeTokens?: number;
+  lineReadLimit?: number;
+  maxLineReadLimit?: number;
+  maxLineReadChars?: number;
+  localRelocRadius?: number;
   sampling?: RwkvSamplingConfig;
   /** Sticky session affinity header (`X-RWKV-Session-Id`) for RWKV_Lightning_CUDA_router prefix caching. */
   sessionId?: string;
@@ -135,7 +144,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
   const promptTemplate = env.RWKV_PROMPT_TEMPLATE?.trim() || (toolFormat === "json" ? "json" : "xml");
   if (!["xml", "json", "g1"].includes(promptTemplate)) throw new Error("RWKV_PROMPT_TEMPLATE must be xml, json or g1.");
   if (backend === "lightning" && promptTemplate !== toolFormat) throw new Error("Lightning prompt template must match its tool format.");
-  const maxTokens = positiveInteger("RWKV_MAX_TOKENS", 8192);
+  const maxTokens = positiveInteger("RWKV_MAX_TOKENS", 16384);
   const repeatFailureLimit = envInteger(env, "RWKV_REPEAT_FAILURE_LIMIT", 3, 0);
   if (repeatFailureLimit === 1) throw new Error("RWKV_REPEAT_FAILURE_LIMIT must be 0 (disabled) or an integer >= 2.");
   const recoveryRaw = env.RWKV_TOOL_CALL_RECOVERY?.trim() || "1";
@@ -149,14 +158,23 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
   if (!["line", "text"].includes(editMode)) throw new Error("RWKV_EDIT_MODE must be line or text.");
   const historyMode = env.RWKV_HISTORY_MODE?.trim() || "epoch";
   if (!["full", "epoch", "worklist", "working-set"].includes(historyMode)) throw new Error("RWKV_HISTORY_MODE must be full, epoch, worklist, or working-set.");
-  const epochBudgetTokens = positiveInteger("RWKV_EPOCH_BUDGET_TOKENS", 9600);
+  const epochBudgetTokens = positiveInteger("RWKV_EPOCH_BUDGET_TOKENS", 12000);
+  const epochHardSlackTokens = env.RWKV_EPOCH_HARD_SLACK_TOKENS?.trim() ? envInteger(env, "RWKV_EPOCH_HARD_SLACK_TOKENS", 2800, 0) : undefined;
+  const epochBackboneMaxTokens = env.RWKV_EPOCH_BACKBONE_MAX_TOKENS?.trim() ? envInteger(env, "RWKV_EPOCH_BACKBONE_MAX_TOKENS", 4400, 0) : undefined;
   const epochKeepRecentPairs = envInteger(env, "RWKV_EPOCH_KEEP_RECENT_PAIRS", 2, 1);
-  const epochMaxResultTokens = envInteger(env, "RWKV_EPOCH_MAX_RESULT_TOKENS", 2000, 0);
-  const worklistBudgetTokens = positiveInteger("RWKV_WORKLIST_BUDGET_TOKENS", 9600);
+  const epochMaxResultTokens = envInteger(env, "RWKV_EPOCH_MAX_RESULT_TOKENS", 2400, 0);
+  const epochPinnedReadTokens = env.RWKV_EPOCH_PINNED_READ_TOKENS?.trim() ? envInteger(env, "RWKV_EPOCH_PINNED_READ_TOKENS", 2200, 0) : undefined;
+  const worklistBudgetTokens = positiveInteger("RWKV_WORKLIST_BUDGET_TOKENS", 12000);
   const worklistKeepRecentPairs = envInteger(env, "RWKV_WORKLIST_KEEP_RECENT_PAIRS", 2, 0);
   const worklistFoldTriggerTokens = envInteger(env, "RWKV_WORKLIST_FOLD_TRIGGER_TOKENS", 6144, 0);
-  const workingSetBudgetTokens = env.RWKV_WORKING_SET_BUDGET_TOKENS?.trim() ? positiveInteger("RWKV_WORKING_SET_BUDGET_TOKENS", 6000) : undefined;
-  const workingSetDocChars = env.RWKV_WORKING_SET_DOC_CHARS?.trim() ? positiveInteger("RWKV_WORKING_SET_DOC_CHARS", 2600) : undefined;
+  const workingSetBudgetTokens = env.RWKV_WORKING_SET_BUDGET_TOKENS?.trim() ? positiveInteger("RWKV_WORKING_SET_BUDGET_TOKENS", 3000) : undefined;
+  const workingSetToolBudgetTokens = env.RWKV_WORKING_SET_TOOL_BUDGET_TOKENS?.trim() ? positiveInteger("RWKV_WORKING_SET_TOOL_BUDGET_TOKENS", 12000) : undefined;
+  const workingSetDocChars = env.RWKV_WORKING_SET_DOC_CHARS?.trim() ? positiveInteger("RWKV_WORKING_SET_DOC_CHARS", 3200) : undefined;
+  const workingSetExternalizeTokens = env.RWKV_WORKING_SET_EXTERNALIZE_TOKENS?.trim() ? positiveInteger("RWKV_WORKING_SET_EXTERNALIZE_TOKENS", 1200) : undefined;
+  const lineReadLimit = env.RWKV_LINE_READ_LIMIT?.trim() ? positiveInteger("RWKV_LINE_READ_LIMIT", 150) : undefined;
+  const maxLineReadLimit = env.RWKV_MAX_LINE_READ_LIMIT?.trim() ? positiveInteger("RWKV_MAX_LINE_READ_LIMIT", 200) : undefined;
+  const maxLineReadChars = env.RWKV_MAX_LINE_READ_CHARS?.trim() ? positiveInteger("RWKV_MAX_LINE_READ_CHARS", 6000) : undefined;
+  const localRelocRadius = env.RWKV_LOCAL_RELOC_RADIUS?.trim() ? positiveInteger("RWKV_LOCAL_RELOC_RADIUS", 15) : undefined;
   if (maxTokens >= contextWindow) {
     throw new Error("RWKV_MAX_TOKENS must be smaller than RWKV_CONTEXT_WINDOW to leave room for the prompt.");
   }
@@ -189,13 +207,22 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
     editMode: editMode as RwkvConfig["editMode"],
     historyMode: historyMode as RwkvConfig["historyMode"],
     epochBudgetTokens,
+    ...(epochHardSlackTokens !== undefined ? { epochHardSlackTokens } : {}),
+    ...(epochBackboneMaxTokens !== undefined ? { epochBackboneMaxTokens } : {}),
     epochKeepRecentPairs,
     epochMaxResultTokens,
+    ...(epochPinnedReadTokens !== undefined ? { epochPinnedReadTokens } : {}),
     worklistBudgetTokens,
     worklistKeepRecentPairs,
     worklistFoldTriggerTokens,
     ...(workingSetBudgetTokens !== undefined ? { workingSetBudgetTokens } : {}),
+    ...(workingSetToolBudgetTokens !== undefined ? { workingSetToolBudgetTokens } : {}),
     ...(workingSetDocChars !== undefined ? { workingSetDocChars } : {}),
+    ...(workingSetExternalizeTokens !== undefined ? { workingSetExternalizeTokens } : {}),
+    ...(lineReadLimit !== undefined ? { lineReadLimit } : {}),
+    ...(maxLineReadLimit !== undefined ? { maxLineReadLimit } : {}),
+    ...(maxLineReadChars !== undefined ? { maxLineReadChars } : {}),
+    ...(localRelocRadius !== undefined ? { localRelocRadius } : {}),
     ...(sampling ? { sampling } : {}),
     ...(sessionId ? { sessionId } : {}),
     localTokenizer: localTokRaw === "1",

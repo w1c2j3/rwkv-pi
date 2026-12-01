@@ -32,14 +32,14 @@ function callPair(id, name, args, resultText, reasoning = "") {
   ];
 }
 
-test("epoch mode: defaults to 9600 watermark and preserves 100% untouched baseline parity below watermark", () => {
-  assert.equal(DEFAULT_EPOCH_BUDGET_TOKENS, 9600);
+test("epoch mode: defaults to 12000 watermark and preserves 100% untouched baseline parity below watermark", () => {
+  assert.equal(DEFAULT_EPOCH_BUDGET_TOKENS, 12000);
   const cfg = readConfig({ RWKV_HISTORY_MODE: "epoch" });
   assert.equal(cfg.historyMode, "epoch");
-  assert.equal(cfg.epochBudgetTokens, 9600);
+  assert.equal(cfg.epochBudgetTokens, 12000);
   assert.equal(cfg.epochKeepRecentPairs, 2);
-  assert.equal(cfg.epochMaxResultTokens, 2000);
-  assert.equal(cfg.worklistBudgetTokens, 9600);
+  assert.equal(cfg.epochMaxResultTokens, 2400);
+  assert.equal(cfg.worklistBudgetTokens, 12000);
   assert.equal(cfg.worklistFoldTriggerTokens, 6144);
 
   const req = {

@@ -940,9 +940,89 @@ const WRAPPERS: Record<string, (execute: Execute, cwd: string, fs: WorkspaceFs) 
 };
 export const TOLERANT_TOOL_NAMES = Object.keys(WRAPPERS);
 
+const PATH_TOOL_NAMES = new Set(["read", "write", "edit", "ls"]);
+const PATH_ALIASES = ["file_path", "filepath", "filePath", "filename", "file"] as const;
+
+const normalizeTextEditEntry = (raw: unknown): Record<string, unknown> | undefined => {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  if (r.start_line !== undefined || r.startLine !== undefined) return undefined;
+  const oldVal = typeof r.oldText === "string" ? r.oldText
+    : typeof r.old_string === "string" ? r.old_string
+    : typeof r.old_text === "string" ? r.old_text
+    : undefined;
+  const newVal = typeof r.newText === "string" ? r.newText
+    : typeof r.new_string === "string" ? r.new_string
+    : typeof r.new_text === "string" ? r.new_text
+    : undefined;
+  if (oldVal === undefined || newVal === undefined) return undefined;
+  return { oldText: oldVal, newText: newVal };
+};
+
+/**
+ * Normalizes common model-emitted tool argument aliases before Pi's JSON Schema validation:
+ * - `file_path` / `filepath` / `filePath` / `filename` / `file` -> `path` for read/write/edit/ls
+ * - `text` -> `content` (and stringifies non-string JSON `content`) for write
+ * - `start_line` / `end_line` -> `offset` / `limit` for read
+ * - `old_string` / `old_text` / `new_string` / `new_text` (or top-level `{oldText, newText}`) -> `edits: [{oldText, newText}]` for edit
+ */
+export function prepareTolerantArguments(toolName: string, input: unknown): unknown {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  const args: Record<string, unknown> = { ...(input as Record<string, unknown>) };
+  if (PATH_TOOL_NAMES.has(toolName) && (typeof args.path !== "string" || !args.path)) {
+    for (const alias of PATH_ALIASES) {
+      const val = args[alias];
+      if (typeof val === "string" && val) {
+        args.path = val;
+        delete args[alias];
+        break;
+      }
+    }
+  }
+  if (toolName === "write" && typeof args.content !== "string") {
+    if (typeof args.text === "string") {
+      args.content = args.text;
+      delete args.text;
+    } else if (args.content !== undefined && args.content !== null) {
+      args.content = JSON.stringify(args.content);
+    }
+  }
+  if (toolName === "read") {
+    if (args.offset === undefined && typeof args.start_line === "number" && Number.isFinite(args.start_line)) {
+      args.offset = Math.max(1, Math.trunc(args.start_line));
+      delete args.start_line;
+    }
+    if (args.limit === undefined && typeof args.end_line === "number" && Number.isFinite(args.end_line)) {
+      const off = typeof args.offset === "number" && Number.isFinite(args.offset) ? Math.max(1, Math.trunc(args.offset)) : 1;
+      args.limit = Math.max(1, Math.trunc(args.end_line) - off + 1);
+      delete args.end_line;
+    }
+  }
+  if (toolName === "edit") {
+    if (Array.isArray(args.edits)) {
+      args.edits = args.edits.map((item) => normalizeTextEditEntry(item) ?? item);
+    } else {
+      const single = normalizeTextEditEntry(args);
+      if (single) {
+        args.edits = [single];
+        for (const k of ["oldText", "old_string", "old_text", "newText", "new_string", "new_text"]) delete args[k];
+      }
+    }
+  }
+  return args;
+}
+
 /** pi's definition with recall-tolerant execution; every model-visible field is kept as it is. */
 export function withTolerance<T extends ToolDefinition<any, any, any>>(definition: T, cwd: string, fs: WorkspaceFs = hostFs): T {
   const wrap = WRAPPERS[definition.name];
   if (!wrap) return definition;
-  return { ...definition, execute: wrap((definition.execute as Execute).bind(definition), cwd, fs) as T["execute"] };
+  const innerPrepare = definition.prepareArguments;
+  return {
+    ...definition,
+    prepareArguments: (input: unknown) => {
+      const prepared = prepareTolerantArguments(definition.name, input);
+      return innerPrepare ? innerPrepare(prepared) : (prepared as any);
+    },
+    execute: wrap((definition.execute as Execute).bind(definition), cwd, fs) as T["execute"],
+  };
 }

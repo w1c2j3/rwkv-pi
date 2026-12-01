@@ -71,7 +71,14 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
     );
     const rawTools = sandbox.tools(selectedPi);
     const wrapped = config.editMode === "line"
-      ? createLineModeTools(rawTools, sandbox.cwd, sandbox.fs, { tolerance: config.toolTolerance, tracker: lineTracker })
+      ? createLineModeTools(rawTools, sandbox.cwd, sandbox.fs, {
+          tolerance: config.toolTolerance,
+          tracker: lineTracker,
+          lineReadLimit: config.lineReadLimit,
+          maxLineReadLimit: config.maxLineReadLimit,
+          maxLineReadChars: config.maxLineReadChars,
+          localRelocRadius: config.localRelocRadius,
+        })
       : config.toolTolerance
         ? rawTools.map((def) => withTolerance(def, sandbox.cwd, sandbox.fs))
         : rawTools;
@@ -124,7 +131,14 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
       ...(selectsTool("ls") ? [createLsToolDefinition(hostCwd)] : []),
     ];
     if (config.editMode === "line") {
-      for (const definition of createLineModeTools(definitions, hostCwd, hostFs, { tolerance: config.toolTolerance, tracker: lineTracker })) {
+      for (const definition of createLineModeTools(definitions, hostCwd, hostFs, {
+        tolerance: config.toolTolerance,
+        tracker: lineTracker,
+        lineReadLimit: config.lineReadLimit,
+        maxLineReadLimit: config.maxLineReadLimit,
+        maxLineReadChars: config.maxLineReadChars,
+        localRelocRadius: config.localRelocRadius,
+      })) {
         pi.registerTool(definition as never);
       }
     } else if (config.toolTolerance) {

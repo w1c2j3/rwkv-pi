@@ -42,16 +42,16 @@ export const WORKLIST_CHECKPOINT_NUDGE =
 export const WORKLIST_INIT_NUDGE =
   "Context budget reached while exploring this task. If multi-step work remains, call `todo_plan` to list the remaining steps (then checkpoint verified paths and findings with `todo_update`); if only 1-2 quick steps or the final answer remain, finish directly without `todo_plan`.";
 
-export const DEFAULT_WORKLIST_BUDGET_TOKENS = 9600;
-export const DEFAULT_WORKLIST_HARD_SLACK_TOKENS = 2400;
-export const DEFAULT_BACKBONE_MAX_TOKENS = 3600;
+export const DEFAULT_WORKLIST_BUDGET_TOKENS = 12000;
+export const DEFAULT_WORKLIST_HARD_SLACK_TOKENS = 2800;
+export const DEFAULT_BACKBONE_MAX_TOKENS = 4400;
 export const DEFAULT_KEEP_RECENT_PAIRS = 2;
 export const DEFAULT_FOLD_TRIGGER_TOKENS = 6144;
-export const DEFAULT_WORKLIST_MAX_RESULT_TOKENS = 2000;
+export const DEFAULT_WORKLIST_MAX_RESULT_TOKENS = 2400;
 export const MAX_WORKLIST_NOTE_CHARS = 600;
 
 const MAX_SECOND_RECENT_PAIR_TOKENS = 2200;
-const MAX_PINNED_UNEDITED_READ_TOKENS = 1800;
+const MAX_PINNED_UNEDITED_READ_TOKENS = 2200;
 const MAX_PRIOR_TURN_FALLBACK_RESULT_CHARS = 1600;
 const INIT_NUDGE_COOLDOWN_STEPS = 4;
 const CHECKPOINT_NUDGE_COOLDOWN_STEPS = 3;

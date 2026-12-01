@@ -70,7 +70,7 @@ test("streams RWKV reasoning and maps thinking off to Fake Think without overrid
     assert.equal(request.body.messages[0].role, "system");
     assert.equal(request.body.stream, true);
     assert.deepEqual(request.body.chat_template_kwargs, { fake_cot_mode: index === 1, thinking: index === 0, bos_token: "" });
-    assert.equal(request.body.max_tokens, 8192);
+    assert.equal(request.body.max_tokens, 16384);
     for (const key of ["store", "reasoning_effort", "temperature", "top_p", "top_k", "presence_penalty", "frequency_penalty", "penalty_decay"]) {
       assert.equal(request.body[key], undefined, `${key} should be left to irwkv`);
     }

@@ -190,7 +190,7 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
   const rawTools = sandbox?.tools(piTools) ?? hostTools(cwd, piTools);
   const wsFs = sandbox?.fs ?? hostFs;
   const baseCustomTools = effectiveEditMode === "line"
-    ? createLineModeTools(rawTools, agentCwd, wsFs, { tolerance: tolerant, tracker: lineTracker })
+    ? createLineModeTools(rawTools, agentCwd, wsFs, { tolerance: tolerant, tracker: lineTracker, ...rwkv.rwkvPiLineConfig })
     : (tolerant ? tolerantTools(rawTools, agentCwd, wsFs) : rawTools);
   const customTools = [...baseCustomTools, ...extraWebTools, ...(worklistState ? createWorklistTools(worklistState) : [])];
   const orderedPiTools = piTools.length ? parseToolList(piTools) : [];

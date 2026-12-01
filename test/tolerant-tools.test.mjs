@@ -7,7 +7,7 @@ import { createEditToolDefinition, createLsToolDefinition, createReadToolDefinit
 import { runTask } from "../dist/harness.js";
 import { repeatedTargetFailure, TARGET_GUARD_PREFIX } from "../dist/loop-guard.js";
 import { createRwkvProvider, readConfig } from "../dist/provider.js";
-import { collapseRepeats, findRegion, hostFs, introducedEditSyntaxError, overwriteSummary, reindent, withTolerance } from "../dist/tolerant-tools.js";
+import { collapseRepeats, findRegion, hostFs, introducedEditSyntaxError, overwriteSummary, prepareTolerantArguments, reindent, withTolerance } from "../dist/tolerant-tools.js";
 import { mockServer, toolCall } from "./helpers/mock-server.mjs";
 
 async function workspace(t, files) {
@@ -27,11 +27,13 @@ test("wrapped tools keep every model-visible field of pi's definitions", () => {
   for (const make of [createReadToolDefinition, createEditToolDefinition, createWriteToolDefinition, createLsToolDefinition]) {
     const original = make("/workspace");
     const wrapped = withTolerance(original, "/workspace", hostFs);
-    for (const key of ["name", "label", "description", "parameters", "promptSnippet", "promptGuidelines", "prepareArguments"]) {
+    for (const key of ["name", "label", "description", "parameters", "promptSnippet", "promptGuidelines"]) {
       assert.deepEqual(wrapped[key], original[key], `${original.name}.${key}`);
     }
     assert.notEqual(wrapped.execute, original.execute);
   }
+  const write = withTolerance(createWriteToolDefinition("/workspace"), "/workspace", hostFs);
+  assert.deepEqual(write.prepareArguments({ file_path: "/app/result.json", content: "[]" }), { path: "/app/result.json", content: "[]" });
 });
 
 test("exact edits behave exactly as pi's edit plus compact post-edit micro-window", async (t) => {
@@ -303,4 +305,19 @@ test("copied line-number prefixes are stripped safely without touching real numb
   const resSingle = await edit(cwdSingle, "index.py", "        hits[doc] = hits.get(doc, 0) + 2", "        hits[doc] = hits.get(doc, 0) + 10");
   assert.match(text(resSingle), /as the closest match \(\d+% similar\)/);
   assert.match(await readFile(join(cwdSingle, "index.py"), "utf8"), /hits\.get\(doc, 0\) \+ 10/);
+});
+
+test("prepareTolerantArguments normalizes old_string/new_string and top-level text edits cleanly", () => {
+  assert.deepEqual(
+    prepareTolerantArguments("edit", { file_path: "a.py", old_string: "x = 1", new_string: "x = 2" }),
+    { path: "a.py", edits: [{ oldText: "x = 1", newText: "x = 2" }] },
+  );
+  assert.deepEqual(
+    prepareTolerantArguments("edit", { path: "b.ts", edits: [{ old_text: "foo()", new_text: "bar()" }] }),
+    { path: "b.ts", edits: [{ oldText: "foo()", newText: "bar()" }] },
+  );
+  assert.deepEqual(
+    prepareTolerantArguments("edit", { path: "c.ts", edits: [{ start_line: 1, end_line: 1, start_text: "x", new_text: "y" }] }),
+    { path: "c.ts", edits: [{ start_line: 1, end_line: 1, start_text: "x", new_text: "y" }] },
+  );
 });

@@ -26,6 +26,7 @@ import { Type } from "typebox";
 import {
   hostFs,
   introducedEditSyntaxError,
+  prepareTolerantArguments,
   reindent,
   repairPath,
   resolveIn,
@@ -176,6 +177,7 @@ export function renderNumberedWindow(
   fromLine: number,
   toLine: number,
   truncatedByChars = false,
+  maxChars = MAX_LINE_READ_CHARS,
 ): { text: string; firstShown: number; lastShown: number } {
   if (lines.length === 0) {
     return { text: `=== ${displayPath} (empty file, 0 lines) ===`, firstShown: 0, lastShown: 0 };
@@ -187,7 +189,7 @@ export function renderNumberedWindow(
   let actualLast = first - 1;
   for (let n = first; n <= targetLast; n++) {
     const rendered = `${n}: ${lines[n - 1]!}`;
-    if (truncatedByChars && actualLast >= first && chars + rendered.length + 1 > MAX_LINE_READ_CHARS) {
+    if (truncatedByChars && actualLast >= first && chars + rendered.length + 1 > maxChars) {
       break;
     }
     bodyLines.push(rendered);
@@ -254,6 +256,7 @@ export interface AppliedBatchLineEdit {
 export interface ApplyLineEditsOptions {
   /** Allow ±15 local and whole-file unique `start_text` self-healing + indent alignment (default true). */
   readonly selfHeal?: boolean;
+  readonly localRelocRadius?: number;
 }
 
 function refineEndLineWithEndText(
@@ -296,6 +299,7 @@ function resolveSingleHunk(
   index: number,
   totalHunks: number,
   allowSelfHeal: boolean,
+  localRelocRadius = LOCAL_RELOC_RADIUS,
 ): ResolvedLineEdit | { error: string } {
   const label = totalHunks === 1 ? "edit" : `edits[${index}]`;
   const { startLine: start, endLine: end } = edit;
@@ -354,9 +358,9 @@ function resolveSingleHunk(
       }
       anchorVerified = true;
     } else if (allowSelfHeal) {
-      // Tier 2: Local ±15-line unique self-healing relocation (absorbs RWKV ±1..5 function-header offset).
-      const lo = Math.max(1, anchorTargetLine - LOCAL_RELOC_RADIUS);
-      const hi = Math.min(total, anchorTargetLine + LOCAL_RELOC_RADIUS);
+      // Tier 2: Local ±N-line unique self-healing relocation (absorbs RWKV ±1..5 function-header offset).
+      const lo = Math.max(1, anchorTargetLine - localRelocRadius);
+      const hi = Math.min(total, anchorTargetLine + localRelocRadius);
       const localHits: { ln: number; endLn: number; score: number; dist: number }[] = [];
       for (let ln = lo; ln <= hi; ln++) {
         const sc = lineAnchorScore(rawAnchor, before[ln - 1]!);
@@ -544,11 +548,12 @@ export function applyAnchoredLineEdits(
     return { error: `edit requires at least one entry in edits[] for ${displayPath}.` };
   }
   const allowSelfHeal = options.selfHeal !== false;
+  const localRelocRadius = options.localRelocRadius ?? LOCAL_RELOC_RADIUS;
   const { eol, trailingNewline, lines: before } = splitFileLines(rawText);
   const resolved: ResolvedLineEdit[] = [];
 
   for (let i = 0; i < edits.length; i++) {
-    const r = resolveSingleHunk(before, displayPath, edits[i]!, i, edits.length, allowSelfHeal);
+    const r = resolveSingleHunk(before, displayPath, edits[i]!, i, edits.length, allowSelfHeal, localRelocRadius);
     if ("error" in r) return r;
     resolved.push(r);
   }
@@ -1163,12 +1168,9 @@ function normalizeSingleHunkObject(raw: any): Record<string, unknown> | undefine
  * JSON-stringified `edits`, single-object `edits`, and camelCase aliases into canonical `{path, edits[]}`.
  */
 export function prepareLineEditArguments(input: unknown): unknown {
-  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
-  const args = { ...(input as Record<string, unknown>) };
-  if (typeof args.path !== "string" && typeof args.file_path === "string") {
-    args.path = args.file_path;
-    delete args.file_path;
-  }
+  const prepared = prepareTolerantArguments("edit", input);
+  if (!prepared || typeof prepared !== "object" || Array.isArray(prepared)) return prepared;
+  const args = { ...(prepared as Record<string, unknown>) };
 
   let editsList: unknown[] | undefined;
   if (typeof args.edits === "string") {
@@ -1235,6 +1237,10 @@ const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bm
 export interface CreateLineModeToolsOptions {
   readonly tolerance?: boolean;
   readonly tracker?: LineViewTracker;
+  readonly lineReadLimit?: number;
+  readonly maxLineReadLimit?: number;
+  readonly maxLineReadChars?: number;
+  readonly localRelocRadius?: number;
 }
 
 /**
@@ -1250,18 +1256,34 @@ export function createLineModeTools(
 ): ToolDefinition<any, any, any>[] {
   const tolerance = options.tolerance !== false;
   const tracker = options.tracker ?? new LineViewTracker();
+  const maxReadLimit = Math.max(1, Math.trunc(options.maxLineReadLimit ?? MAX_LINE_READ_LIMIT));
+  const defaultReadLimit = Math.min(maxReadLimit, Math.max(1, Math.trunc(options.lineReadLimit ?? DEFAULT_LINE_READ_LIMIT)));
+  const maxReadChars = Math.max(500, Math.trunc(options.maxLineReadChars ?? MAX_LINE_READ_CHARS));
+  const localRelocRadius = Math.max(1, Math.trunc(options.localRelocRadius ?? LOCAL_RELOC_RADIUS));
+  const isCustomReadWindow = defaultReadLimit !== DEFAULT_LINE_READ_LIMIT || maxReadLimit !== MAX_LINE_READ_LIMIT;
+  const readDescription = isCustomReadWindow
+    ? `Read a UTF-8 text file (or image) in the workspace with 1-based line numbers (\`1: ...\`). Default limit is ${defaultReadLimit} lines (max ${maxReadLimit}); use offset and limit to inspect specific sections before editing.`
+    : LINE_READ_DESCRIPTION;
+  const readParameters = isCustomReadWindow
+    ? Type.Object({
+        path: Type.String({ description: "Path to the file to read (relative or absolute)" }),
+        offset: Type.Optional(Type.Number({ description: "Line number to start reading from (1-indexed)" })),
+        limit: Type.Optional(Type.Number({ description: `Maximum number of lines to read (default ${defaultReadLimit}, max ${maxReadLimit})` })),
+      })
+    : LINE_READ_PARAMETERS;
 
   return rawTools.map((tool) => {
     if (tool.name === "read") {
       const fallbackExec = tool.execute.bind(tool) as (...a: any[]) => Promise<any>;
       return {
         ...tool,
-        description: LINE_READ_DESCRIPTION,
+        description: readDescription,
         promptSnippet: "Read file contents with 1-based line numbers",
         promptGuidelines: [
-          `Use read to inspect files with 1-based line numbers (default ${DEFAULT_LINE_READ_LIMIT} lines, max ${MAX_LINE_READ_LIMIT}) before calling edit.`,
+          `Use read to inspect files with 1-based line numbers (default ${defaultReadLimit} lines, max ${maxReadLimit}) before calling edit.`,
         ],
-        parameters: LINE_READ_PARAMETERS,
+        parameters: readParameters,
+        prepareArguments: tolerance ? (input: unknown) => prepareTolerantArguments("read", input) : tool.prepareArguments,
         async execute(id: string, args: any, signal?: AbortSignal, onUpdate?: unknown, ctx?: any) {
           const cwd = ctx?.cwd || baseCwd;
           const rawPath = String(args?.path ?? (tolerance ? args?.file_path : "") ?? "").trim();
@@ -1278,17 +1300,17 @@ export function createLineModeTools(
 
           const rawOffset = args?.offset ?? (tolerance ? args?.start_line : undefined);
           const offset = typeof rawOffset === "number" && Number.isFinite(rawOffset) ? Math.max(1, Math.trunc(rawOffset)) : 1;
-          let limit = DEFAULT_LINE_READ_LIMIT;
+          let limit = defaultReadLimit;
           if (typeof args?.limit === "number" && Number.isFinite(args.limit)) {
-            limit = Math.min(MAX_LINE_READ_LIMIT, Math.max(1, Math.trunc(args.limit)));
+            limit = Math.min(maxReadLimit, Math.max(1, Math.trunc(args.limit)));
           } else if (tolerance && typeof args?.end_line === "number" && Number.isFinite(args.end_line)) {
-            limit = Math.min(MAX_LINE_READ_LIMIT, Math.max(1, Math.trunc(args.end_line) - offset + 1));
+            limit = Math.min(maxReadLimit, Math.max(1, Math.trunc(args.end_line) - offset + 1));
           }
 
           if (lines.length > 0 && offset > lines.length) {
             throw new Error(`offset ${offset} is past the end of ${displayPath} (${plural(lines.length)} total). Use offset=1 to read from the beginning.`);
           }
-          const win = renderNumberedWindow(displayPath, lines, offset, offset + limit - 1, true);
+          const win = renderNumberedWindow(displayPath, lines, offset, offset + limit - 1, true, maxReadChars);
           tracker.recordRead(absPath, displayPath, fileSha, win.firstShown, win.lastShown, lines.length);
           const fullOut = note ? `${note}\n${win.text}` : win.text;
           return {
@@ -1346,7 +1368,7 @@ export function createLineModeTools(
           const beforeSha = sha256(beforeRaw);
           const { lines: beforeLines } = splitFileLines(beforeRaw);
 
-          const applied = applyAnchoredLineEdits(beforeRaw, displayPath, editInputs, { selfHeal: tolerance });
+          const applied = applyAnchoredLineEdits(beforeRaw, displayPath, editInputs, { selfHeal: tolerance, localRelocRadius });
           if ("error" in applied) {
             // If file wasn't read yet and anchor failed, give the even clearer read-first hint if no window was shown.
             if (tolerance && !applied.error.includes("=== ")) {

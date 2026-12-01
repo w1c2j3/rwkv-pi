@@ -44,6 +44,16 @@ export function callStart(text: string, partial = false): number | undefined {
 export function parseCalls(source: string, tools: any[], choice: any = "auto", recover = false) {
   if (Buffer.byteLength(source) > 1024 * 1024) throw new Error("XML calls exceed 1 MiB.");
   const allowed = new Map(tools.map(t => [t.function.name, t.function.parameters]));
+  const allowedLower = new Map<string, string>();
+  for (const name of allowed.keys()) {
+    const lower = name.toLowerCase();
+    allowedLower.set(lower, allowedLower.has(lower) ? "" : name);
+  }
+  const resolveRecoverName = (rawName: string): string => {
+    if (allowed.has(rawName)) return rawName;
+    const mapped = allowedLower.get(rawName.toLowerCase());
+    return mapped || rawName;
+  };
   const calls: any[] = [];
   const push = (name: string, args: string) => {
     if (choice === "none") throw new Error("Tool is not allowed.");
@@ -83,7 +93,7 @@ export function parseCalls(source: string, tools: any[], choice: any = "auto", r
       if (!head) throw new Error("Invalid JSON in XML tool call.");
       let raw = frame.slice(head[0].length).trim();
       if (raw.endsWith("}")) raw = raw.slice(0, -1).trimEnd(); // the envelope object's own brace
-      push(JSON.parse(`"${head[1]}"`), raw);
+      push(resolveRecoverName(JSON.parse(`"${head[1]}"`)), raw);
       continue;
     }
     const batch = opening === "<tool_calls>" ? value : [value];
@@ -95,7 +105,7 @@ export function parseCalls(source: string, tools: any[], choice: any = "auto", r
       }
       if (recover) {
         if (!f || typeof f !== "object" || typeof f.name !== "string" || !f.name) throw new Error("Tool is not allowed.");
-        push(f.name, typeof f.arguments === "string" ? f.arguments : JSON.stringify(f.arguments ?? {}));
+        push(resolveRecoverName(f.name), typeof f.arguments === "string" ? f.arguments : JSON.stringify(f.arguments ?? {}));
         continue;
       }
       if (!f || Object.keys(f).sort().join() !== "arguments,name" || !allowed.has(f.name) || choice === "none") throw new Error("Tool is not allowed.");

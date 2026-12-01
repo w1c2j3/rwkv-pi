@@ -12,7 +12,7 @@
  *      - Pure reading / multi-turn Q&A: renders a bounded `[KV Memory Table]` prefix + neutral
  *        `=== <docLabel> (lines X-Y of Z) ===` numbered windows paged in via BM25 over raw pages
  *        and KV entries (±1 neighbor merge + 2-hop entity links) inside `sandwich` goal framing.
- *      - Active coding / tool turns: preserves `epoch.ts`'s 9.6k `[State Ledger]`, frozen prefix,
+ *      - Active coding / tool turns: preserves `epoch.ts`'s 12k `[State Ledger]`, frozen prefix,
  *        and pinned numbered `read`, while upgrading oversized non-numbered tool outputs cleanly.
  */
 import { foldEpochRequest } from "./epoch.js";
@@ -21,11 +21,11 @@ import { object } from "./tasks.js";
 import { estimateRwkvTokens } from "./worklist.js";
 
 export const DEFAULT_WORKING_SET_BUDGET_TOKENS = 3000;
-export const DEFAULT_WORKING_SET_TOOL_BUDGET_TOKENS = 9600;
+export const DEFAULT_WORKING_SET_TOOL_BUDGET_TOKENS = 12000;
 export const DEFAULT_WORKING_SET_DOC_CHARS = 3200;
 export const DEFAULT_WORKING_SET_EXTERNALIZE_TOKENS = 1200;
 export const DEFAULT_WORKING_SET_KEEP_RECENT_PAIRS = 2;
-export const DEFAULT_WORKING_SET_MAX_RESULT_TOKENS = 2000;
+export const DEFAULT_WORKING_SET_MAX_RESULT_TOKENS = 2400;
 
 const DEFAULT_PAGE_TARGET_CHARS = 1300;
 const MAX_KV_TABLE_ENTRIES = 28;

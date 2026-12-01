@@ -8,6 +8,11 @@ import { object } from "./tasks.js";
 import { foldWorklistRequest } from "./worklist.js";
 import { foldWorkingSetRequest } from "./working-set.js";
 
+function isToolErrorObservation(trimmed: string): boolean {
+  return /^(?:Error:|RWKV_|Tool .* (?:not found|failed)|Validation failed for tool|Invalid arguments for tool|Could not find the edit|Your edit in .* was NOT applied|No edit needed|ENOENT:|invalid |unknown )/i.test(trimmed)
+    || /Command exited with code [1-9]\d*/i.test(trimmed);
+}
+
 function sanitizeRwkvPayload(payload: Record<string, unknown>): Record<string, unknown> {
   const raw = Array.isArray(payload.messages) ? (payload.messages as Record<string, any>[]) : undefined;
   if (!raw || raw.length < 2) return payload;
@@ -47,12 +52,17 @@ function sanitizeRwkvPayload(payload: Record<string, unknown>): Record<string, u
       markStreak(idx, 3);
       return msg;
     }
+    // Clear the failed turn's `<think>` right away so RWKV-7 does not clone the same broken plan/command next turn.
+    const failedObs = isToolErrorObservation(trimmed);
+    if (failedObs) {
+      markStreak(idx, 1);
+    }
     // Also clear cloned `<think>` after 2 consecutive identical tool-call observations so Request #3 gets a clean recovery shot.
     if (idx >= 3 && raw[idx - 1]?.role === "assistant" && raw[idx - 2]?.role === "tool" && raw[idx - 3]?.role === "assistant") {
       const prevContent = typeof raw[idx - 2]!.content === "string" ? raw[idx - 2]!.content.trim() : "";
       const c1 = JSON.stringify((raw[idx - 1]!.tool_calls ?? []).map((c: any) => [c?.function?.name, c?.function?.arguments]));
       const c0 = JSON.stringify((raw[idx - 3]!.tool_calls ?? []).map((c: any) => [c?.function?.name, c?.function?.arguments]));
-      if (c1 !== "[]" && c1 === c0 && trimmed && trimmed === prevContent) {
+      if (c1 !== "[]" && c1 === c0 && trimmed && (trimmed === prevContent || failedObs)) {
         markStreak(idx, 2);
       }
     }
@@ -102,8 +112,11 @@ export function withRwkvTransport(
           : config?.historyMode === "epoch"
             ? foldEpochRequest(sanitized, {
                 budgetTokens: config.epochBudgetTokens,
+                ...(config.epochHardSlackTokens !== undefined ? { hardCapTokens: config.epochBudgetTokens + config.epochHardSlackTokens } : {}),
+                ...(config.epochBackboneMaxTokens !== undefined ? { backboneMaxTokens: config.epochBackboneMaxTokens } : {}),
                 keepRecentPairs: config.epochKeepRecentPairs,
                 maxResultTokens: config.epochMaxResultTokens,
+                ...(config.epochPinnedReadTokens !== undefined ? { maxPinnedReadTokens: config.epochPinnedReadTokens } : {}),
               }).request
             : config?.historyMode === "worklist"
               ? foldWorklistRequest(sanitized, {
@@ -114,7 +127,11 @@ export function withRwkvTransport(
               : config?.historyMode === "working-set"
                 ? foldWorkingSetRequest(sanitized, {
                     budgetTokens: config.workingSetBudgetTokens,
+                    ...(config.workingSetToolBudgetTokens !== undefined ? { toolBudgetTokens: config.workingSetToolBudgetTokens } : {}),
                     docChars: config.workingSetDocChars,
+                    ...(config.workingSetExternalizeTokens !== undefined ? { externalizeTokens: config.workingSetExternalizeTokens } : {}),
+                    keepRecentPairs: config.epochKeepRecentPairs,
+                    maxResultTokens: config.epochMaxResultTokens,
                   }).request
                 : sanitized;
         if (object(nextPayload) && Array.isArray(nextPayload.messages)) {

@@ -1,13 +1,13 @@
 import { object } from "./tasks.js";
 import { estimateRwkvTokens } from "./worklist.js";
 
-export const DEFAULT_EPOCH_BUDGET_TOKENS = 9600;
-export const DEFAULT_EPOCH_HARD_SLACK_TOKENS = 2400;
-export const DEFAULT_EPOCH_BACKBONE_MAX_TOKENS = 3600;
+export const DEFAULT_EPOCH_BUDGET_TOKENS = 12000;
+export const DEFAULT_EPOCH_HARD_SLACK_TOKENS = 2800;
+export const DEFAULT_EPOCH_BACKBONE_MAX_TOKENS = 4400;
 export const DEFAULT_EPOCH_KEEP_RECENT_PAIRS = 2;
-export const DEFAULT_EPOCH_MAX_RESULT_TOKENS = 2000;
+export const DEFAULT_EPOCH_MAX_RESULT_TOKENS = 2400;
 
-const MAX_PINNED_UNEDITED_READ_TOKENS = 1800;
+const MAX_PINNED_UNEDITED_READ_TOKENS = 2200;
 const MAX_PRIOR_TURN_LAST_RESULT_CHARS = 1600;
 
 const READ_NAMES = new Set(["read", "read_file"]);
@@ -329,13 +329,14 @@ export function buildOpenAIEpochStateLedger(
 function findLatestUneditedReadGroup(
   foldedGroups: readonly EpochGroup[],
   groupTokens: ReadonlyMap<EpochGroup, number>,
+  maxPinnedReadTokens = MAX_PINNED_UNEDITED_READ_TOKENS,
 ): EpochGroup | undefined {
   for (let i = foldedGroups.length - 1; i >= 0; i--) {
     const g = foldedGroups[i]!;
     if (g.ok && g.calls.some((c) => WRITE_NAMES.has(c.name))) return undefined;
     const first = g.calls[0];
     if (g.ok && g.calls.length === 1 && first && READ_NAMES.has(first.name) && pathOfArgs(first.args) !== undefined) {
-      return (groupTokens.get(g) ?? 0) <= MAX_PINNED_UNEDITED_READ_TOKENS ? g : undefined;
+      return (groupTokens.get(g) ?? 0) <= maxPinnedReadTokens ? g : undefined;
     }
   }
   return undefined;
@@ -401,6 +402,7 @@ export interface FoldOpenAIEpochOptions {
   readonly backboneMaxTokens?: number;
   readonly keepRecentPairs?: number;
   readonly maxResultTokens?: number;
+  readonly maxPinnedReadTokens?: number;
   readonly countTokens?: (text: string) => number;
 }
 
@@ -423,6 +425,7 @@ export function foldEpochRequest(
   const backboneMaxTokens = options.backboneMaxTokens ?? DEFAULT_EPOCH_BACKBONE_MAX_TOKENS;
   const keepRecentPairs = Math.max(1, options.keepRecentPairs ?? DEFAULT_EPOCH_KEEP_RECENT_PAIRS);
   const maxResultTokens = options.maxResultTokens ?? DEFAULT_EPOCH_MAX_RESULT_TOKENS;
+  const maxPinnedReadTokens = options.maxPinnedReadTokens ?? MAX_PINNED_UNEDITED_READ_TOKENS;
 
   const systemMessages: OpenAIMessage[] = [];
   const conversation: OpenAIMessage[] = [];
@@ -484,7 +487,7 @@ export function foldEpochRequest(
   const selectFrozenPinnedRead = (cutIdx: number, cutTriggerCount: number): EpochGroup | undefined => {
     if (cutIdx <= 0) return undefined;
     const foldedTools = toolGroups.slice(0, cutIdx);
-    const candidate = findLatestUneditedReadGroup(foldedTools, fullGroupTokens);
+    const candidate = findLatestUneditedReadGroup(foldedTools, fullGroupTokens, maxPinnedReadTokens);
     if (!candidate) return undefined;
     const candidatePath = pathOfArgs(candidate.calls[0]?.args ?? {});
     const initialActive = toolGroups.slice(cutIdx, cutTriggerCount);

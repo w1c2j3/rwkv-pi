@@ -49,7 +49,7 @@ try {
       "Usage: npm run harbor -- --tasks <harbor-tasks-dir> --out <output-dir> " +
       "[--endpoints http://127.0.0.1:8000/v1,http://127.0.0.1:8001/v1] [--concurrency 16] [--k 1] " +
       "[--filter substr] [--limit N] [--tools read,write,edit,bash,ls] [--web] " +
-      "[--history-mode epoch|full|worklist] [--thinking high|off] [--max-requests 48] " +
+      "[--history-mode epoch|full|worklist|working-set] [--thinking high|off] [--max-requests 48] " +
       "[--container-network auto|bridge|none|host] [--verifier-env KEY=VAL] [--no-resume]",
     );
   } else {
@@ -60,8 +60,8 @@ try {
       throw new Error("--edit-mode must be line or text.");
     }
     const historyRaw = values["history-mode"] ?? process.env.RWKV_HISTORY_MODE ?? "epoch";
-    if (historyRaw !== "full" && historyRaw !== "epoch" && historyRaw !== "worklist") {
-      throw new Error("--history-mode must be full, epoch, or worklist.");
+    if (historyRaw !== "full" && historyRaw !== "epoch" && historyRaw !== "worklist" && historyRaw !== "working-set") {
+      throw new Error("--history-mode must be full, epoch, worklist, or working-set.");
     }
     const netRaw = values["container-network"] ?? "auto";
     if (netRaw !== "auto" && netRaw !== "bridge" && netRaw !== "none" && netRaw !== "host") {

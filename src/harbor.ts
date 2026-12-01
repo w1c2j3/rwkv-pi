@@ -23,6 +23,7 @@ import { MAX_LISTED_FILES, SKIPPED_DIRECTORIES, TOLERANT_TOOL_NAMES, withToleran
 import { DEFAULT_PI_TOOLS, parseToolList, PI_TOOL_NAMES, type PiToolName } from "./tools.js";
 import { createWebTools } from "./web-tools.js";
 import { createWorklistTools, foldWorklistRequest, isWorklistTool, PiWorklistState, WORKLIST_TOOL_NAMES } from "./worklist.js";
+import { foldWorkingSetRequest } from "./working-set.js";
 
 const byCodePoint = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -443,8 +444,8 @@ export function splitReusableDockerfile(dockerfileText: string): SplitDockerfile
     && copyIndices[0] === instructions.length - 3
     && copyIndices[1] === instructions.length - 2
     && /^COPY(?:\s+--chown=\S+)?\s+workspace\/?\s+\/app\/?\s*$/i.test(instructions[copyIndices[0]!]!.joined)
-    && /^COPY(?:\s+--chown=\S+)?\s+init\.sh\s+\/tmp\/_init\.sh\s*$/i.test(instructions[copyIndices[1]!]!.joined)
-    && /^RUN\s+bash\s+\/tmp\/_init\.sh\s*&&\s*rm\s+-f\s+\/tmp\/_init\.sh\s*$/i.test(instructions.at(-1)!.joined)
+    && /^COPY(?:\s+--chown=\S+)?\s+init\.sh\s+\/tmp\/_?init\.sh\s*$/i.test(instructions[copyIndices[1]!]!.joined)
+    && /^RUN\s+bash\s+\/tmp\/_?init\.sh\s*&&\s*rm\s+-f\s+\/tmp\/_?init\.sh\s*$/i.test(instructions.at(-1)!.joined)
   ) {
     const kept = instructions.slice(0, -3).flatMap((inst) => inst.rawLines).join("\n").trimEnd() + "\n";
     return { baseDockerfile: kept, copiesWorkspaceOnly: true, runsInitScript: true };
@@ -1420,7 +1421,14 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
       const rawTools = sandbox.tools(piTools);
       const lineTracker = effectiveEditMode === "line" ? new LineViewTracker() : undefined;
       const baseTools = effectiveEditMode === "line"
-        ? createLineModeTools(rawTools, sandbox.cwd, sandbox.fs, { tolerance: trialConfig.toolTolerance, tracker: lineTracker })
+        ? createLineModeTools(rawTools, sandbox.cwd, sandbox.fs, {
+            tolerance: trialConfig.toolTolerance,
+            tracker: lineTracker,
+            lineReadLimit: trialConfig.lineReadLimit,
+            maxLineReadLimit: trialConfig.maxLineReadLimit,
+            maxLineReadChars: trialConfig.maxLineReadChars,
+            localRelocRadius: trialConfig.localRelocRadius,
+          })
         : (trialConfig.toolTolerance
             ? rawTools.map((t) => (TOLERANT_TOOL_NAMES.includes(t.name) ? withTolerance(t, sandbox.cwd, sandbox.fs) : t))
             : rawTools);
@@ -1478,8 +1486,31 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
         const updated = await prevPayload?.(payload, reqModel);
         let request: Record<string, unknown> = (updated ?? payload) as Record<string, unknown>;
         if (!provider.rwkvPiTransportFolded) {
-          if (effectiveHistoryMode === "epoch") request = foldEpochRequest(request).request;
-          else if (effectiveHistoryMode === "worklist") request = foldWorklistRequest(request).request;
+          if (effectiveHistoryMode === "epoch") {
+            request = foldEpochRequest(request, {
+              budgetTokens: trialConfig.epochBudgetTokens,
+              ...(trialConfig.epochHardSlackTokens !== undefined ? { hardCapTokens: trialConfig.epochBudgetTokens + trialConfig.epochHardSlackTokens } : {}),
+              ...(trialConfig.epochBackboneMaxTokens !== undefined ? { backboneMaxTokens: trialConfig.epochBackboneMaxTokens } : {}),
+              keepRecentPairs: trialConfig.epochKeepRecentPairs,
+              maxResultTokens: trialConfig.epochMaxResultTokens,
+              ...(trialConfig.epochPinnedReadTokens !== undefined ? { maxPinnedReadTokens: trialConfig.epochPinnedReadTokens } : {}),
+            }).request;
+          } else if (effectiveHistoryMode === "worklist") {
+            request = foldWorklistRequest(request, {
+              budgetTokens: trialConfig.worklistBudgetTokens,
+              keepRecentPairs: trialConfig.worklistKeepRecentPairs,
+              foldTriggerTokens: trialConfig.worklistFoldTriggerTokens,
+            }).request;
+          } else if (effectiveHistoryMode === "working-set") {
+            request = foldWorkingSetRequest(request, {
+              budgetTokens: trialConfig.workingSetBudgetTokens,
+              ...(trialConfig.workingSetToolBudgetTokens !== undefined ? { toolBudgetTokens: trialConfig.workingSetToolBudgetTokens } : {}),
+              docChars: trialConfig.workingSetDocChars,
+              ...(trialConfig.workingSetExternalizeTokens !== undefined ? { externalizeTokens: trialConfig.workingSetExternalizeTokens } : {}),
+              keepRecentPairs: trialConfig.epochKeepRecentPairs,
+              maxResultTokens: trialConfig.epochMaxResultTokens,
+            }).request;
+          }
         }
         const prepared: { request: Record<string, unknown>; budget: TokenBudget } = await budgetRwkvRequest(request, trialConfig, stepBudgetController.signal);
         if (Array.isArray(prepared.request.messages)) {
