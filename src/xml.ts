@@ -160,6 +160,7 @@ export class ContinuationParser {
   private reasonSent = 0;
   private textSent = 0;
   constructor(private thinking: boolean, private tools: any[], private choice: any = "auto", private format: ToolFormat = "xml", private recover = false) {}
+  get inThinking(): boolean { return this.thinking && this.thinkEnd < 0; }
   private callStart(text: string) { return this.format === "json" ? jsonCallStart(text) : callStart(text, true); }
   private split() {
     if (!this.thinking) return { reasoning: "", text: this.raw, open: false };
@@ -209,7 +210,7 @@ export class ContinuationParser {
     if (matchedStop !== undefined) {
       if (reason !== "stop" || !STOP_TEXTS.includes(matchedStop) || !this.raw.endsWith(matchedStop)) throw new Error("Invalid native stop metadata.");
       this.raw = this.raw.slice(0, -matchedStop.length);
-      if (this.thinkEnd >= 0 && this.thinkEnd - 6 >= this.raw.length) this.thinkEnd = -1;
+      if (this.thinkEnd >= 0 && this.thinkEnd - 6 + 8 > this.raw.length) this.thinkEnd = -1;
     }
     this.lastChunkLen = this.raw.length;
     const { text, open } = this.split();

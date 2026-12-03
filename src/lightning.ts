@@ -204,7 +204,7 @@ async function consumeLightningSseStream(
         if (choice.delta?.content) for (const delta of parser.push(choice.delta.content)) onDelta(delta);
         if (choice.finish_reason) { finish = choice.finish_reason; matchedStop = choice.matched_stop; }
       }
-      if (options.detectThinkingLoop && !done && !finish && !parser.raw.includes("</think>")) {
+      if (options.detectThinkingLoop && !done && !finish && parser.inThinking) {
         const thinkBody = parser.raw.startsWith(">") ? parser.raw.slice(1) : parser.raw;
         if (thinkBody.length >= 768 && thinkBody.length - lastLoopCheckLen >= 256) {
           lastLoopCheckLen = thinkBody.length;
@@ -212,7 +212,8 @@ async function consumeLightningSseStream(
             return { abortedForLoop: true, abortReason: "loop", requestId, thinkBody };
           }
         }
-        if (options.maxThinkingTokens > 0 && thinkBody.length >= options.maxThinkingTokens && thinkBody.length - lastBudgetCheckLen >= 256) {
+        const budgetCharFloor = Math.floor(options.maxThinkingTokens * 0.75);
+        if (options.maxThinkingTokens > 0 && thinkBody.length >= budgetCharFloor && thinkBody.length - lastBudgetCheckLen >= 256) {
           lastBudgetCheckLen = thinkBody.length;
           const thinkTokens = countTokensLocal(thinkBody, options.vocabPath) ?? estimateRwkvTokens(thinkBody);
           if (thinkTokens >= options.maxThinkingTokens) {
@@ -318,7 +319,11 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
               : trimRepeatedThinking(outcome.thinkBody ?? "");
             closedThink = `>${trimmedThink}</think>\n`;
             closedThinkTokens = await countFast(closedThink, config, fetcher, init.signal);
-            const contMax = Math.min(max, 4096, Math.max(1, config.contextWindow - count - closedThinkTokens));
+            const remainingCtx = config.contextWindow - count - closedThinkTokens;
+            if (!Number.isSafeInteger(remainingCtx) || remainingCtx < 1) {
+              throw new Error("RWKV context exhausted; input truncation is disabled.");
+            }
+            const contMax = Math.min(max, 4096, remainingCtx);
             controller = new AbortController();
             signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
             requestId = undefined;
@@ -354,6 +359,7 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
           output.close();
         } catch (error) {
           await cancelNative();
+          await activeReader.cancel().catch(() => {});
           output.error(error);
         } finally {
           try { activeReader.releaseLock(); } catch { /* already released before continuation */ }

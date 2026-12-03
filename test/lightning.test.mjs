@@ -420,3 +420,15 @@ test("nested <think> tags inside prior assistant reasoning are sanitized before 
   assert.equal(res.content.find(c => c.type === "text").text, "Final.");
   assert.ok(!requests[0].contents[0].includes("<think>oops <think>"), "nested <think> should have been stripped");
 });
+
+test("stream idle timeout cancels native request cleanly and reports an infra-classifiable error", async t => {
+  const { config, stops } = await endpoint(t, [{ text: ">partial think", hold: true }]);
+  const cfg = { ...config, streamIdleTimeoutMs: 120 };
+  const models = createModels(), provider = createRwkvProvider(cfg);
+  models.setProvider(provider);
+  const res = await models.completeSimple(provider.getModels()[0], { messages: [{ role: "user", content: "Hi", timestamp: 1 }] }, { reasoning: "high" });
+  assert.equal(res.stopReason, "error");
+  assert.match(res.errorMessage, /Lightning stream idle timeout/);
+  for (let i = 0; i < 40 && !stops.length; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(stops, [{ request_id: "raw-native" }]);
+});
