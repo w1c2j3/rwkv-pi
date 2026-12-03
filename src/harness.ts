@@ -96,12 +96,12 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
     if (!Number.isSafeInteger(number) || number <= 0) throw new Error("Harness budgets must be positive integers.");
   }
   const model = options.provider.getModels()[0];
-  if (!model || !["openai-completions", "openai-responses"].includes(model.api)) {
-    throw new Error("Harness v1 requires an OpenAI Chat Completions or Responses model.");
+  if (!model || model.api !== "openai-completions") {
+    throw new Error("Harness v1 requires an OpenAI Chat Completions model.");
   }
   const piTools = task.tools.filter((t): t is PiToolName => (PI_TOOL_NAMES as readonly string[]).includes(t));
   const requestedWebTools = task.tools.filter((t) => (WEB_TOOL_NAMES as readonly string[]).includes(t));
-  const extraWebTools = options.webTools ?? [];
+  const extraWebTools = (options.webTools ?? []).filter((t) => (requestedWebTools as readonly string[]).includes(t.name));
   const providedWebNames = new Set(extraWebTools.map((t) => t.name));
   if (requestedWebTools.some((name) => !providedWebNames.has(name))) {
     throw new Error(`Task requires web tools (${requestedWebTools.join(", ")}), but they were not configured.`);
@@ -283,7 +283,7 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
     for (let i = 0; i < prompts.length; i++) {
       lastAssistant = undefined;
       await session.prompt(withPromptSuffix(prompts[i]!));
-      const last = lastAssistant ?? record.steps.at(-1)?.response;
+      const last = lastAssistant as AssistantMessage | undefined;
       if (interrupted || incompleteGeneration || last?.stopReason !== "stop") break;
       turns.push({ index: i + 1, userPrompt: prompts[i]!, completed: true });
       if (followups.length > 0) {
@@ -294,7 +294,7 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
       record.conversation = { allTurnsCompleted: false, turns };
     }
     // A client-side refusal has no outgoing step, but its error is still the final message.
-    const last = lastAssistant ?? record.steps.at(-1)?.response;
+    const last = lastAssistant as AssistantMessage | undefined;
     const completedAllTurns = followups.length === 0 || Boolean(record.conversation?.allTurnsCompleted);
     record.status = interrupted ?? (incompleteGeneration ? "error" : last?.stopReason === "stop" && completedAllTurns ? "failed" : "error");
     if (record.status === "error") record.error = incompleteGeneration ?? last?.errorMessage ?? `Generation ended with ${last?.stopReason ?? "no response"}.`;

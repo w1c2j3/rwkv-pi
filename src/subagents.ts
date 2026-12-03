@@ -7,10 +7,11 @@
 // reach the real workspace only through apply(), which refuses files the main workspace changed since
 // the copy was made. Traces are kept under <RWKV_PI_DATA_ROOT>/runs/subagents/.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dataRoot, envInteger, readConfig } from "./config.js";
 import { countMessage, emptyCounters, type WorkCounters } from "./project-participation.js";
@@ -82,7 +83,7 @@ function manifest(root: string): Map<string, string> {
       if (entry.isDirectory()) { if (!IGNORED_DIRS.has(entry.name)) walk(path); continue; }
       if (entry.name.endsWith(".pyc")) continue;
       const rel = relative(root, path);
-      if (entry.isSymbolicLink()) out.set(rel, "link:" + lstatSync(path).size);
+      if (entry.isSymbolicLink()) out.set(rel, "link:" + readlinkSync(path));
       else if (entry.isFile()) out.set(rel, sha(path));
     }
   };
@@ -125,7 +126,14 @@ function seedFd(agentDir: string, cache: string) {
     const found = [join(homedir(), ".pi", "agent", "bin", "fd"), process.env.PI_CODING_AGENT_DIR && join(process.env.PI_CODING_AGENT_DIR, "bin", "fd")]
       .find((p): p is string => !!p && existsSync(p));
     if (!found) return;
-    mkdirSync(cache, { recursive: true }); copyFileSync(found, cached);
+    mkdirSync(cache, { recursive: true });
+    const tmp = `${cached}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    copyFileSync(found, tmp);
+    try {
+      renameSync(tmp, cached);
+    } catch {
+      rmSync(tmp, { force: true });
+    }
   }
   mkdirSync(dirname(target), { recursive: true }); copyFileSync(cached, target);
 }
@@ -164,8 +172,10 @@ export class SubagentManager {
   start(specs: readonly SubagentSpec[]): Subagent[] {
     if (!specs.length) throw new Error("No tasks given.");
     if (this.agents.size + specs.length > this.limits.maxTasks) throw new Error(`At most ${this.limits.maxTasks} subagents per session.`);
-    const created = specs.map((spec) => {
+    for (const spec of specs) {
       if (!spec.task?.trim()) throw new Error("Every subagent needs a non-empty task.");
+    }
+    const created = specs.map((spec) => {
       const id = `rwkv-${++this.counter}`;
       const agent: Subagent = {
         id, name: spec.name?.trim() || id, task: spec.task, write: spec.write === true,
@@ -248,51 +258,74 @@ export class SubagentManager {
     agent.state = "running"; agent.startedAt = Date.now();
     this.changed(agent);
     const events = join(agent.dir, "events.jsonl"), stderr = join(agent.dir, "stderr.log");
+    const stdoutDecoder = new StringDecoder("utf8");
     let buffer = "";
     let lastAssistant: any;
     let generationPending = false;
+    const processLine = (line: string) => {
+      if (!line.trim()) return;
+      let event: any; try { event = JSON.parse(line); } catch { return; }
+      if (event.type === "message_start" && event.message?.role === "assistant") generationPending = true;
+      if (event.type === "message_end" && event.message?.role === "assistant") {
+        generationPending = false; countMessage(agent.work, event.message);
+        agent.requests++; lastAssistant = event.message;
+        if (agent.requests >= agent.maxRequests && event.message.stopReason === "toolUse") this.kill(agent, "budget", `Reached ${agent.maxRequests} model requests.`);
+      } else if (event.type === "tool_execution_start") {
+        const argsPreview = JSON.stringify(event.args ?? {}).slice(0, 160);
+        agent.toolCalls++; agent.work.toolCalls++; agent.lastTool = `${event.toolName} ${argsPreview}`;
+        agent.recentTools ??= [];
+        agent.recentTools.push({ ts: Date.now(), toolName: String(event.toolName ?? ""), argsPreview });
+        if (agent.recentTools.length > 24) agent.recentTools.shift();
+      } else if (event.type === "tool_execution_end") {
+        if (event.isError) { agent.toolErrors++; agent.work.toolErrors++; }
+        const last = agent.recentTools?.[agent.recentTools.length - 1];
+        if (last && last.durationMs === undefined) {
+          last.isError = Boolean(event.isError);
+          last.durationMs = typeof event.durationMs === "number" ? event.durationMs : Math.max(0, Date.now() - last.ts);
+        }
+      }
+      this.changed(agent);
+    };
     child.stdout!.on("data", (chunk: Buffer) => {
       appendFileSync(events, chunk);
-      buffer += chunk.toString("utf8");
+      buffer += stdoutDecoder.write(chunk);
       let newline: number;
       while ((newline = buffer.indexOf("\n")) >= 0) {
         const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
-        let event: any; try { event = JSON.parse(line); } catch { continue; }
-        if (event.type === "message_start" && event.message?.role === "assistant") generationPending = true;
-        if (event.type === "message_end" && event.message?.role === "assistant") {
-          generationPending = false; countMessage(agent.work, event.message);
-          agent.requests++; lastAssistant = event.message;
-          if (agent.requests >= agent.maxRequests && event.message.stopReason === "toolUse") this.kill(agent, "budget", `Reached ${agent.maxRequests} model requests.`);
-        } else if (event.type === "tool_execution_start") {
-          const argsPreview = JSON.stringify(event.args ?? {}).slice(0, 160);
-          agent.toolCalls++; agent.work.toolCalls++; agent.lastTool = `${event.toolName} ${argsPreview}`;
-          agent.recentTools ??= [];
-          agent.recentTools.push({ ts: Date.now(), toolName: String(event.toolName ?? ""), argsPreview });
-          if (agent.recentTools.length > 24) agent.recentTools.shift();
-        } else if (event.type === "tool_execution_end") {
-          if (event.isError) { agent.toolErrors++; agent.work.toolErrors++; }
-          const last = agent.recentTools?.[agent.recentTools.length - 1];
-          if (last && last.durationMs === undefined) {
-            last.isError = Boolean(event.isError);
-            last.durationMs = typeof event.durationMs === "number" ? event.durationMs : Math.max(0, Date.now() - last.ts);
-          }
-        }
-        this.changed(agent);
+        processLine(line);
       }
     });
     child.stderr!.on("data", (chunk: Buffer) => appendFileSync(stderr, chunk));
     const timer = setTimeout(() => this.kill(agent, "timeout", `Exceeded ${agent.timeoutSeconds} s.`), agent.timeoutSeconds * 1000);
     timer.unref();
-    child.once("error", (error) => { clearTimeout(timer); this.finish(agent, "failed", error.message); });
+    const clearStopping = () => {
+      const stop = this.stopping.get(agent.id);
+      if (stop) {
+        if (stop.killTimer) clearTimeout(stop.killTimer);
+        this.stopping.delete(agent.id);
+      }
+      return stop;
+    };
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      clearStopping();
+      this.children.delete(agent.id);
+      this.finish(agent, "failed", error.message);
+    });
     child.once("close", (code) => {
       clearTimeout(timer);
+      buffer += stdoutDecoder.end();
+      if (buffer.trim()) {
+        for (const line of buffer.split("\n")) processLine(line);
+        buffer = "";
+      }
       if (generationPending) { agent.work.responses++; agent.work.unknownUsage++; }
       this.children.delete(agent.id);
       agent.exitCode = code;
       agent.answer = textOf(lastAssistant) || agent.answer;
       agent.stopReason = lastAssistant?.stopReason;
-      const stop = this.stopping.get(agent.id);
-      if (stop) { this.stopping.delete(agent.id); this.finish(agent, stop.state, stop.reason); }
+      const stop = clearStopping();
+      if (stop) { this.finish(agent, stop.state, stop.reason); }
       else {
         const error = lastAssistant?.errorMessage as string | undefined;
         if (code === 0 && lastAssistant?.stopReason === "stop") this.finish(agent, "completed");
@@ -301,15 +334,17 @@ export class SubagentManager {
     });
   }
 
-  private readonly stopping = new Map<string, { state: SubagentState; reason: string }>();
+  private readonly stopping = new Map<string, { state: SubagentState; reason: string; killTimer?: ReturnType<typeof setTimeout> }>();
 
   private kill(agent: Subagent, state: SubagentState, reason: string) {
     if (agent.finishedAt || this.stopping.has(agent.id)) return;
     const child = this.children.get(agent.id);
     if (!child?.pid) return this.finish(agent, state, reason);
-    this.stopping.set(agent.id, { state, reason });
-    try { process.kill(-child.pid, "SIGTERM"); } catch { /* already gone */ }
-    setTimeout(() => { try { process.kill(-child.pid!, "SIGKILL"); } catch { /* gone */ } }, 5000).unref();
+    const pid = child.pid;
+    const killTimer = setTimeout(() => { try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ } }, 5000);
+    killTimer.unref();
+    this.stopping.set(agent.id, { state, reason, killTimer });
+    try { process.kill(-pid, "SIGTERM"); } catch { /* already gone */ }
   }
 
   private finish(agent: Subagent, state: SubagentState, error?: string) {
@@ -352,7 +387,7 @@ export class SubagentManager {
   async wait(ids: readonly string[] | undefined, timeoutMs: number, signal?: AbortSignal): Promise<Subagent[]> {
     const targets = this.list(ids);
     const done = () => targets.every((a) => a.finishedAt !== undefined);
-    if (done()) return targets;
+    if (done() || signal?.aborted) return targets;
     await new Promise<void>((resolveWait) => {
       const finish = () => { clearTimeout(timer); this.waiters.delete(check); signal?.removeEventListener("abort", finish); resolveWait(); };
       const check = () => { if (done()) finish(); };
@@ -404,7 +439,13 @@ export class SubagentManager {
     for (const change of agent.changes ?? []) {
       if (wanted && !wanted.has(change.path)) continue;
       const target = join(this.cwd, change.path);
-      const current = existsSync(target) && statSync(target).isFile() ? sha(target) : existsSync(target) ? "other" : undefined;
+      let current: string | undefined;
+      try {
+        const st = lstatSync(target);
+        current = st.isSymbolicLink() ? "link:" + readlinkSync(target) : st.isFile() ? sha(target) : "other";
+      } catch (e: any) {
+        if (e?.code !== "ENOENT") throw e;
+      }
       if (current !== base.get(change.path)) { conflicts.push(change.path); continue; }
       if (change.kind === "deleted") unlinkSync(target);
       else { mkdirSync(dirname(target), { recursive: true }); rmSync(target, { force: true }); cpSync(join(fork, change.path), target, { preserveTimestamps: true, verbatimSymlinks: true }); }

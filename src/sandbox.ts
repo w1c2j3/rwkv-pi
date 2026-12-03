@@ -48,7 +48,6 @@ export class WorkspaceSandbox {
   readonly cwd: string;
   private readonly prefix: string[];
   private readonly searchBinaries = new Set<string>();
-  private readonly statCache = new Map<string, boolean>();
   constructor(
     hostCwd: string,
     private readonly environment?: TaskEnvironment,
@@ -93,7 +92,7 @@ export class WorkspaceSandbox {
   }
 
   private dockerPrefix(hostCwd: string, env: TaskEnvironment, spillHostDir?: string): string[] {
-    const prefix = ["run", "--rm", "-i", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    const prefix = ["run", "--rm", "--init", "-i", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
       "--read-only", "--tmpfs", "/tmp:rw,exec,size=2g", "--tmpfs", "/home/sandbox:rw,size=256m", "--pids-limit", "1024",
       "--memory", "8g", "--user", `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`, "--entrypoint", "",
       "-v", `${dockerHostPath(resolve(hostCwd))}:${env.workdir}`, "-w", env.workdir,
@@ -121,23 +120,39 @@ export class WorkspaceSandbox {
   }
 
   async exec(argv: string[], options: {
-    signal?: AbortSignal; timeoutMs?: number; onData?: (data: Buffer) => void; input?: string;
+    signal?: AbortSignal; timeoutMs?: number; onData?: (data: Buffer) => void; input?: string | Buffer;
   } = {}): Promise<{ exitCode: number; stdout: Buffer; stderr: Buffer }> {
     if (options.signal?.aborted) throw new Error("Sandbox execution aborted.");
+    const rawTimeout = options.timeoutMs;
+    const timeoutMs = rawTimeout === undefined
+      ? 30_000
+      : (!Number.isFinite(rawTimeout) || rawTimeout <= 0 ? 30_000 : Math.min(Math.trunc(rawTimeout), 2_147_483_647));
     return new Promise((accept, reject) => {
       const launched = this.launch(argv);
       const child = spawn(launched.command, launched.args, { stdio: "pipe", detached: true, env: launched.env });
       const stdout: Buffer[] = [], stderr: Buffer[] = [];
-      let size = 0, failure: Error | undefined;
+      let size = 0, failure: Error | undefined, stopped = false, settled = false;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", abort);
+        fn();
+      };
       const stop = (reason: string) => {
         failure ??= new Error(reason);
+        if (stopped) return;
+        stopped = true;
+        child.stdout.destroy();
+        child.stderr.destroy();
         launched.kill();
         if (child.pid) { try { process.kill(-child.pid, "SIGKILL"); } catch { /* Already exited. */ } }
       };
       const abort = () => stop("Sandbox execution aborted.");
-      const timer = setTimeout(() => stop("Sandbox command timed out."), options.timeoutMs ?? 30_000);
+      const timer = setTimeout(() => stop("Sandbox command timed out."), timeoutMs);
       options.signal?.addEventListener("abort", abort, { once: true });
       const collect = (target: Buffer[], chunk: Buffer) => {
+        if (stopped) return;
         size += chunk.length;
         if (size > 16 * 1024 * 1024) { stop("Sandbox output exceeded 16 MiB."); return; }
         target.push(chunk);
@@ -145,19 +160,19 @@ export class WorkspaceSandbox {
       };
       child.stdout.on("data", (chunk: Buffer) => collect(stdout, chunk));
       child.stderr.on("data", (chunk: Buffer) => collect(stderr, chunk));
-      child.once("error", (error) => { failure = error; });
+      child.once("error", (error) => { failure = error; finish(() => reject(error)); });
       child.stdin.on("error", () => {});
       child.stdin.end(options.input);
       child.once("close", (code) => {
-        clearTimeout(timer);
-        options.signal?.removeEventListener("abort", abort);
-        if (failure) reject(failure);
-        else accept({ exitCode: code ?? 137, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) });
+        finish(() => {
+          if (failure) reject(failure);
+          else accept({ exitCode: code ?? 137, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) });
+        });
       });
     });
   }
 
-  async checked(argv: string[], input?: string): Promise<Buffer> {
+  async checked(argv: string[], input?: string | Buffer): Promise<Buffer> {
     const result = await this.exec(argv, { input });
     if (result.exitCode !== 0) throw new Error(result.stderr.toString() || `Sandbox command exited ${result.exitCode}.`);
     return result.stdout;
@@ -172,7 +187,7 @@ export class WorkspaceSandbox {
     "process.stdout.write(require('node:fs').readFileSync(process.argv[1]))", path]);
   private access = async (path: string) => { await this.checked(["/opt/rwkv-pi/bin/node", "-e",
     "require('node:fs').accessSync(process.argv[1])", path]); };
-  private writeFile = async (path: string, content: string) => { await this.checked(["/opt/rwkv-pi/bin/node", "-e",
+  private writeFile = async (path: string, content: string | Buffer) => { await this.checked(["/opt/rwkv-pi/bin/node", "-e",
     "const fs=require('node:fs'); fs.writeFileSync(process.argv[1],fs.readFileSync(0))", path], content); };
   private mkdir = async (path: string) => { await this.checked(["/opt/rwkv-pi/bin/node", "-e",
     "require('node:fs').mkdirSync(process.argv[1],{recursive:true})", path]); };
@@ -183,7 +198,18 @@ export class WorkspaceSandbox {
     if (!this.searchBinaries.has(name)) throw new Error(`${name} is not available inside the sandbox.`);
     const launched = this.launch([`/opt/rwkv-pi/bin/${name}`, ...args]);
     const child = spawn(launched.command, launched.args, { stdio: ["ignore", "pipe", "pipe"], env: launched.env }) as Spawned;
-    child.once("exit", (_code, signal) => { if (signal) launched.kill(); });
+    let dockerKilled = false;
+    const stopContainer = () => {
+      if (dockerKilled) return;
+      dockerKilled = true;
+      launched.kill();
+    };
+    const origKill = child.kill.bind(child);
+    (child as any).kill = (sig?: NodeJS.Signals | number) => {
+      stopContainer();
+      return origKill(sig);
+    };
+    child.once("exit", (_code, signal) => { if (signal || child.killed) stopContainer(); });
     return child;
   };
 
@@ -193,15 +219,12 @@ export class WorkspaceSandbox {
     return out.toString() === "true";
   };
 
-  /** One namespace call per listing; entry types are cached for ls's per-entry stat calls. */
-  private readdir = async (path: string): Promise<string[]> => {
+  /** One namespace call per listing; entry types are returned for per-call ls stat caching. */
+  private readdirWithTypes = async (path: string): Promise<[string, boolean][]> => {
     const out = await this.checked(["/opt/rwkv-pi/bin/node", "-e", `const fs=require('node:fs'),p=require('node:path');
       const d=process.argv[1];process.stdout.write(JSON.stringify(fs.readdirSync(d).map(n=>{let dir=false;
       try{dir=fs.statSync(p.join(d,n)).isDirectory()}catch{}return [n,dir]})))`, path]);
-    const entries = JSON.parse(out.toString()) as [string, boolean][];
-    this.statCache.clear();
-    for (const [name, dir] of entries) this.statCache.set(join(path, name), dir);
-    return entries.map(([name]) => name);
+    return JSON.parse(out.toString()) as [string, boolean][];
   };
 
   private exists = async (path: string): Promise<boolean> => {
@@ -217,7 +240,7 @@ export class WorkspaceSandbox {
     readFile: (path) => this.readFile(path),
     writeFile: async (path, content) => {
       await this.mkdir(posix.dirname(path));
-      await this.writeFile(path, typeof content === "string" ? content : content.toString("utf8"));
+      await this.writeFile(path, content);
     },
     exists: (path) => this.exists(path),
     listFiles: (root) => this.listFiles(root),
@@ -251,25 +274,47 @@ export class WorkspaceSandbox {
       write: () => createWriteToolDefinition(this.cwd, { operations: { writeFile: this.writeFile, mkdir: this.mkdir } }),
       edit: () => createEditToolDefinition(this.cwd, { operations: { readFile: this.readFile, writeFile: this.writeFile, access: this.access } }),
       bash: () => createBashToolDefinition(this.cwd, { exposeSessionEnvironment: false, operations: {
-        exec: async (command, _cwd, options) => this.exec(["/bin/bash", "--noprofile", "--norc", "-c", command], {
-          signal: options.signal, timeoutMs: (options.timeout ?? 60) * 1000, onData: options.onData,
-        }),
+        exec: async (command, _cwd, options) => {
+          const timeoutSec = options.timeout;
+          const timeoutMs = timeoutSec !== undefined && Number.isFinite(timeoutSec) && timeoutSec > 0
+            ? Math.min(Math.trunc(timeoutSec * 1000), 2_147_483_647)
+            : 60_000;
+          return this.exec(["/bin/bash", "--noprofile", "--norc", "-c", command], {
+            signal: options.signal, timeoutMs, onData: options.onData,
+          });
+        },
       } }),
       // spawn is the patched-pi hook (patches/pi); the published 1.5.0 types do not declare it.
       grep: () => createGrepToolDefinition(this.cwd, { operations: {
         isDirectory: this.isDirectory, readFile: async (path: string) => (await this.readFile(path)).toString("utf8"), ...search,
       } as never }),
       find: () => createFindToolDefinition(this.cwd, { operations: { exists: this.exists, glob: async () => [], ...search } as never }),
-      ls: () => createLsToolDefinition(this.cwd, { operations: {
-        exists: this.exists, readdir: this.readdir,
-        stat: async (path: string) => {
-          // Entries from the listing just read are used once; anything else is a fresh namespace stat.
-          const cached = this.statCache.get(path);
-          this.statCache.delete(path);
-          const dir = cached ?? await this.isDirectory(path);
-          return { isDirectory: () => dir };
-        },
-      } }),
+      ls: () => {
+        const base = createLsToolDefinition(this.cwd);
+        return {
+          ...base,
+          execute: async (id: string, args: any, signal?: AbortSignal, onUpdate?: any, ctx?: any) => {
+            // Per-call stat cache prevents cross-call staleness and concurrent ls interference.
+            const callStatCache = new Map<string, boolean>();
+            const scoped = createLsToolDefinition(this.cwd, { operations: {
+              exists: this.exists,
+              readdir: async (path: string) => {
+                const entries = await this.readdirWithTypes(path);
+                callStatCache.clear();
+                for (const [name, dir] of entries) callStatCache.set(join(path, name), dir);
+                return entries.map(([name]) => name);
+              },
+              stat: async (path: string) => {
+                const cached = callStatCache.get(path);
+                callStatCache.delete(path);
+                const dir = cached ?? await this.isDirectory(path);
+                return { isDirectory: () => dir };
+              },
+            } });
+            return (scoped.execute as any)(id, args, signal, onUpdate, ctx);
+          },
+        };
+      },
     };
     for (const name of names) if (!PI_TOOL_NAMES.includes(name)) throw new Error(`Unsupported sandbox tool: ${name}`);
     return PI_TOOL_NAMES.filter((name) => names.includes(name)).map((name) => make[name]()) as unknown as ToolDefinition[];

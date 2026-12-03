@@ -269,10 +269,12 @@ export function findRegion(content: string, oldText: string): RegionResult {
       let ok = true;
       for (let t = 0; t < oldKeys.length && ok; t++) {
         const fileKey = fileKeys[t]!, oldKey = oldKeys[t]!;
-        if (single) ok = partial ? oldKey.length > 0 && fileKey.includes(oldKey) : fileKey === oldKey;
-        else if (t === 0 && partial) ok = fileKey.endsWith(oldKey) && oldKey.length > 0;
-        else if (t === oldKeys.length - 1 && partial) ok = fileKey.startsWith(oldKey) && oldKey.length > 0;
-        else ok = fileKey === oldKey;
+        if (single) ok = partial && !endsWithNewline ? oldKey.length > 0 && fileKey.includes(oldKey) : fileKey === oldKey;
+        else if (t === 0 && partial) ok = oldKey.length === 0 ? fileKey === "" : fileKey.endsWith(oldKey);
+        else if (t === oldKeys.length - 1 && partial) {
+          if (endsWithNewline) ok = fileKey === oldKey;
+          else ok = oldKey.length === 0 ? fileKey === "" : fileKey.startsWith(oldKey);
+        } else ok = fileKey === oldKey;
       }
       if (!ok) continue;
       const first = window[0]!, last = window.at(-1)!;
@@ -300,11 +302,11 @@ export function findRegion(content: string, oldText: string): RegionResult {
     if (found.length === 1) return { kind: "match", match: found[0]! };
     if (found.length > 1) return { kind: "ambiguous", level, lines: found.map((match) => match.firstLine) };
   }
-  return similarRegion(file, old);
+  return similarRegion(file, old, endsWithNewline);
 }
 
 /** A unique run of non-blank lines whose average per-line similarity is at least 0.9, anchored at both ends. */
-function similarRegion(file: Lines, old: string[]): RegionResult {
+function similarRegion(file: Lines, old: string[], endsWithNewline = false): RegionResult {
   const oldLines = old.filter((line) => !isBlank(line));
   const pool = file.text.map((_, i) => i).filter((i) => !isBlank(file.text[i]!));
   const n = oldLines.length;
@@ -351,7 +353,9 @@ function similarRegion(file: Lines, old: string[]): RegionResult {
   if ((n < 2 && !singleOk) || best.score < 0.9 || !anchorsOk || (runner && runner.score > best.score - 0.1)) {
     return { kind: "none", ...(best.score >= 0.5 ? { closest } : {}) };
   }
-  return { kind: "match", match: { level: "similar", start: file.starts[first]!, end: file.starts[last]! + file.text[last]!.length,
+  let end = file.starts[last]! + file.text[last]!.length;
+  if (endsWithNewline && last < file.text.length - 1) end += 1;
+  return { kind: "match", match: { level: "similar", start: file.starts[first]!, end,
     firstLine: first + 1, lastLine: last + 1, pairs: oldLines.map((line, t) => [line, file.text[pool[best.p + t]!]!] as const),
     gaps: blankGaps(file, pool.slice(best.p, best.p + n)), similarity: best.score } };
 }
@@ -502,7 +506,9 @@ export function fitReplacement(newText: string, match: Pick<RegionMatch, "pairs"
   pairs.forEach(([oldLine], t) => {
     if (t >= from && !(midEnd && t === pairs.length - 1) && !isBlank(oldLine) && seen.get(oldLine) === 1) context.set(oldLine, t);
   });
-  const indents = pairs.slice(from).map(([oldLine, fileLine]) => [indentOf(oldLine), indentOf(fileLine)] as const);
+  const indents = pairs.slice(from)
+    .filter(([oldLine, fileLine]) => !isBlank(oldLine) && !isBlank(fileLine))
+    .map(([oldLine, fileLine]) => [indentOf(oldLine), indentOf(fileLine)] as const);
   const reindented = indents.some(([a, b]) => a !== b);
   const body = lines.slice(from);
   const moved = [...lines.slice(0, from), ...(reindented ? reindent(body.join("\n"), indents).split("\n") : body)];
@@ -655,14 +661,17 @@ const messageOf = (error: unknown) => (error instanceof Error ? error.message : 
 async function withPathRepair(execute: Execute, args: any, cwd: string, fs: WorkspaceFs, kind: "file" | "directory",
   call: [string, AbortSignal | undefined, unknown, any]): Promise<{ result: any; repairedFrom?: string; repaired?: string }> {
   const [id, signal, onUpdate, ctx] = call;
+  const rawPath = typeof args?.path === "string" ? args.path : undefined;
+  const normalizedPath = rawPath ? normalizeWorkspaceAlias(cwd, rawPath) : undefined;
+  const callArgs = rawPath && normalizedPath !== rawPath ? { ...args, path: normalizedPath } : args;
   try {
-    return { result: await execute(id, args, signal, onUpdate, ctx) };
+    return { result: await execute(id, callArgs, signal, onUpdate, ctx) };
   } catch (error) {
-    const requested = typeof args?.path === "string" ? args.path : undefined;
+    const requested = rawPath;
     if (!requested || signal?.aborted || await fs.exists(resolveIn(cwd, requested))) throw error;
     const repair = await repairPath(requested, cwd, fs, kind);
     if (!repair.path) throw new Error(`${messageOf(error)}\n${notFoundHint(requested, repair)}`);
-    return { result: await execute(id, { ...args, path: repair.path }, signal, onUpdate, ctx), repairedFrom: requested, repaired: repair.path };
+    return { result: await execute(id, { ...callArgs, path: repair.path }, signal, onUpdate, ctx), repairedFrom: requested, repaired: repair.path };
   }
 }
 
@@ -716,8 +725,11 @@ async function checkFileSyntax(text: string, path: string): Promise<string | und
   if (ext === ".py") return spawnSyntaxCheck(process.platform === "win32" ? "python" : "python3", ["-I", "-c", PY_AST_CHECK, path], text);
   if (ext === ".sh" || ext === ".bash") return spawnSyntaxCheck("bash", ["-n"], text);
   if (!stripTsTypes) return undefined;
-  try { stripTsTypes(text, { mode: "strip" }); return ""; }
-  catch (error) { return `SyntaxError: ${messageOf(error).split("\n")[0]}`; }
+  try { stripTsTypes(text, { mode: "transform" }); return ""; }
+  catch (error) {
+    if ((error as { code?: string })?.code === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") return "";
+    return `SyntaxError: ${messageOf(error).split("\n")[0]}`;
+  }
 }
 
 /** Non-empty error message only when `before` parsed cleanly and `after` introduces a syntax error. */
@@ -903,13 +915,15 @@ function tolerantWrite(execute: Execute, baseCwd: string, fs: WorkspaceFs): Exec
     const cwd = ctx?.cwd || baseCwd;
     const path = typeof args?.path === "string" ? args.path : undefined;
     if (!path) return execute(id, args, signal, onUpdate, ctx);
+    const normalized = normalizeWorkspaceAlias(cwd, path);
+    const callArgs = normalized !== path ? { ...args, path: normalized } : args;
     const absolute = resolveIn(cwd, path);
     let previous: string | undefined;
     if (await fs.exists(absolute)) { try { previous = (await fs.readFile(absolute)).toString("utf8"); } catch { /* A directory: pi reports it. */ } }
     let missing = "";
     const pApi = workspacePathApi(cwd);
     for (let dir = pApi.dirname(absolute); dir !== pApi.dirname(dir) && !(await fs.exists(dir)); dir = pApi.dirname(dir)) missing = dir;
-    const result = await execute(id, args, signal, onUpdate, ctx);
+    const result = await execute(id, callArgs, signal, onUpdate, ctx);
     const notes: string[] = [];
     if (missing) notes.push(`Created new directory ${relativeToWorkspace(cwd, missing) || missing}; it did not exist before.`);
     if (previous !== undefined) notes.push(overwriteSummary(previous, String(args.content ?? "")));

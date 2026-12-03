@@ -288,7 +288,10 @@ export function buildOpenAIEpochStateLedger(
 
   const unresolvedFailed = failed.filter((line) => {
     for (const key of succeededKeys) {
-      const [toolName, path] = key.split(":", 2);
+      const sep = key.indexOf(":");
+      if (sep <= 0) continue;
+      const toolName = key.slice(0, sep);
+      const path = key.slice(sep + 1);
       if (toolName && path && line.startsWith(`${toolName} ${path} ->`)) return false;
     }
     return true;

@@ -26,6 +26,7 @@ import { Type } from "typebox";
 import {
   hostFs,
   introducedEditSyntaxError,
+  normalizeWorkspaceAlias,
   prepareTolerantArguments,
   reindent,
   repairPath,
@@ -75,20 +76,22 @@ export function isNumberedFileOutput(text: string): boolean {
 }
 
 export interface SplitLinesResult {
+  readonly bom: boolean;
   readonly eol: "\r\n" | "\n";
   readonly trailingNewline: boolean;
   readonly lines: string[];
 }
 
 export function splitFileLines(rawText: string): SplitLinesResult {
-  const clean = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
+  const bom = rawText.startsWith("\uFEFF");
+  const clean = bom ? rawText.slice(1) : rawText;
   const eol: "\r\n" | "\n" = clean.includes("\r\n") ? "\r\n" : "\n";
   const normalized = eol === "\r\n" ? clean.replaceAll("\r\n", "\n") : clean;
   const trailingNewline = normalized.endsWith("\n");
   const lines = normalized === ""
     ? []
     : (trailingNewline ? normalized.slice(0, -1) : normalized).split("\n");
-  return { eol, trailingNewline, lines };
+  return { bom, eol, trailingNewline, lines };
 }
 
 function parseReplacementLines(newText: string): string[] {
@@ -97,10 +100,28 @@ function parseReplacementLines(newText: string): string[] {
   return (normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized).split("\n");
 }
 
+function rawFirstAnchorLine(raw: string): string {
+  return raw.replaceAll("\r\n", "\n").split("\n", 1)[0] ?? "";
+}
+
 function cleanSingleAnchorLine(raw: string): string {
-  const first = raw.replaceAll("\r\n", "\n").split("\n", 1)[0] ?? "";
+  const first = rawFirstAnchorLine(raw);
   const m = COPIED_LINE_PREFIX.exec(first);
   return m ? m[2]! : first;
+}
+
+function anchorMatch(rawAnchorInput: string, fileLine: string): { score: number; anchor: string } {
+  const rawLine = rawFirstAnchorLine(rawAnchorInput);
+  const rawScore = lineAnchorScore(rawLine, fileLine);
+  if (rawScore >= 0.90 || COPIED_LINE_PREFIX.test(fileLine)) {
+    return { score: rawScore, anchor: rawLine };
+  }
+  const cleaned = cleanSingleAnchorLine(rawAnchorInput);
+  if (cleaned !== rawLine) {
+    const cleanScore = lineAnchorScore(cleaned, fileLine);
+    if (cleanScore > rawScore) return { score: cleanScore, anchor: cleaned };
+  }
+  return { score: rawScore, anchor: rawLine };
 }
 
 function lineAnchorScore(anchor: string, fileLine: string): number {
@@ -117,7 +138,9 @@ function lineAnchorScore(anchor: string, fileLine: string): number {
 
 export function isNonTrivialAnchor(anchor: string | undefined, minLen = 8): boolean {
   if (!anchor) return false;
-  const trimmed = cleanSingleAnchorLine(anchor).trim();
+  const rawTrimmed = rawFirstAnchorLine(anchor).trim();
+  const cleanTrimmed = cleanSingleAnchorLine(anchor).trim();
+  const trimmed = cleanTrimmed.length >= minLen ? cleanTrimmed : rawTrimmed;
   return trimmed.length >= minLen && !TRIVIAL_BOUNDARY.test(trimmed);
 }
 
@@ -269,10 +292,9 @@ function refineEndLineWithEndText(
   if (!endText || !endText.trim() || candidateEnd < startLine) {
     return { endLine: candidateEnd, ok: true, score: 1.0 };
   }
-  const cleanEnd = cleanSingleAnchorLine(endText);
   const total = before.length;
   if (candidateEnd >= startLine && candidateEnd <= total) {
-    const directScore = lineAnchorScore(cleanEnd, before[candidateEnd - 1]!);
+    const directScore = anchorMatch(endText, before[candidateEnd - 1]!).score;
     if (directScore >= 0.90) return { endLine: candidateEnd, ok: true, score: directScore };
     if (!allowSelfHeal) return { endLine: candidateEnd, ok: false, score: directScore };
   } else if (!allowSelfHeal) {
@@ -282,7 +304,7 @@ function refineEndLineWithEndText(
   const hi = Math.min(total, candidateEnd + 5);
   const hits: { ln: number; score: number; dist: number }[] = [];
   for (let ln = lo; ln <= hi; ln++) {
-    const sc = lineAnchorScore(cleanEnd, before[ln - 1]!);
+    const sc = anchorMatch(endText, before[ln - 1]!).score;
     if (sc >= 0.85) hits.push({ ln, score: sc, dist: Math.abs(ln - candidateEnd) });
   }
   hits.sort((a, b) => (b.score - a.score) || (a.dist - b.dist));
@@ -327,7 +349,8 @@ function resolveSingleHunk(
 
   const isInsert = effectiveEnd === start - 1;
   const span = effectiveEnd - start; // >= 0 for replace/delete, -1 for insert
-  const rawAnchor = typeof edit.startText === "string" ? cleanSingleAnchorLine(edit.startText) : "";
+  const rawAnchorInput = typeof edit.startText === "string" ? edit.startText : "";
+  let rawAnchor = rawAnchorInput ? rawFirstAnchorLine(rawAnchorInput) : "";
   const hasAnchor = rawAnchor.trim().length > 0;
 
   let resolvedStart = start;
@@ -340,15 +363,16 @@ function resolveSingleHunk(
     anchorVerified = true;
   } else if (hasAnchor) {
     const anchorTargetLine = isInsert ? (start <= total ? start : total) : start;
-    const directScore = lineAnchorScore(rawAnchor, before[anchorTargetLine - 1]!);
-    if (directScore >= 0.90) {
+    const direct = anchorMatch(rawAnchorInput, before[anchorTargetLine - 1]!);
+    if (direct.score >= 0.90) {
+      rawAnchor = direct.anchor;
       matchedAnchorLine = before[anchorTargetLine - 1]!;
       if (!isInsert) {
         const endCheck = refineEndLineWithEndText(before, resolvedStart, resolvedEnd, edit.endText, allowSelfHeal);
         if (!endCheck.ok) {
           const win = renderNumberedWindow(displayPath, before, Math.max(1, resolvedStart - 3), Math.min(total, resolvedEnd + ERROR_WINDOW_RADIUS));
           return {
-            error: `Your ${label} in ${displayPath} was NOT applied: end_text (${JSON.stringify(cleanSingleAnchorLine(edit.endText!).trim())}) did not match line ${resolvedEnd} (${JSON.stringify(before[resolvedEnd - 1]?.trim() ?? "")}). Verify exact end_line below:\n${win.text}`,
+            error: `Your ${label} in ${displayPath} was NOT applied: end_text (${JSON.stringify(rawFirstAnchorLine(edit.endText!).trim())}) did not match line ${resolvedEnd} (${JSON.stringify(before[resolvedEnd - 1]?.trim() ?? "")}). Verify exact end_line below:\n${win.text}`,
           };
         }
         if (endCheck.endLine !== resolvedEnd) {
@@ -361,19 +385,19 @@ function resolveSingleHunk(
       // Tier 2: Local ±N-line unique self-healing relocation (absorbs RWKV ±1..5 function-header offset).
       const lo = Math.max(1, anchorTargetLine - localRelocRadius);
       const hi = Math.min(total, anchorTargetLine + localRelocRadius);
-      const localHits: { ln: number; endLn: number; score: number; dist: number }[] = [];
+      const localHits: { ln: number; anchorLn: number; endLn: number; score: number; dist: number; anchor: string }[] = [];
       for (let ln = lo; ln <= hi; ln++) {
-        const sc = lineAnchorScore(rawAnchor, before[ln - 1]!);
-        if (sc < 0.85) continue;
+        const m = anchorMatch(rawAnchorInput, before[ln - 1]!);
+        if (m.score < 0.85) continue;
         if (isInsert) {
           const candStart = start === total + 1 ? ln + 1 : ln;
-          localHits.push({ ln: candStart, endLn: candStart - 1, score: sc, dist: Math.abs(ln - anchorTargetLine) });
+          localHits.push({ ln: candStart, anchorLn: ln, endLn: candStart - 1, score: m.score, dist: Math.abs(ln - anchorTargetLine), anchor: m.anchor });
         } else {
           const candEnd = ln + span;
           if (candEnd > total) continue;
           const endCheck = refineEndLineWithEndText(before, ln, candEnd, edit.endText, true);
           if (!endCheck.ok) continue;
-          localHits.push({ ln, endLn: endCheck.endLine, score: (sc + endCheck.score) / 2, dist: Math.abs(ln - anchorTargetLine) });
+          localHits.push({ ln, anchorLn: ln, endLn: endCheck.endLine, score: (m.score + endCheck.score) / 2, dist: Math.abs(ln - anchorTargetLine), anchor: m.anchor });
         }
       }
       localHits.sort((a, b) => (b.score - a.score) || (a.dist - b.dist));
@@ -383,7 +407,8 @@ function resolveSingleHunk(
       if (localBest) {
         resolvedStart = localBest.ln;
         resolvedEnd = localBest.endLn;
-        matchedAnchorLine = before[(isInsert && resolvedStart > total ? total : resolvedStart) - 1]!;
+        rawAnchor = localBest.anchor;
+        matchedAnchorLine = before[localBest.anchorLn - 1]!;
         anchorVerified = true;
         alignedNote = `Auto-aligned ${label} lines ${start}-${effectiveEnd} -> ${resolvedStart}-${resolvedEnd} via start_text.`;
       } else if (localExactCount > 1) {
@@ -394,20 +419,20 @@ function resolveSingleHunk(
         };
       } else {
         // Tier 3: Whole-file unique fallback for non-trivial anchors (absorbs >200-line global drift).
-        const fullHits: { ln: number; endLn: number; score: number }[] = [];
-        if (isNonTrivialAnchor(rawAnchor, 10)) {
+        const fullHits: { ln: number; anchorLn: number; endLn: number; score: number; anchor: string }[] = [];
+        if (isNonTrivialAnchor(rawAnchorInput, 10)) {
           for (let ln = 1; ln <= total; ln++) {
-            const sc = lineAnchorScore(rawAnchor, before[ln - 1]!);
-            if (sc < 0.90) continue;
+            const m = anchorMatch(rawAnchorInput, before[ln - 1]!);
+            if (m.score < 0.90) continue;
             if (isInsert) {
               const candStart = start === total + 1 ? ln + 1 : ln;
-              fullHits.push({ ln: candStart, endLn: candStart - 1, score: sc });
+              fullHits.push({ ln: candStart, anchorLn: ln, endLn: candStart - 1, score: m.score, anchor: m.anchor });
             } else {
               const candEnd = ln + span;
               if (candEnd > total) continue;
               const endCheck = refineEndLineWithEndText(before, ln, candEnd, edit.endText, true);
               if (!endCheck.ok) continue;
-              fullHits.push({ ln, endLn: endCheck.endLine, score: (sc + endCheck.score) / 2 });
+              fullHits.push({ ln, anchorLn: ln, endLn: endCheck.endLine, score: (m.score + endCheck.score) / 2, anchor: m.anchor });
             }
           }
           fullHits.sort((a, b) => b.score - a.score);
@@ -416,14 +441,15 @@ function resolveSingleHunk(
         if (fullBest) {
           resolvedStart = fullBest.ln;
           resolvedEnd = fullBest.endLn;
-          matchedAnchorLine = before[(isInsert && resolvedStart > total ? total : resolvedStart) - 1]!;
+          rawAnchor = fullBest.anchor;
+          matchedAnchorLine = before[fullBest.anchorLn - 1]!;
           anchorVerified = true;
           alignedNote = `Auto-aligned ${label} lines ${start}-${effectiveEnd} -> ${resolvedStart}-${resolvedEnd} via unique start_text in file.`;
         } else {
           const win = renderNumberedWindow(displayPath, before, Math.max(1, start - ERROR_WINDOW_RADIUS), Math.min(total, Math.max(effectiveEnd, start) + ERROR_WINDOW_RADIUS));
           const extraMatches: string[] = [];
           for (let ln = 1; ln <= total; ln++) {
-            if (lineAnchorScore(rawAnchor, before[ln - 1]!) >= 0.80) {
+            if (anchorMatch(rawAnchorInput, before[ln - 1]!).score >= 0.80) {
               extraMatches.push(`  ${ln}: ${before[ln - 1]!}`);
               if (extraMatches.length >= 4) break;
             }
@@ -549,7 +575,7 @@ export function applyAnchoredLineEdits(
   }
   const allowSelfHeal = options.selfHeal !== false;
   const localRelocRadius = options.localRelocRadius ?? LOCAL_RELOC_RADIUS;
-  const { eol, trailingNewline, lines: before } = splitFileLines(rawText);
+  const { bom, eol, trailingNewline, lines: before } = splitFileLines(rawText);
   const resolved: ResolvedLineEdit[] = [];
 
   for (let i = 0; i < edits.length; i++) {
@@ -583,7 +609,8 @@ export function applyAnchoredLineEdits(
 
   const keepTrailingNewline = trailingNewline || (before.length === 0 && after.length > 0);
   const joined = after.join("\n") + (keepTrailingNewline && after.length > 0 ? "\n" : "");
-  const content = eol === "\r\n" ? joined.replaceAll("\n", "\r\n") : joined;
+  const body = eol === "\r\n" ? joined.replaceAll("\n", "\r\n") : joined;
+  const content = bom ? `\uFEFF${body}` : body;
 
   return {
     content,
@@ -825,8 +852,10 @@ export class LineViewTracker {
     newContentSha: string,
     result: AppliedBatchLineEdit,
     windows: readonly { firstShown: number; lastShown: number }[],
+    beforeSha?: string,
   ): void {
-    const prev = this.files.get(canonicalPath);
+    const rawPrev = this.files.get(canonicalPath);
+    const prev = rawPrev && (!beforeSha || rawPrev.sha256 === beforeSha) ? rawPrev : undefined;
     if (prev?.seen === "all") {
       this.files.set(canonicalPath, { sha256: newContentSha, seen: "all", displayPath, totalLines: result.after.length });
       return;
@@ -953,30 +982,40 @@ export class LineViewTracker {
    */
   syncWithActiveMessages(messages: readonly Record<string, any>[]): void {
     if (this.files.size === 0) return;
-    const visibleByPath = new Map<string, Set<number> | "all">();
+    interface VisibleEntry {
+      all: boolean;
+      windows: { totalLines: number; lines: Set<number> }[];
+    }
+    const visibleByPath = new Map<string, VisibleEntry>();
+    const normPath = (raw: string) => raw.trim().replaceAll("\\", "/").replace(/^\.\//, "");
+    const getEntry = (raw: string): VisibleEntry | undefined => {
+      const clean = normPath(raw);
+      if (!clean) return undefined;
+      let entry = visibleByPath.get(clean);
+      if (!entry) {
+        entry = { all: false, windows: [] };
+        visibleByPath.set(clean, entry);
+      }
+      return entry;
+    };
     const markAll = (raw: string) => {
-      const clean = raw.trim().replace(/^\.\//, "");
-      if (clean) visibleByPath.set(clean, "all");
+      const entry = getEntry(raw);
+      if (entry) entry.all = true;
     };
-    const markLine = (raw: string, ln: number, total: number) => {
-      const clean = raw.trim().replace(/^\.\//, "");
-      if (!clean) return;
-      const cur = visibleByPath.get(clean);
-      if (cur === "all") return;
-      const set = cur ?? new Set<number>();
-      set.add(ln);
-      if (total > 0 && set.size >= total) visibleByPath.set(clean, "all");
-      else visibleByPath.set(clean, set);
-    };
+    const writePathByCallId = new Map<string, string>();
+    const looksLikeToolError = (text: string) =>
+      /^(?:Error:|RWKV_|Tool .* (?:not found|failed)|Validation failed|Invalid |ENOENT:|EACCES:|EISDIR:|Permission denied)/i.test(text.trim());
 
     for (const msg of messages) {
       if (msg?.role === "assistant" && Array.isArray(msg.tool_calls)) {
         for (const tc of msg.tool_calls) {
           const fn = tc?.function ?? tc;
-          if (fn?.name === "write") {
+          if (fn?.name === "write" && typeof tc?.id === "string" && tc.id) {
             try {
               const args = typeof fn.arguments === "string" ? JSON.parse(fn.arguments) : fn.arguments;
-              if (typeof args?.path === "string") markAll(args.path);
+              if (typeof args?.path === "string" && args.path.trim()) {
+                writePathByCallId.set(tc.id, args.path.trim());
+              }
             } catch { /* ignore */ }
           }
         }
@@ -985,46 +1024,80 @@ export class LineViewTracker {
       const text = typeof msg.content === "string"
         ? msg.content
         : Array.isArray(msg.content) ? msg.content.map((p: any) => (typeof p?.text === "string" ? p.text : "")).join("\n") : "";
-      let activePath: string | undefined;
-      let activeTotal = 0;
+      if (typeof msg.tool_call_id === "string" && writePathByCallId.has(msg.tool_call_id)) {
+        if (!looksLikeToolError(text)) {
+          markAll(writePathByCallId.get(msg.tool_call_id)!);
+        }
+      }
+      let activeEntry: VisibleEntry | undefined;
+      let activeWindow: { totalLines: number; lines: Set<number> } | undefined;
       for (const line of text.split("\n")) {
+        if (line.trimStart().startsWith("How the file would have looked:")) {
+          // Never treat rejected syntax-error previews as real lines on disk.
+          break;
+        }
         const hdr = parseFileHeaderLine(line);
         if (hdr) {
-          activePath = hdr.displayPath;
-          activeTotal = hdr.totalLines;
-          if (activeTotal === 0) markAll(activePath);
+          activeEntry = getEntry(hdr.displayPath);
+          if (hdr.totalLines === 0) {
+            if (activeEntry) activeEntry.all = true;
+            activeWindow = undefined;
+          } else if (activeEntry) {
+            activeWindow = { totalLines: hdr.totalLines, lines: new Set<number>() };
+            activeEntry.windows.push(activeWindow);
+          }
           continue;
         }
-        if (!activePath) continue;
+        if (!activeEntry || !activeWindow) continue;
         const mLine = /^(\d+): /.exec(line);
         if (mLine) {
-          markLine(activePath, Number(mLine[1]), activeTotal);
+          activeWindow.lines.add(Number(mLine[1]));
+          if (activeWindow.totalLines > 0 && activeWindow.lines.size >= activeWindow.totalLines) {
+            activeEntry.all = true;
+          }
         } else if (line.trim() === "") {
-          activePath = undefined;
+          activeWindow = undefined;
         }
       }
     }
 
     for (const [canonicalPath, info] of [...this.files.entries()]) {
-      const disp = info.displayPath.replace(/^\.\//, "");
-      let matchedView: Set<number> | "all" | undefined;
-      for (const [visPath, visLines] of visibleByPath.entries()) {
-        if (visPath === disp || canonicalPath === visPath || canonicalPath.endsWith(`/${visPath}`) || disp.endsWith(`/${visPath}`)) {
-          if (visLines === "all" || matchedView === "all") {
-            matchedView = "all";
+      const disp = normPath(info.displayPath);
+      const canonNorm = normPath(canonicalPath);
+      let isAll = false;
+      const currentGenLines = new Set<number>();
+      let hasCurrentGen = false;
+      let hasStalePreEdit = false;
+
+      for (const [visPath, visEntry] of visibleByPath.entries()) {
+        if (visPath !== disp && visPath !== canonNorm) continue;
+        if (visEntry.all) isAll = true;
+        for (const win of visEntry.windows) {
+          if (win.lines.size === 0) continue;
+          if (win.totalLines === info.totalLines) {
+            hasCurrentGen = true;
+            for (const n of win.lines) currentGenLines.add(n);
           } else {
-            const merged = matchedView ? new Set(matchedView) : new Set<number>();
-            for (const n of visLines) merged.add(n);
-            matchedView = merged;
+            hasStalePreEdit = true;
           }
         }
       }
-      if (!matchedView || (matchedView !== "all" && matchedView.size === 0)) {
+
+      if (isAll) {
+        info.seen = "all";
+      } else if (!hasCurrentGen && !hasStalePreEdit) {
         this.files.delete(canonicalPath);
+      } else if (hasStalePreEdit) {
+        // An earlier pre-edit read is still visible in active messages: preserve the post-edit
+        // shifted ranges recorded by `recordBatchEdit` instead of overwriting them with unshifted numbers.
+        if (info.seen !== "all" && hasCurrentGen) {
+          for (const n of currentGenLines) info.seen.add(n);
+          if (info.totalLines > 0 && info.seen.size >= info.totalLines) info.seen = "all";
+        }
       } else {
-        info.seen = matchedView === "all" || (info.totalLines > 0 && matchedView.size >= info.totalLines)
+        info.seen = info.totalLines > 0 && currentGenLines.size >= info.totalLines
           ? "all"
-          : matchedView;
+          : currentGenLines;
       }
     }
   }
@@ -1290,7 +1363,7 @@ export function createLineModeTools(
           if (!rawPath) throw new Error("read requires a non-empty path.");
           const ext = posix.extname(rawPath.replaceAll("\\", "/")).toLowerCase();
           if (IMAGE_EXTENSIONS.has(ext)) {
-            return fallbackExec(id, { path: rawPath }, signal, onUpdate, ctx);
+            return fallbackExec(id, { path: normalizeWorkspaceAlias(cwd, rawPath) }, signal, onUpdate, ctx);
           }
           const { absPath, displayPath, note } = await resolveExistingFile(rawPath, cwd, fs, tolerance);
           const buf = await fs.readFile(absPath);
@@ -1380,7 +1453,12 @@ export function createLineModeTools(
 
           if (tolerance) {
             const allAnchorsVerified = applied.hunks.every((h) => h.anchorVerified);
-            const unseenErr = tracker.checkEditAllowed(absPath, displayPath, beforeSha, editInputs, beforeLines.length, {
+            const resolvedChecks: LineEditInput[] = applied.hunks.map((h) => ({
+              ...editInputs[h.index]!,
+              startLine: h.startLine,
+              endLine: h.endLine,
+            }));
+            const unseenErr = tracker.checkEditAllowed(absPath, displayPath, beforeSha, resolvedChecks, beforeLines.length, {
               allAnchorsVerified,
             });
             if (unseenErr) throw new Error(unseenErr);
@@ -1396,7 +1474,7 @@ export function createLineModeTools(
           await fs.writeFile(absPath, applied.content);
           const afterSha = sha256(applied.content);
           const summary = formatBatchLineEditSummary(displayPath, applied);
-          tracker.recordBatchEdit(absPath, displayPath, afterSha, applied, summary.windows);
+          tracker.recordBatchEdit(absPath, displayPath, afterSha, applied, summary.windows, beforeSha);
           const fullOut = note ? `${note}\n${summary.text}` : summary.text;
           return {
             content: [{ type: "text" as const, text: fullOut }],
@@ -1412,9 +1490,10 @@ export function createLineModeTools(
       return {
         ...wrappedWrite,
         async execute(id: string, args: any, signal?: AbortSignal, onUpdate?: unknown, ctx?: any) {
-          const res = await origExec(id, args, signal, onUpdate, ctx);
           const cwd = ctx?.cwd || baseCwd;
           const rawPath = typeof args?.path === "string" ? args.path.trim() : "";
+          const normArgs = rawPath ? { ...args, path: normalizeWorkspaceAlias(cwd, rawPath) } : args;
+          const res = await origExec(id, normArgs, signal, onUpdate, ctx);
           if (rawPath && typeof args?.content === "string") {
             const absPath = resolveIn(cwd, rawPath);
             tracker.recordWrite(absPath, toDisplayPath(cwd, absPath), sha256(args.content), splitFileLines(args.content).lines.length);

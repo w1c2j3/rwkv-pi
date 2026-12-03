@@ -496,7 +496,14 @@ function runProcess(
       env: options.env ?? process.env,
     });
     const stdout: Buffer[] = [], stderr: Buffer[] = [];
-    let total = 0, failed: Error | undefined;
+    let total = 0, failed: Error | undefined, settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      fn();
+    };
     const stop = (reason: string) => {
       failed ??= new Error(reason);
       try { child.kill("SIGKILL"); } catch { /* exited */ }
@@ -512,14 +519,17 @@ function runProcess(
     };
     child.stdout.on("data", (c: Buffer) => collect(stdout, c));
     child.stderr.on("data", (c: Buffer) => collect(stderr, c));
-    child.once("error", (err) => { failed = err; });
+    child.once("error", (err) => {
+      failed = err;
+      finish(() => reject(err));
+    });
     child.stdin.on("error", () => {});
     child.stdin.end(options.input);
     child.once("close", (code) => {
-      if (timer) clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
-      if (failed) reject(failed);
-      else accept({ exitCode: code ?? 137, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) });
+      finish(() => {
+        if (failed) reject(failed);
+        else accept({ exitCode: code ?? 137, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) });
+      });
     });
   });
 }
@@ -527,6 +537,7 @@ function runProcess(
 export class HarborImageCache {
   private readonly inFlight = new Map<string, Promise<string>>();
   private readonly remainingRefs = new Map<string, number>();
+  private readonly imageRefs = new Map<string, number>();
 
   registerPlannedTasks(tasks: readonly { task: HarborTaskSpec; count: number }[]): void {
     for (const { task, count } of tasks) {
@@ -613,13 +624,19 @@ export class HarborImageCache {
       }
       return imageTag;
     });
+    this.imageRefs.set(imageTag, (this.imageRefs.get(imageTag) ?? 0) + 1);
     return { imageTag, isContextSpecific: true };
   }
 
   async release(task: HarborTaskSpec, prepared: PreparedTaskImage, cleanupContextImages = false): Promise<void> {
     const left = (this.remainingRefs.get(task.id) ?? 1) - 1;
     this.remainingRefs.set(task.id, Math.max(0, left));
-    if (cleanupContextImages && prepared.isContextSpecific && left <= 0) {
+    let imageLeft = left;
+    if (prepared.isContextSpecific) {
+      imageLeft = Math.max(0, (this.imageRefs.get(prepared.imageTag) ?? 1) - 1);
+      this.imageRefs.set(prepared.imageTag, imageLeft);
+    }
+    if (cleanupContextImages && prepared.isContextSpecific && left <= 0 && imageLeft <= 0) {
       await runProcess("docker", ["image", "rm", "-f", prepared.imageTag], { timeoutMs: 30_000 }).catch(() => {});
       this.inFlight.delete(prepared.imageTag);
     }

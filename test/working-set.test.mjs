@@ -161,4 +161,21 @@ test("buildRuleKvEntries and PagedDocumentStore cap KV table cleanly while retai
   const ret = store.retrieve("《南溪航道规程》XK-402船闸", 1600);
   assert.match(ret.text, /=== doc:\/\/big\.md \(lines \d+-\d+ of \d+\) ===/);
   assert.match(ret.text, /白鹭调度中心/);
+
+  // renderKvTable must honor maxEntries < 20 even when many pages match the query
+  const capped = store.renderKvTable("常规段落 水位 流量 堤坝", (s) => Math.ceil(s.length / 2), 8, 5000);
+  const rowCount = capped.split("\n").filter((l) => l.startsWith("- ") && !l.startsWith("- (+")).length;
+  assert.ok(rowCount <= 8, `expected <=8 KV rows for maxEntries=8, got ${rowCount}`);
+
+  // Branch B must never emit an orphaned assistant message before the active user turn
+  const folded = foldWorkingSetRequest({
+    messages: [
+      { role: "system", content: "You are helpful." },
+      { role: "user", content: "Long question ".repeat(90) },
+      { role: "assistant", content: "Short answer." },
+      { role: "user", content: "Huge doc:\n" + "Fact line alpha beta gamma.\n".repeat(300) + "\nQuestion?" },
+    ],
+  }, { budgetTokens: 1200, externalizeTokens: 600 });
+  const nonSys = folded.request.messages.filter((m) => m.role !== "system");
+  assert.equal(nonSys[0].role, "user", "first non-system message must never be an orphaned assistant");
 });

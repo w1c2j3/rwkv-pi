@@ -321,3 +321,20 @@ test("prepareTolerantArguments normalizes old_string/new_string and top-level te
     { path: "c.ts", edits: [{ start_line: 1, end_line: 1, start_text: "x", new_text: "y" }] },
   );
 });
+
+test("TS syntax guard allows enum and parameter properties, and findRegion respects trailing newline", async () => {
+  const beforeTs = "export const x = 1;\n";
+  const afterTs = "export enum Mode { Fast = 1, Slow = 2 }\nexport class Box { constructor(private readonly v: number) {} }\n";
+  assert.equal(await introducedEditSyntaxError(beforeTs, afterTs, "mod.ts"), undefined);
+
+  // oldText ending with \n must NOT match mid-line
+  const mid = findRegion('const msg = "hello world";\n', "hello\n");
+  assert.equal(mid.kind, "none");
+
+  // similarRegion with endsWithNewline consumes the line's trailing \n so no blank line is inserted
+  const src = "function computeTotal(items) {\n  return items.reduce((a, b) => a + b, 0);\n}\n";
+  const sim = findRegion(src, "function computeTotal(items) {\n  return items.reduce((a, b) => a + b, 1);\n");
+  assert.equal(sim.kind, "match");
+  assert.equal(sim.match.level, "similar");
+  assert.equal(src.slice(sim.match.start, sim.match.end).endsWith("\n"), true);
+});

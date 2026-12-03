@@ -538,3 +538,60 @@ test("createLineModeTools resolves Windows drive-letter workspace paths cleanly 
   assert.match(editRes.content[0].text, /=== textindex\/index\.py \(lines 1-2 of 2\) ===/);
   assert.equal(files.get("F:\\rwkv-win-e2e\\demos\\06-textindex\\textindex\\index.py"), "def search(q):\n    return [q]\n");
 });
+
+test("line-edit preserves numeric keys, BOM, EOF-insert indent, and exact-path tracker sync", async () => {
+  // 1. Numeric-keyed anchor lines (`200: "OK",`) must match without stripping `200: `
+  const mapFile = "STATUS = {\n    200: \"OK\",\n    404: \"Not Found\",\n}\n";
+  const resNum = applyAnchoredLineEdits(mapFile, "http.py", [
+    { startLine: 2, endLine: 2, startText: "    200: \"OK\",", newText: "    200: \"Success\"," },
+  ]);
+  assert.ok(!("error" in resNum), "error" in resNum ? resNum.error : "");
+  assert.match(resNum.content, /200: "Success",/);
+
+  // 2. UTF-8 BOM is preserved across line edits
+  const bomFile = "\uFEFFalpha = 1\nbeta = 2\n";
+  const resBom = applyAnchoredLineEdits(bomFile, "bom.py", [
+    { startLine: 2, endLine: 2, startText: "beta = 2", newText: "beta = 3" },
+  ]);
+  assert.ok(!("error" in resBom));
+  assert.ok(resBom.content.startsWith("\uFEFF"), "BOM must be preserved");
+  assert.equal(resBom.content, "\uFEFFalpha = 1\nbeta = 3\n");
+
+  // 3. EOF-insert relocation when file has a trailing blank line preserves new_text indentation
+  const eofFile = "def f():\n    x = 1\n    y = 2\n\n";
+  const resEof = applyAnchoredLineEdits(eofFile, "eof.py", [
+    { startLine: 5, endLine: 4, startText: "    y = 2", newText: "    return x + y" },
+  ]);
+  assert.ok(!("error" in resEof), "error" in resEof ? resEof.error : "");
+  assert.equal(resEof.content, "def f():\n    x = 1\n    y = 2\n    return x + y\n\n");
+
+  // 4. syncWithActiveMessages must NOT collide index.ts with src/index.ts, nor trust syntax-rejection previews
+  const tracker = new LineViewTracker();
+  tracker.recordRead("/ws/src/index.ts", "src/index.ts", "sha-src", 1, 2, 10);
+  tracker.syncWithActiveMessages([
+    { role: "tool", tool_call_id: "r1", content: "=== index.ts (lines 1-2 of 2) ===\n1: a\n2: b" },
+  ]);
+  assert.match(
+    tracker.checkEditAllowed("/ws/src/index.ts", "src/index.ts", "sha-src", [{ startLine: 5, endLine: 5, startText: "", newText: "x" }], 10) ?? "",
+    /Cannot edit src\/index\.ts before reading/,
+  );
+
+  // 5. syncWithActiveMessages preserves shifted line numbers when pre-edit read is still visible
+  const tracker2 = new LineViewTracker();
+  tracker2.recordRead("/ws/a.py", "a.py", "sha1", 1, 5, 10);
+  const bigFile = Array.from({ length: 10 }, (_, i) => `line_${i + 1} = ${i + 1}`).join("\n") + "\n";
+  const ed = applyAnchoredLineEdits(bigFile, "a.py", [
+    { startLine: 2, endLine: 2, startText: "line_2 = 2", newText: "line_2a = 2\nline_2b = 2\nline_2c = 2" },
+  ]);
+  assert.ok(!("error" in ed));
+  tracker2.recordBatchEdit("/ws/a.py", "a.py", "sha2", ed, [{ firstShown: 1, lastShown: 5 }], "sha1");
+  tracker2.syncWithActiveMessages([
+    { role: "tool", tool_call_id: "r_pre", content: "=== a.py (lines 1-5 of 10) ===\n1: line_1 = 1\n2: line_2 = 2\n3: line_3 = 3\n4: line_4 = 4\n5: line_5 = 5" },
+    { role: "tool", tool_call_id: "e_post", content: "=== a.py (lines 1-5 of 12) ===\n1: line_1 = 1\n2: line_2a = 2\n3: line_2b = 2\n4: line_2c = 2\n5: line_3 = 3" },
+  ]);
+  // Shifted lines 6 and 7 (originally 4 and 5) remain seen
+  assert.equal(
+    tracker2.checkEditAllowed("/ws/a.py", "a.py", "sha2", [{ startLine: 7, endLine: 7, startText: "", newText: "z" }], 12),
+    undefined,
+  );
+});

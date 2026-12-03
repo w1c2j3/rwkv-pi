@@ -115,6 +115,7 @@ export function repeatedIdenticalCall(messages: readonly Message[], name: string
 
   // Collect recent unblocked single-tool turns from newest to oldest, stopping at any user message or multi-tool batch.
   const recent: { callKey: string; resultKey: string; isError: boolean }[] = [];
+  let prevWasRepeatGuardBlock = false;
   for (let cur = index; cur >= 1 && recent.length < limit * 2; cur -= 2) {
     const toolResult = messages[cur];
     const assistant = messages[cur - 1];
@@ -124,7 +125,10 @@ export function repeatedIdenticalCall(messages: readonly Message[], name: string
     if (calls.length !== 1 || !call || call.id !== toolResult.toolCallId) break;
     // An earlier block by this guard is neutral: it carries no new observation.
     const blocked = toolResult.isError && toolResult.content.some(part => part.type === "text" && part.text.startsWith(REPEAT_GUARD_PREFIX));
-    if (blocked) continue;
+    if (blocked) {
+      if (recent.length === 0) prevWasRepeatGuardBlock = true;
+      continue;
+    }
     recent.push({
       callKey: canonical([call.name, call.arguments]),
       resultKey: canonical([toolResult.isError, toolResult.content]),
@@ -145,24 +149,25 @@ export function repeatedIdenticalCall(messages: readonly Message[], name: string
     }
   }
 
-  // 2. Period-2 ping-pong loop (`A -> B -> A -> B -> [A]`): catches alternating read/check loops (including mixed ok/error pairs)
-  // when neither operation's arguments nor observations changed across `limit` full cycles.
+  // 2. Period-2 ping-pong loop (`A -> B -> A -> B -> [A]` or `[A blocked] -> [B]`): catches alternating read/check loops
+  // (including mixed ok/error pairs) when neither operation's arguments nor observations changed across `limit` full cycles.
   if (limit >= 2 && recent.length >= limit * 2) {
-    const window = recent.slice(0, limit * 2); // newest-first: [B2, A2, B1, A1] when proposing A3
-    const partnerCall = window[0]!.callKey;
-    const partnerRes = window[0]!.resultKey;
-    const selfRes = window[1]!.resultKey;
-    if (partnerCall !== target) {
+    const window = recent.slice(0, limit * 2); // newest-first: [B2, A2, B1, A1]
+    const p0Call = window[0]!.callKey;
+    const p0Res = window[0]!.resultKey;
+    const p1Call = window[1]!.callKey;
+    const p1Res = window[1]!.resultKey;
+    if (p0Call !== p1Call) {
       let pingPong = true;
       for (let i = 0; i < limit * 2; i++) {
         const entry = window[i]!;
         if (i % 2 === 0) {
-          if (entry.callKey !== partnerCall || entry.resultKey !== partnerRes) { pingPong = false; break; }
+          if (entry.callKey !== p0Call || entry.resultKey !== p0Res) { pingPong = false; break; }
         } else {
-          if (entry.callKey !== target || entry.resultKey !== selfRes) { pingPong = false; break; }
+          if (entry.callKey !== p1Call || entry.resultKey !== p1Res) { pingPong = false; break; }
         }
       }
-      if (pingPong) {
+      if (pingPong && (target === p1Call || (prevWasRepeatGuardBlock && target === p0Call))) {
         return `${REPEAT_GUARD_PREFIX} ${name} 与另一操作已交替重复 ${limit} 轮且参数与结果完全未变，本次未执行。不要再重复探查同一目录或路径，请直接执行下一步创建/修改操作，或给出最终答案。`;
       }
     }
@@ -177,13 +182,14 @@ export function repeatedWorklistSpin(messages: readonly Message[], name: string,
   if (messages[index]?.role === "assistant") index--;
   let consecutive = 0;
   while (index >= 1 && consecutive < limit) {
-    const toolResult = messages[index];
-    const assistant = messages[index - 1];
-    if (toolResult?.role !== "toolResult" || assistant?.role !== "assistant") return;
+    if (messages[index]?.role !== "toolResult") return;
+    while (index >= 0 && messages[index]?.role === "toolResult") index--;
+    const assistant = messages[index];
+    if (assistant?.role !== "assistant") return;
     const calls = assistant.content.filter((block) => block.type === "toolCall");
     if (!calls.length || !calls.every((call) => WORKLIST_NAMES.has(call.name))) return;
     consecutive++;
-    index -= 2;
+    index--;
   }
   if (consecutive < limit) return;
   return `${WORKLIST_SPIN_PREFIX} 已连续调用 ${consecutive} 次工单工具而未执行工作区工具，本次未执行。请先使用工作区工具（read/edit/write/bash）推进当前子目标，若全部子目标均已完成请直接作答。`;

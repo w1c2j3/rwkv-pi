@@ -351,16 +351,28 @@ function parseTurnGroups(
     const msg = slice[i]!;
     if (msg.role === "assistant" && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
       const calls = extractToolCalls(msg);
+      const callById = new Map(calls.map((c) => [c.id, c]));
       const pending = new Set(calls.map((c) => c.id).filter(Boolean));
       const groupMsgs: OpenAIMessage[] = [msg];
       let j = i + 1;
       let allOk = true;
+      let toolResultIdx = 0;
       while (j < slice.length && slice[j]!.role === "tool") {
         const rawTool = slice[j]!;
         const toolMsg = slimOversizedToolMessage(rawTool, maxResultTokens, count);
         groupMsgs.push(toolMsg);
         if (typeof rawTool.tool_call_id === "string") pending.delete(rawTool.tool_call_id);
-        if (rawTool.isError === true || isErrorResultText(messageText(rawTool.content))) allOk = false;
+        const text = messageText(rawTool.content);
+        const matchedCall = (typeof rawTool.tool_call_id === "string" ? callById.get(rawTool.tool_call_id) : undefined) ?? calls[toolResultIdx];
+        const isWlCall = matchedCall ? isWorklistTool(matchedCall.name) : false;
+        if (
+          rawTool.isError === true
+          || isErrorResultText(text)
+          || (isWlCall && !text.trimStart().startsWith("Todo list:"))
+        ) {
+          allOk = false;
+        }
+        toolResultIdx++;
         j++;
         if (pending.size === 0 && (j >= slice.length || slice[j]!.role !== "tool")) break;
       }
@@ -593,6 +605,7 @@ export function foldWorklistRequest(
     return { request: { ...request, messages: [...systemMessages, ...conversation] }, promptTokens: tok, folded: false, nudged: false };
   }
 
+  const hadPriorTurns = userIndices.length > 1;
   const priorTurns: OpenAIMessage[][] = [];
   for (let t = 0; t < userIndices.length - 1; t++) {
     const from = t === 0 ? 0 : userIndices[t]!;
@@ -664,7 +677,7 @@ export function foldWorklistRequest(
     const unclosedWorklist = lastCheckpoint === undefined ? [...subTools].reverse().find((g) => g.ok && g.isWorklist) : undefined;
 
     let keptGroups: TurnGroup[];
-    let didFold = priorTurns.length > 0;
+    let didFold = hadPriorTurns;
 
     if (lastCheckpoint !== undefined) {
       didFold = true;
@@ -890,12 +903,19 @@ export class PiWorklistState {
 
   update(input: TodoUpdateInput, branch?: readonly Record<string, any>[]): string {
     const hydrated = this.hydrateFromBranch(branch);
-    const backToBack = hydrated ? hydrated.backToBackComplete : this.completedSinceWorkspaceStep;
+    let backToBack: boolean;
     if (hydrated && hydrated.turn !== this.turn) {
       this.turn = hydrated.turn;
       this.items = hydrated.items;
+      this.completedSinceWorkspaceStep = hydrated.backToBackComplete;
+      backToBack = hydrated.backToBackComplete;
     } else if (hydrated && this.items.length === 0 && hydrated.items.length > 0) {
       this.items = hydrated.items;
+      backToBack = hydrated.backToBackComplete || this.completedSinceWorkspaceStep;
+    } else if (hydrated) {
+      backToBack = hydrated.backToBackComplete || this.completedSinceWorkspaceStep;
+    } else {
+      backToBack = this.completedSinceWorkspaceStep;
     }
     const statusNorm = normalizeWorklistStatus(input.status);
     if (statusNorm === "completed" && backToBack) {

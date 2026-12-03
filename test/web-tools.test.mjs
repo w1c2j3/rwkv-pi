@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { assertPublicHttpUrl, createWebTools } from "../dist/web-tools.js";
+import { assertPublicHttpUrl, createWebTools, focusAndSpillWebContent } from "../dist/web-tools.js";
 
 test("web_search and web_fetch format DeepSeek tool responses and block private fetch URLs", async () => {
   const calls = [];
@@ -113,4 +113,24 @@ test("DSH retrieval mode merges multi-query searches, focuses long pages without
   assert.match(f1.content[0].text, /PEP 703 free-threaded mode arrived in Python 3.13\.0/);
   assert.match(f1.content[0].text, /\/tmp\/dsh-spill\/page-1\.txt/);
   assert.doesNotMatch(f1.content[0].text, /nextOffset/);
+});
+
+test("web-tools blocks IPv6/trailing-dot private hosts, respects small maxChars, and does not poison failed searches", async () => {
+  for (const bad of ["http://localhost./a", "http://[::]/a", "http://[::ffff:127.0.0.1]/a", "http://[fd00::1]/a", "http://[fe80::1]/a"]) {
+    assert.throws(() => assertPublicHttpUrl(bad), /Public HTTP\(S\) URL/);
+  }
+  const focused = focusAndSpillWebContent("A".repeat(4000), "hint", 600);
+  assert.ok(focused.body.length < 900, `expected focused body bounded near 600 chars, got ${focused.body.length}`);
+
+  let attempts = 0;
+  const flakyFetch = async () => {
+    attempts++;
+    if (attempts === 1) return new Response("service unavailable", { status: 503 });
+    return new Response(JSON.stringify({ results: [{ title: "OK", url: "https://example.org/doc", snippet: "ok" }] }), { status: 200 });
+  };
+  const tools = createWebTools({ RWKV_WEB_API_URL: "http://172.17.0.1:18481/v1/tools", RWKV_WEB_FORMAT: "dsh" }, { fetchImpl: flakyFetch });
+  await assert.rejects(tools[0].execute("s1", { query: "retryable query" }), /HTTP 503/);
+  const ok = await tools[0].execute("s2", { query: "retryable query" });
+  assert.match(ok.content[0].text, /\[S1\]/);
+  assert.doesNotMatch(ok.content[0].text, /repeats a successful call/);
 });

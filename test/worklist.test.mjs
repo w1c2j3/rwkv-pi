@@ -217,3 +217,30 @@ test("end-to-end harness + buildDataset SFT export with RWKV_HISTORY_MODE=workli
     await rm(outDir, { recursive: true, force: true });
   }
 });
+
+test("worklist rejects failed todo_update as checkpoint and blocks parallel same-turn back-to-back completions", () => {
+  // 1. Failed todo_update without "Error:" prefix must NOT fold prior workspace steps
+  const req = {
+    messages: [
+      { role: "system", content: "sys" },
+      { role: "user", content: "Fix bug" },
+      { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: '{"path":"a.py"}' } }] },
+      { role: "tool", tool_call_id: "c1", content: "IMPORTANT_UNFOLDED_CONTENT\n" },
+      { role: "assistant", content: "", tool_calls: [{ id: "c2", type: "function", function: { name: "todo_update", arguments: '{"id":1,"status":"completed","note":"saved"}' } }] },
+      { role: "tool", tool_call_id: "c2", content: "Cannot mark another item completed immediately after a previous completion" },
+    ],
+  };
+  const res = foldWorklistRequest(req, { foldTriggerTokens: 0, keepRecentPairs: 0 });
+  const joined = JSON.stringify(res.request.messages);
+  assert.match(joined, /IMPORTANT_UNFOLDED_CONTENT/, "failed todo_update must not fold away earlier workspace reads");
+
+  // 2. Parallel same-turn completions with stale branch snapshot must block the 2nd completion
+  const state = new PiWorklistState();
+  const branch = [{ type: "message", message: { role: "user", content: "Task" } }];
+  state.plan(["step 1", "step 2"], branch);
+  state.update({ id: 1, status: "completed", note: "done 1" }, branch);
+  assert.throws(
+    () => state.update({ id: 2, status: "completed", note: "done 2" }, branch),
+    /Cannot mark another item completed/,
+  );
+});

@@ -6,7 +6,7 @@ import { object, WEB_TOOL_NAMES } from "./tasks.js";
 
 export { WEB_TOOL_NAMES };
 
-const PRIVATE_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[?::1\]?|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[0-1])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2})$/i;
+const PRIVATE_HOST = /^(?:localhost\.?|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[?(?:::|::1|::ffff:[^\]/]+|f[cd][0-9a-f]{2}:[^\]]*|fe[89ab][0-9a-f]:[^\]]*)\]?|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[0-1])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2})$/i;
 const DEFAULT_WEB_API_URL = "https://api.deepseek.com/v1/tools";
 const USER_AGENT = "deepseek-harness/0.0.1";
 const COMMON_GENERIC_TLDS = new Set([
@@ -96,7 +96,7 @@ export function focusAndSpillWebContent(
   }
   const headBudget = Math.min(2200, Math.floor(maxChars * 0.28));
   const tailBudget = Math.min(1200, Math.floor(maxChars * 0.15));
-  const middleBudget = Math.max(1600, maxChars - headBudget - tailBudget - 120);
+  const middleBudget = Math.max(0, maxChars - headBudget - tailBudget - 120);
 
   const head = content.slice(0, headBudget);
   const tail = content.slice(content.length - tailBudget);
@@ -202,7 +202,10 @@ function htmlToReadableText(html: string): { title: string; content: string } {
       .replace(/&gt;/gi, ">")
       .replace(/&quot;/gi, '"')
       .replace(/&#39;/gi, "'")
-      .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)));
+      .replace(/&#(\d+);/g, (match, n) => {
+        const cp = Number(n);
+        return Number.isSafeInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+      });
   const title = titleMatch ? decodeEntities(titleMatch[1]!.replace(/\s+/g, " ").trim()) : "";
   const stripped = html
     .replace(/<(?:script|style|noscript|svg|template)[^>]*>[\s\S]*?<\/(?:script|style|noscript|svg|template)>/gi, " ")
@@ -258,27 +261,46 @@ export function createWebToolsController(
   }
 
   async function directFetchFallback(targetUrl: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
-    const safeUrl = assertPublicHttpUrl(targetUrl);
     const combinedSignal = signal
       ? AbortSignal.any([signal, AbortSignal.timeout(Math.min(timeoutMs, 15000))])
       : AbortSignal.timeout(Math.min(timeoutMs, 15000));
-    const resp = await fetchFn(safeUrl, {
-      method: "GET",
-      redirect: "follow",
-      headers: {
-        Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
-        "User-Agent": "Mozilla/5.0 (compatible; rwkv-pi-web-fetch/1.0)",
-      },
-      signal: combinedSignal,
-    });
-    const finalUrl = assertPublicHttpUrl(resp.url || safeUrl);
-    if (!resp.ok) throw new Error(`Direct HTTP ${resp.status} for ${finalUrl}`);
-    const ctype = (resp.headers.get("content-type") || "").toLowerCase();
-    const raw = await resp.text();
-    if (ctype.includes("html") || /<!doctype html|<html/i.test(raw.slice(0, 500))) {
-      return htmlToReadableText(raw);
+    let currentUrl = assertPublicHttpUrl(targetUrl);
+    for (let hop = 0; hop <= 5; hop++) {
+      const resp = await fetchFn(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        headers: {
+          Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
+          "User-Agent": "Mozilla/5.0 (compatible; rwkv-pi-web-fetch/1.0)",
+        },
+        signal: combinedSignal,
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get("location");
+        await resp.body?.cancel().catch(() => {});
+        if (!loc || hop === 5) throw new Error(`Direct HTTP ${resp.status} redirect limit for ${currentUrl}`);
+        currentUrl = assertPublicHttpUrl(new URL(loc, currentUrl).href);
+        continue;
+      }
+      let finalUrl: string;
+      try {
+        finalUrl = assertPublicHttpUrl(resp.url || currentUrl);
+      } catch (err) {
+        await resp.body?.cancel().catch(() => {});
+        throw err;
+      }
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Direct HTTP ${resp.status} for ${finalUrl}`);
+      }
+      const ctype = (resp.headers.get("content-type") || "").toLowerCase();
+      const raw = await resp.text();
+      if (ctype.includes("html") || /<!doctype html|<html/i.test(raw.slice(0, 500))) {
+        return htmlToReadableText(raw);
+      }
+      return { title: finalUrl, content: raw };
     }
-    return { title: finalUrl, content: raw };
+    throw new Error(`Direct HTTP redirect limit for ${currentUrl}`);
   }
 
   async function post(kind: "search" | "fetch", body: object, signal?: AbortSignal): Promise<Record<string, unknown>> {
@@ -349,8 +371,6 @@ export function createWebToolsController(
     const oriQ = boundDeepSeekText(options.getUserQuestion?.() || currentQuestion, 128);
 
     const batches = await Promise.all(freshQueries.map(async (q) => {
-      turnSeenSearch.add(q.toLowerCase());
-      recentQueries.push(q);
       const domains = explicitDomains(q);
       let effectiveQuery = q;
       let addedSite = false;
@@ -370,6 +390,8 @@ export function createWebToolsController(
         data = await post("search", { ...reqBody, query: q }, signal);
         items = Array.isArray(data.results) ? data.results.filter(object) : [];
       }
+      turnSeenSearch.add(q.toLowerCase());
+      recentQueries.push(q);
       return items;
     }));
 

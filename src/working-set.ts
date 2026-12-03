@@ -265,7 +265,7 @@ export class PagedDocumentStore {
       selectedIdxs = this.pages.map((_, i) => i);
     } else {
       const picked = new Set<number>();
-      for (const hit of this.scoreQuery(query).slice(0, 20)) picked.add(hit.idx);
+      for (const hit of this.scoreQuery(query).slice(0, Math.min(20, Math.max(0, maxEntries)))) picked.add(hit.idx);
       const remaining = maxEntries - picked.size;
       if (remaining > 0) {
         for (let k = 0; k < remaining; k++) {
@@ -469,7 +469,6 @@ export function foldWorkingSetRequest(
   if (hasActiveToolCalls) {
     let indexedDocs = 0;
     let retrievedBlocks = 0;
-    const priorStore = new PagedDocumentStore();
     const cleanedPrior: OpenAIMessage[] = [];
 
     for (let t = 0; t < userIndices.length - 1; t++) {
@@ -480,11 +479,12 @@ export function foldWorkingSetRequest(
       const uText = uMsg ? messageText(uMsg.content) : "";
       if (count(uText) > externalizeTokens) {
         indexedDocs++;
+        const turnStore = new PagedDocumentStore();
         const docLabel = `doc://turn-${t + 1}.md`;
-        priorStore.addDocument(docLabel, uText);
-        const aFinal = [...slice].reverse().find((m) => m.role === "assistant" && !Array.isArray(m.tool_calls));
-        const kvTable = priorStore.renderKvTable(query, count, 12, 800);
-        const ret = priorStore.retrieve(query, Math.min(docChars, 1800));
+        turnStore.addDocument(docLabel, uText);
+        const aFinal = [...slice].reverse().find((m) => m.role === "assistant" && (!Array.isArray(m.tool_calls) || m.tool_calls.length === 0));
+        const kvTable = turnStore.renderKvTable(query, count, 12, 800);
+        const ret = turnStore.retrieve(query, Math.min(docChars, 1800));
         retrievedBlocks += ret.blocks;
         cleanedPrior.push({ role: "user", content: `${kvTable}\n\n${ret.text}` });
         if (aFinal) cleanedPrior.push(aFinal);
@@ -530,7 +530,7 @@ export function foldWorkingSetRequest(
 
   const store = new PagedDocumentStore();
   let indexedDocs = 0;
-  const compactPrior: OpenAIMessage[] = [];
+  const compactPriorTurns: OpenAIMessage[][] = [];
   const evidenceNotes: string[] = [];
 
   for (let t = 0; t < userIndices.length - 1; t++) {
@@ -538,16 +538,20 @@ export function foldWorkingSetRequest(
     const to = userIndices[t + 1]!;
     const slice = conv.slice(from, to);
     const uMsg = slice.find((m) => m.role === "user");
-    const aFinal = [...slice].reverse().find((m) => m.role === "assistant" && !Array.isArray(m.tool_calls));
+    const aFinal = [...slice].reverse().find((m) => m.role === "assistant" && (!Array.isArray(m.tool_calls) || m.tool_calls.length === 0));
     const uText = uMsg ? messageText(uMsg.content) : "";
     const aText = aFinal ? messageText(aFinal.content) : "";
 
     if (count(uText) > externalizeTokens) {
       const docLabel = `doc://turn-${t + 1}.md`;
       if (store.addDocument(docLabel, uText).length > 0) indexedDocs++;
+      if (aText.trim()) {
+        evidenceNotes.push(`- T${t + 1}: ${extractCurrentQuery(uText).slice(0, 60)} -> ${aText.trim().slice(0, 120)}`);
+      }
     } else if (uText.trim()) {
-      compactPrior.push({ role: "user", content: uText.trim() });
-      if (aText.trim()) compactPrior.push({ role: "assistant", content: aText.trim().slice(0, 400) });
+      const pair: OpenAIMessage[] = [{ role: "user", content: uText.trim() }];
+      if (aText.trim()) pair.push({ role: "assistant", content: aText.trim().slice(0, 400) });
+      compactPriorTurns.push(pair);
       if (aText.trim()) evidenceNotes.push(`- T${t + 1}: ${uText.trim().slice(0, 60)} -> ${aText.trim().slice(0, 120)}`);
     }
 
@@ -588,10 +592,11 @@ export function foldWorkingSetRequest(
   const priorBudget = Math.floor(budgetTokens * 0.25);
   const trimmedPrior: OpenAIMessage[] = [];
   let priorTok = 0;
-  for (let i = compactPrior.length - 1; i >= 0; i--) {
-    const t = estimateMessageTokens(compactPrior[i]!, count);
+  for (let i = compactPriorTurns.length - 1; i >= 0; i--) {
+    const pair = compactPriorTurns[i]!;
+    const t = pair.reduce((s, m) => s + estimateMessageTokens(m, count), 0);
     if (priorTok + t > priorBudget) break;
-    trimmedPrior.unshift(compactPrior[i]!);
+    trimmedPrior.unshift(...pair);
     priorTok += t;
   }
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { repeatedIdenticalCall, repeatedToolFailure } from "../dist/loop-guard.js";
+import { repeatedIdenticalCall, repeatedToolFailure, repeatedWorklistSpin } from "../dist/loop-guard.js";
 import { readConfig } from "../dist/config.js";
 import { withRwkvTransport } from "../dist/transport.js";
 
@@ -108,4 +108,30 @@ test("withRwkvTransport normalizes Windows drive-letter backslash paths inside s
     "<docs>\n- Main documentation: D:/rwkv-agent/rwkv-pi/node_modules/@earendil-works/pi-coding-agent/README.md\n</docs>",
   );
   assert.equal(seenMessages[1].content, "Keep C:\\raw\\user\\text as-is.");
+});
+
+test("repeatedIdenticalCall blocks post-block ping-pong fallback and repeatedWorklistSpin catches multi-call batches", () => {
+  const turn = (id, name, args, text, isError = false) => [
+    { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id, name, arguments: args }] },
+    { role: "toolResult", toolCallId: id, toolName: name, isError, content: [{ type: "text", text }] },
+  ];
+  const pingPongWithBlock = [
+    ...turn("1", "bash", { command: "ls a" }, "out-a", false),
+    ...turn("2", "bash", { command: "ls b" }, "out-b", false),
+    ...turn("3", "bash", { command: "ls a" }, "out-a", false),
+    ...turn("4", "bash", { command: "ls b" }, "out-b", false),
+    ...turn("5", "bash", { command: "ls a" }, "RWKV_REPEAT_GUARD: blocked", true),
+  ];
+  assert.match(repeatedIdenticalCall(pingPongWithBlock, "bash", { command: "ls b" }, 2) ?? "", /RWKV_REPEAT_GUARD:/);
+
+  // Two consecutive multi-call worklist batches must still trigger repeatedWorklistSpin
+  const wlBatch = (id1, id2) => [
+    { role: "assistant", stopReason: "toolUse", content: [
+      { type: "toolCall", id: id1, name: "todo_plan", arguments: { items: ["a"] } },
+      { type: "toolCall", id: id2, name: "todo_update", arguments: { id: 1, status: "in_progress" } },
+    ] },
+    { role: "toolResult", toolCallId: id1, toolName: "todo_plan", isError: false, content: [{ type: "text", text: "Todo list:" }] },
+    { role: "toolResult", toolCallId: id2, toolName: "todo_update", isError: false, content: [{ type: "text", text: "Todo list:" }] },
+  ];
+  assert.match(repeatedWorklistSpin([...wlBatch("w1", "w2"), ...wlBatch("w3", "w4")], "todo_update", 2) ?? "", /RWKV_WORKLIST_SPIN:/);
 });
