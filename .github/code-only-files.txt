@@ -39,6 +39,7 @@ lightning-source.lock.json
 package-lock.json
 package.json
 patches/lightning/0001-continuous-trajectory-labels.patch
+patches/lightning/0002-mi250-hip-nora-hipblaslt-wkv4.patch
 patches/pi-next/0001-sandboxable-search-tools.patch
 patches/pi/0001-sandboxable-search-tools.patch
 pi-source.lock.json
