@@ -33,7 +33,7 @@ async function endpoint(t) {
   await once(server, "listening");
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   const config = readConfig({ RWKV_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, RWKV_MODEL: "mock-only",
-    RWKV_CONTEXT_WINDOW: "32768", RWKV_MAX_TOKENS: "24576" });
+    RWKV_CONTEXT_WINDOW: "32768", RWKV_MAX_TOKENS: "24576", RWKV_LOCAL_TOKENIZER: "0" });
   return { calls, state, config };
 }
 
@@ -79,4 +79,13 @@ test("pi harness records the budget actually sent and renders Fake Think for an 
   assert.ok(generations[0].body.contents[0].endsWith("Assistant: <think></think>\n"));
   assert.equal(record.steps[0].tokenBudget.inputTokens, 12000);
   assert.equal(record.generation.thinkingLevel, "off");
+});
+
+test("budgetRwkvRequest uses local tokenizer by default with zero remote /v1/tokens/count RTTs", async t => {
+  const { config, calls } = await endpoint(t);
+  const localConfig = { ...config, localTokenizer: true };
+  const result = await budgetRwkvRequest(request, localConfig, new AbortController().signal);
+  assert.ok(result.budget.inputTokens >= 1 && result.budget.inputTokens < 1000);
+  assert.equal(calls.length, 0, "expected zero remote /v1/tokens/count requests when localTokenizer is enabled");
+  await assert.rejects(budgetRwkvRequest(request, localConfig, AbortSignal.abort()), { name: "AbortError" });
 });

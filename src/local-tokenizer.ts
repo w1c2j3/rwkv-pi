@@ -11,7 +11,11 @@ interface CompiledTrie {
   readonly term: Uint8Array;
 }
 
-let cachedTrie: CompiledTrie | null | undefined;
+const cachedTries = new Map<string, CompiledTrie | null>();
+
+export function resetLocalTokenizerCache(): void {
+  cachedTries.clear();
+}
 
 function processVocabFormat(input: string): string {
   if (input.length > 0 && (input[0] === "'" || input[0] === '"')) {
@@ -85,13 +89,31 @@ function processEscapes(input: string, utf8String: boolean, utf8ByteLength: numb
   return Uint8Array.from(out);
 }
 
-function loadPinnedTrie(root = PACKAGE_ROOT): CompiledTrie | null {
-  const vocabPath = join(root, ".upstream/rwkv-lightning/assets/rwkv_vocab_v20230424.txt");
+function resolveVocabPath(root: string, explicitVocabPath?: string): string | null {
+  const candidates = [
+    explicitVocabPath?.trim(),
+    process.env.RWKV_VOCAB_PATH?.trim(),
+    join(root, ".upstream/rwkv-lightning/assets/rwkv_vocab_v20230424.txt"),
+    join(root, "assets/rwkv_vocab_v20230424.txt"),
+    join(root, "rwkv_vocab_v20230424.txt"),
+    join(root, "../bundle/rwkv_vocab_v20230424.txt"),
+    join(root, "bundle/rwkv_vocab_v20230424.txt"),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function loadPinnedTrie(root = PACKAGE_ROOT, explicitVocabPath?: string): CompiledTrie | null {
+  const vocabPath = resolveVocabPath(root, explicitVocabPath);
   const lockPath = join(root, "lightning-source.lock.json");
-  if (!existsSync(vocabPath) || !existsSync(lockPath)) return null;
+  if (!vocabPath) return null;
   const vocabRaw = readFileSync(vocabPath);
-  const lock = JSON.parse(readFileSync(lockPath, "utf8")) as { vocabSha256?: string };
-  if (lock.vocabSha256 && sha256(vocabRaw) !== lock.vocabSha256) return null;
+  if (existsSync(lockPath)) {
+    const lock = JSON.parse(readFileSync(lockPath, "utf8")) as { vocabSha256?: string };
+    if (lock.vocabSha256 && sha256(vocabRaw) !== lock.vocabSha256) return null;
+  }
 
   let capNodes = 131072;
   let next = new Int32Array(capNodes * 256).fill(-1);
@@ -153,18 +175,21 @@ function loadPinnedTrie(root = PACKAGE_ROOT): CompiledTrie | null {
  * without any network RTT or subprocess spawn. Returns `undefined` only if the pinned local
  * vocabulary file is absent or unverified.
  */
-export function countTokensLocal(text: string): number | undefined {
-  if (cachedTrie === undefined) {
+export function countTokensLocal(text: string, explicitVocabPath?: string): number | undefined {
+  const cacheKey = explicitVocabPath?.trim() || process.env.RWKV_VOCAB_PATH?.trim() || "__default__";
+  let trie = cachedTries.get(cacheKey);
+  if (trie === undefined) {
     try {
-      cachedTrie = loadPinnedTrie();
+      trie = loadPinnedTrie(PACKAGE_ROOT, explicitVocabPath);
     } catch {
-      cachedTrie = null;
+      trie = null;
     }
+    cachedTries.set(cacheKey, trie);
   }
-  if (!cachedTrie) return undefined;
+  if (!trie) return undefined;
   const src = Buffer.from(text, "utf8");
   if (src.length === 0) return 0;
-  const { next, term } = cachedTrie;
+  const { next, term } = trie;
   let idx = 0;
   let count = 0;
   while (idx < src.length) {

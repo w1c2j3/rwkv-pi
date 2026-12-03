@@ -55,6 +55,12 @@ export interface RwkvConfig {
   sessionId?: string;
   /** Count prompt and completion tokens locally via the pinned in-memory Lightning byte-trie (`RWKV_LOCAL_TOKENIZER`, default true) to avoid 2 remote `/v1/tokens/count` RTTs per step. */
   localTokenizer?: boolean;
+  /** Optional explicit path to `rwkv_vocab_v20230424.txt` (`RWKV_VOCAB_PATH`) for local token counting. */
+  vocabPath?: string;
+  /** Hard token budget for an unclosed `<think>` block (`RWKV_MAX_THINKING_TOKENS`, default 4096; 0 disables). Exceeding it cancels, trims, closes `</think>`, and continues cleanly. */
+  maxThinkingTokens?: number;
+  /** Max silence between SSE chunks on an open Lightning stream in ms (`RWKV_STREAM_IDLE_TIMEOUT_MS`, default 180000; 0 disables). */
+  streamIdleTimeoutMs?: number;
   adapterId?: string;
   adapterVersion?: string;
   adapterScale?: number;
@@ -183,6 +189,9 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
   if (sessionId && /[\r\n\0]/.test(sessionId)) throw new Error("RWKV_SESSION_ID must not contain control characters.");
   const localTokRaw = env.RWKV_LOCAL_TOKENIZER?.trim() || "1";
   if (!["0", "1"].includes(localTokRaw)) throw new Error("RWKV_LOCAL_TOKENIZER must be 0 or 1.");
+  const vocabPath = env.RWKV_VOCAB_PATH?.trim() || undefined;
+  const maxThinkingTokens = envInteger(env, "RWKV_MAX_THINKING_TOKENS", 4096, 0);
+  const streamIdleTimeoutMs = envInteger(env, "RWKV_STREAM_IDLE_TIMEOUT_MS", 180_000, 0);
   const adapterId = env.RWKV_ADAPTER_ID?.trim() || undefined;
   const adapterVersion = env.RWKV_ADAPTER_VERSION?.trim() || undefined;
   const adapterScale = env.RWKV_ADAPTER_SCALE?.trim() ? Number(env.RWKV_ADAPTER_SCALE) : undefined;
@@ -226,6 +235,9 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
     ...(sampling ? { sampling } : {}),
     ...(sessionId ? { sessionId } : {}),
     localTokenizer: localTokRaw === "1",
+    ...(vocabPath ? { vocabPath } : {}),
+    maxThinkingTokens,
+    streamIdleTimeoutMs,
     ...(adapterId ? { adapterId } : {}),
     ...(adapterVersion ? { adapterVersion } : {}),
     ...(adapterScale !== undefined ? { adapterScale } : {}),

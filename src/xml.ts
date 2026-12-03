@@ -154,20 +154,46 @@ export function jsonCallStart(text: string): number | undefined {
 
 export class ContinuationParser {
   raw = "";
+  private rawBytes = 0;
+  private thinkStart = -1;
+  private thinkEnd = -1;
   private reasonSent = 0;
   private textSent = 0;
   constructor(private thinking: boolean, private tools: any[], private choice: any = "auto", private format: ToolFormat = "xml", private recover = false) {}
   private callStart(text: string) { return this.format === "json" ? jsonCallStart(text) : callStart(text, true); }
   private split() {
     if (!this.thinking) return { reasoning: "", text: this.raw, open: false };
-    const full = "<think" + this.raw;
-    const start = full.indexOf(">");
-    const end = full.indexOf("</think>");
-    return { reasoning: start < 0 ? "" : full.slice(start + 1, end < 0 ? Math.max(start + 1, full.length - 8) : end), text: end < 0 ? "" : full.slice(end + 8), open: end < 0 };
+    const prefixLen = 6; // "<think".length
+    if (this.thinkStart < 0) {
+      const idx = this.raw.indexOf(">");
+      if (idx >= 0) this.thinkStart = prefixLen + idx;
+    }
+    if (this.thinkEnd < 0) {
+      // Search near the newly appended tail (with 8-char overlap for "</think>") to keep push() O(N).
+      const searchFrom = Math.max(0, this.raw.length - 8 - this.lastChunkLen);
+      const rawIdx = this.raw.indexOf("</think>", searchFrom);
+      if (rawIdx >= 0) this.thinkEnd = prefixLen + rawIdx;
+    }
+    const start = this.thinkStart;
+    const end = this.thinkEnd;
+    const fullLen = prefixLen + this.raw.length;
+    if (start < 0) return { reasoning: "", text: "", open: true };
+    if (end < 0) {
+      const safeEnd = Math.max(start + 1, fullLen - 8) - prefixLen;
+      return { reasoning: this.raw.slice(start + 1 - prefixLen, safeEnd), text: "", open: true };
+    }
+    return {
+      reasoning: this.raw.slice(start + 1 - prefixLen, Math.max(start + 1 - prefixLen, end - prefixLen)),
+      text: this.raw.slice(end + 8 - prefixLen),
+      open: false,
+    };
   }
+  private lastChunkLen = 0;
   push(chunk: string): Record<string, unknown>[] {
     this.raw += chunk;
-    if (Buffer.byteLength(this.raw) > 4 * 1024 * 1024) throw new Error("Continuation exceeds 4 MiB.");
+    this.lastChunkLen = chunk.length;
+    this.rawBytes += Buffer.byteLength(chunk);
+    if (this.rawBytes > 4 * 1024 * 1024) throw new Error("Continuation exceeds 4 MiB.");
     const { reasoning, text } = this.split();
     const deltas: Record<string, unknown>[] = [];
     if (reasoning.length > this.reasonSent) deltas.push({ reasoning_content: reasoning.slice(this.reasonSent) });
@@ -183,7 +209,9 @@ export class ContinuationParser {
     if (matchedStop !== undefined) {
       if (reason !== "stop" || !STOP_TEXTS.includes(matchedStop) || !this.raw.endsWith(matchedStop)) throw new Error("Invalid native stop metadata.");
       this.raw = this.raw.slice(0, -matchedStop.length);
+      if (this.thinkEnd >= 0 && this.thinkEnd - 6 >= this.raw.length) this.thinkEnd = -1;
     }
+    this.lastChunkLen = this.raw.length;
     const { text, open } = this.split();
     const start = this.callStart(text);
     if (open && reason !== "length") throw new Error("Unclosed reasoning block.");

@@ -2,7 +2,65 @@ import type { RwkvConfig } from "./config.js";
 import { countTokensLocal } from "./local-tokenizer.js";
 import { promptForRequest, STOP_TEXTS } from "./prompt.js";
 import { repeatedProse } from "./stall-detector.js";
+import { estimateRwkvTokens } from "./worklist.js";
 import { ContinuationParser } from "./xml.js";
+
+const RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+const TRANSIENT_FETCH_ERROR_RE = /ECONNREFUSED|ECONNRESET|EPIPE|socket hang up|fetch failed|UND_ERR_SOCKET|UND_ERR_CONNECT/i;
+
+function isTransientFetchError(error: unknown): boolean {
+  const parts: string[] = [];
+  if (error instanceof Error) {
+    parts.push(error.message);
+    const cause = (error as { cause?: unknown }).cause;
+    if (cause instanceof Error) parts.push(cause.message, String((cause as { code?: unknown }).code ?? ""));
+    else if (cause !== undefined) parts.push(String(cause));
+    const code = (error as { code?: unknown }).code;
+    if (code !== undefined) parts.push(String(code));
+  } else {
+    parts.push(String(error));
+  }
+  return TRANSIENT_FETCH_ERROR_RE.test(parts.join(" "));
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function fetchWithTransientRetry(
+  url: string,
+  init: RequestInit,
+  fetcher: typeof fetch,
+  signal?: AbortSignal | null,
+  maxRetries = 3,
+): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const response = await fetcher(url, init);
+      if (!RETRYABLE_HTTP_STATUSES.has(response.status) || attempt >= maxRetries || signal?.aborted) {
+        return response;
+      }
+      await response.body?.cancel().catch(() => {});
+    } catch (error) {
+      if (attempt >= maxRetries || signal?.aborted || !isTransientFetchError(error)) {
+        throw error;
+      }
+    }
+    const delayMs = 250 * (2 ** attempt) + Math.floor(Math.random() * 150);
+    await sleepAbortable(delayMs, signal);
+  }
+}
 
 function mergeHeader(headers: HeadersInit | undefined, name: string, value: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -14,7 +72,13 @@ function mergeHeader(headers: HeadersInit | undefined, name: string, value: stri
 }
 
 export async function countPrompt(prompt: string, config: RwkvConfig, fetcher: typeof fetch, signal?: AbortSignal | null): Promise<number> {
-  const response = await fetcher(config.baseUrl + "/tokens/count", { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${config.apiKey}` }, body: JSON.stringify({ text: prompt }), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120000)]) : AbortSignal.timeout(120000) });
+  const reqSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(120000)]) : AbortSignal.timeout(120000);
+  const response = await fetchWithTransientRetry(
+    config.baseUrl + "/tokens/count",
+    { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${config.apiKey}` }, body: JSON.stringify({ text: prompt }), signal: reqSignal },
+    fetcher,
+    reqSignal,
+  );
   if (!response.ok) throw new Error(`Lightning tokenizer returned HTTP ${response.status}.`);
   const data = await response.json() as any;
   const count = data.count ?? data.token_count ?? data.tokens;
@@ -22,9 +86,9 @@ export async function countPrompt(prompt: string, config: RwkvConfig, fetcher: t
   return count;
 }
 
-async function countFast(text: string, config: RwkvConfig, fetcher: typeof fetch, signal?: AbortSignal | null): Promise<number> {
+export async function countFast(text: string, config: RwkvConfig, fetcher: typeof fetch, signal?: AbortSignal | null): Promise<number> {
   if (config.localTokenizer !== false) {
-    const local = countTokensLocal(text);
+    const local = countTokensLocal(text, config.vocabPath);
     if (local !== undefined && local >= 1) return local;
   }
   return countPrompt(text, config, fetcher, signal);
@@ -52,27 +116,73 @@ export function trimRepeatedThinking(thinkBody: string): string {
   return trimmed;
 }
 
+/** Trims a non-repeating runaway `<think>` body by keeping both the initial plan and latest reasoning tail. */
+export function trimLongThinking(thinkBody: string, maxChars = 2400): string {
+  const safe = thinkBody.replace(/<\/?think>/gi, "").trim();
+  if (safe.length <= maxChars) return safe;
+  const half = Math.max(400, Math.floor(maxChars / 2));
+  let head = safe.slice(0, half);
+  const headNl = head.lastIndexOf("\n");
+  if (headNl >= Math.floor(half * 0.4)) head = head.slice(0, headNl);
+  let tail = safe.slice(-half);
+  const tailNl = tail.indexOf("\n");
+  if (tailNl >= 0 && tailNl <= Math.floor(half * 0.6)) tail = tail.slice(tailNl + 1);
+  return `${head.trimEnd()}\n...\n${tail.trimStart()}`.trim();
+}
+
 interface SseStreamOutcome {
   abortedForLoop: boolean;
+  abortReason?: "loop" | "budget";
   requestId?: string;
   finish?: string;
   matchedStop?: string;
   thinkBody?: string;
 }
 
+interface SseStreamOptions {
+  detectThinkingLoop: boolean;
+  maxThinkingTokens: number;
+  vocabPath?: string;
+  streamIdleTimeoutMs: number;
+}
+
+async function readChunkWithIdleTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs: number,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (timeoutMs <= 0) return reader.read();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Lightning stream idle timeout after ${timeoutMs}ms; incomplete stream.`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 async function consumeLightningSseStream(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   parser: ContinuationParser,
-  detectThinkingLoop: boolean,
+  options: SseStreamOptions,
   onDelta: (delta: Record<string, unknown>) => void,
   onRequestId: (id: string) => void,
 ): Promise<SseStreamOutcome> {
   const decoder = new TextDecoder();
   let buffer = "", requestId: string | undefined, finish: string | undefined, matchedStop: string | undefined, done = false;
   let lastLoopCheckLen = 0;
+  let lastBudgetCheckLen = 0;
+  let receivedAnyChunk = false;
   while (true) {
-    const next = await reader.read();
+    const idleMs = options.streamIdleTimeoutMs > 0
+      ? (receivedAnyChunk ? options.streamIdleTimeoutMs : Math.max(options.streamIdleTimeoutMs, 300_000))
+      : 0;
+    const next = await readChunkWithIdleTimeout(reader, idleMs);
     if (next.done) break;
+    receivedAnyChunk = true;
     buffer = (buffer + decoder.decode(next.value, { stream: true })).replaceAll("\r\n", "\n");
     let boundary: number;
     while ((boundary = buffer.indexOf("\n\n")) >= 0) {
@@ -80,7 +190,12 @@ async function consumeLightningSseStream(
       const data = frame.split("\n").filter(l => l.startsWith("data:")).map(l => l.slice(5).trimStart()).join("\n");
       if (!data) continue;
       if (data === "[DONE]") { done = true; continue; }
-      const event = JSON.parse(data);
+      let event: any;
+      try {
+        event = JSON.parse(data);
+      } catch {
+        throw new Error("Incomplete Lightning stream; malformed SSE frame.");
+      }
       if (event.error) throw new Error(typeof event.error === "string" ? event.error : event.error.message ?? "Lightning generation error.");
       if (done || finish) throw new Error("Unexpected content after generation finished.");
       if (event.id) { requestId = event.id; onRequestId(event.id); }
@@ -89,12 +204,19 @@ async function consumeLightningSseStream(
         if (choice.delta?.content) for (const delta of parser.push(choice.delta.content)) onDelta(delta);
         if (choice.finish_reason) { finish = choice.finish_reason; matchedStop = choice.matched_stop; }
       }
-      if (detectThinkingLoop && !done && !finish && !parser.raw.includes("</think>")) {
+      if (options.detectThinkingLoop && !done && !finish && !parser.raw.includes("</think>")) {
         const thinkBody = parser.raw.startsWith(">") ? parser.raw.slice(1) : parser.raw;
         if (thinkBody.length >= 768 && thinkBody.length - lastLoopCheckLen >= 256) {
           lastLoopCheckLen = thinkBody.length;
           if (repeatedProse(thinkBody)) {
-            return { abortedForLoop: true, requestId, thinkBody };
+            return { abortedForLoop: true, abortReason: "loop", requestId, thinkBody };
+          }
+        }
+        if (options.maxThinkingTokens > 0 && thinkBody.length >= options.maxThinkingTokens && thinkBody.length - lastBudgetCheckLen >= 256) {
+          lastBudgetCheckLen = thinkBody.length;
+          const thinkTokens = countTokensLocal(thinkBody, options.vocabPath) ?? estimateRwkvTokens(thinkBody);
+          if (thinkTokens >= options.maxThinkingTokens) {
+            return { abortedForLoop: true, abortReason: "budget", requestId, thinkBody };
           }
         }
       }
@@ -151,7 +273,12 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
     // The pinned batch route enables the engine's native prefix cache, including
     // for one prompt. Send full history: the engine restores a matching snapshot
     // and prefills only its token suffix. Chat's compatibility route bypasses it.
-    const response = await fetcher(config.baseUrl + "/batch/completions", { ...init, headers, body: JSON.stringify(wire), signal });
+    const response = await fetchWithTransientRetry(
+      config.baseUrl + "/batch/completions",
+      { ...init, headers, body: JSON.stringify(wire), signal },
+      fetcher,
+      signal,
+    );
     if (!response.ok || !response.body) return response;
     let activeParser = new ContinuationParser(thinking, chat.tools ?? [], chat.tool_choice ?? "auto", format, config.toolCallRecovery);
     let requestId: string | undefined, finished = false, stopSent = false;
@@ -165,12 +292,20 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
         await fetcher(config.baseUrl + "/server/stop", { method: "POST", headers, body: JSON.stringify({ request_id: requestId }), signal: AbortSignal.timeout(5000) }).catch(() => {});
       }
     }
+    const maxThinkingTokens = config.maxThinkingTokens ?? 4096;
+    const streamIdleTimeoutMs = config.streamIdleTimeoutMs ?? 180_000;
     const body = new ReadableStream<Uint8Array>({
       async start(output) {
         const send = (value: unknown) => output.enqueue(encoder.encode(`data: ${JSON.stringify(value)}\n\n`));
         const chunk = (delta: Record<string, unknown>, reason: string | null = null) => ({ id: requestId ?? "rwkv-continuation", object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: config.modelId, choices: [{ index: 0, delta, finish_reason: reason }] });
         try {
-          let outcome = await consumeLightningSseStream(activeReader, activeParser, thinking, delta => send(chunk(delta)), id => { requestId = id; });
+          let outcome = await consumeLightningSseStream(
+            activeReader,
+            activeParser,
+            { detectThinkingLoop: thinking, maxThinkingTokens, vocabPath: config.vocabPath, streamIdleTimeoutMs },
+            delta => send(chunk(delta)),
+            id => { requestId = id; },
+          );
           let closedThink = "";
           let closedThinkTokens = 0;
           if (outcome.abortedForLoop) {
@@ -178,20 +313,32 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
             await activeReader.cancel().catch(() => {});
             activeReader.releaseLock();
             if (init.signal?.aborted) throw new Error("Request aborted.");
-            closedThink = `>${trimRepeatedThinking(outcome.thinkBody ?? "")}</think>\n`;
+            const trimmedThink = outcome.abortReason === "budget"
+              ? trimLongThinking(outcome.thinkBody ?? "")
+              : trimRepeatedThinking(outcome.thinkBody ?? "");
+            closedThink = `>${trimmedThink}</think>\n`;
             closedThinkTokens = await countFast(closedThink, config, fetcher, init.signal);
-            const contMax = Math.min(max, 2048, Math.max(1, config.contextWindow - count - closedThinkTokens));
+            const contMax = Math.min(max, 4096, Math.max(1, config.contextWindow - count - closedThinkTokens));
             controller = new AbortController();
             signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
             requestId = undefined;
             stopSent = false;
-            const contResp = await fetcher(config.baseUrl + "/batch/completions", {
-              ...init, headers, body: JSON.stringify({ ...wire, contents: [prompt + closedThink], max_tokens: contMax }), signal,
-            });
+            const contResp = await fetchWithTransientRetry(
+              config.baseUrl + "/batch/completions",
+              { ...init, headers, body: JSON.stringify({ ...wire, contents: [prompt + closedThink], max_tokens: contMax }), signal },
+              fetcher,
+              signal,
+            );
             if (!contResp.ok || !contResp.body) throw new Error(`Lightning continuation returned HTTP ${contResp.status}.`);
             activeReader = contResp.body.getReader();
             activeParser = new ContinuationParser(false, chat.tools ?? [], chat.tool_choice ?? "auto", format, config.toolCallRecovery);
-            outcome = await consumeLightningSseStream(activeReader, activeParser, false, delta => send(chunk(delta)), id => { requestId = id; });
+            outcome = await consumeLightningSseStream(
+              activeReader,
+              activeParser,
+              { detectThinkingLoop: false, maxThinkingTokens: 0, vocabPath: config.vocabPath, streamIdleTimeoutMs },
+              delta => send(chunk(delta)),
+              id => { requestId = id; },
+            );
           }
           const generated = activeParser.raw;
           const parsed = activeParser.finish(outcome.finish!, outcome.matchedStop);

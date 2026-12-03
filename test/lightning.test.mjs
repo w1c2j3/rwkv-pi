@@ -320,3 +320,103 @@ test("in-memory local Lightning tokenizer matches C++ tokenize-native byte-for-b
   assert.equal(remoteCountHits, 0, "expected zero remote /v1/tokens/count HTTP requests when local tokenizer is active");
   assert.ok(res.usage.input > 0 && res.usage.output > 0);
 });
+
+test("transient HTTP 502/503 on /v1/tokens/count and /v1/batch/completions retries cleanly", async t => {
+  let countAttempts = 0;
+  let compAttempts = 0;
+  const server = createServer(async (req, res) => {
+    for await (const _ of req) { /* drain */ }
+    if (req.url === "/v1/tokens/count") {
+      countAttempts++;
+      if (countAttempts <= 2) { res.writeHead(503); res.end("busy"); return; }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"tokens":42}');
+      return;
+    }
+    compAttempts++;
+    if (compAttempts === 1) { res.writeHead(502); res.end("bad gateway"); return; }
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ id: "retry-1", object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: ">ok</think>Recovered.<EOD>" }, finish_reason: null }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ id: "retry-1", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop", matched_stop: "<EOD>" }] })}\n\n`);
+    res.end("data: [DONE]\n\n");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+
+  const cfg = readConfig({ RWKV_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, RWKV_LOCAL_TOKENIZER: "0" });
+  const models = createModels(), provider = createRwkvProvider(cfg);
+  models.setProvider(provider);
+  const res = await models.completeSimple(provider.getModels()[0], { messages: [{ role: "user", content: "Hi", timestamp: 1 }] }, { reasoning: "high" });
+  assert.equal(res.stopReason, "stop", res.errorMessage);
+  assert.equal(res.content.find(c => c.type === "text").text, "Recovered.");
+  assert.ok(countAttempts >= 3, `expected retries on /tokens/count, got ${countAttempts}`);
+  assert.equal(compAttempts, 2, "expected 1 retry on /batch/completions 502");
+});
+
+test("non-repeating runaway thinking exceeding RWKV_MAX_THINKING_TOKENS cancels, closes </think>, and continues", async t => {
+  const requests = [];
+  const stops = [];
+  const server = createServer(async (req, res) => {
+    let raw = ""; for await (const part of req) raw += part;
+    const body = JSON.parse(raw);
+    if (req.url === "/v1/tokens/count") { res.setHeader("content-type", "application/json"); res.end('{"tokens":100}'); return; }
+    if (req.url === "/v1/server/stop") { stops.push(body); res.end("{}"); return; }
+    requests.push(body);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const emit = (delta, finish_reason = null, matchedStop = undefined) =>
+      res.write(`data: ${JSON.stringify({ id: `req-${requests.length}`, object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason, ...(matchedStop ? { matched_stop: matchedStop } : {}) }] })}\n\n`);
+    if (requests.length === 1) {
+      // Non-repeating rambling reasoning (distinct numbered steps, never triggers repeatedProse).
+      let ramble = ">Step 0: initial plan.\n";
+      for (let i = 1; i <= 140; i++) ramble += `Step ${i}: analyzing unique module_${i} dependency_${i * 7} value_${i * 13}.\n`;
+      for (let i = 0; i < ramble.length; i += 64) emit({ content: ramble.slice(i, i + 64) });
+      emit({}, "length");
+      res.end("data: [DONE]\n\n");
+    } else {
+      emit({ content: xml + "\n\nUser:" });
+      emit({}, "stop", "\nUser:");
+      res.end("data: [DONE]\n\n");
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+
+  const cfg = readConfig({
+    RWKV_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`,
+    RWKV_MAX_THINKING_TOKENS: "400",
+  });
+  const models = createModels(), provider = createRwkvProvider(cfg);
+  models.setProvider(provider);
+  const res = await models.completeSimple(
+    provider.getModels()[0],
+    { messages: [{ role: "user", content: "Read input.txt", timestamp: 1 }], tools: [{ name: "read", description: "read", parameters: tools[0].function.parameters }] },
+    { reasoning: "high" },
+  );
+  assert.equal(res.stopReason, "toolUse", res.errorMessage);
+  assert.equal(requests.length, 2, "expected forced-close continuation request");
+  assert.equal(stops.length, 1, "expected native cancel for runaway stream");
+  assert.match(requests[1].contents[0], /<\/think>\n$/);
+  assert.equal(res.content.find(c => c.type === "toolCall").name, "read");
+});
+
+test("nested <think> tags inside prior assistant reasoning are sanitized before rendering next turn", async t => {
+  const { config, requests } = await endpoint(t, [{ text: ">ok</think>Final.<EOD>", matchedStop: "<EOD>" }]);
+  const models = createModels(), provider = createRwkvProvider(config);
+  models.setProvider(provider);
+  const res = await models.completeSimple(
+    provider.getModels()[0],
+    {
+      messages: [
+        { role: "user", content: "First", timestamp: 1 },
+        { role: "assistant", content: [{ type: "thinking", thinking: "oops <think> nested </think> tag" }, { type: "text", text: "Partial" }], api: "openai-completions", provider: "rwkv", model: config.modelId, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 2 },
+        { role: "user", content: "Second", timestamp: 3 },
+      ],
+    },
+    { reasoning: "high" },
+  );
+  assert.equal(res.stopReason, "stop", res.errorMessage);
+  assert.equal(res.content.find(c => c.type === "text").text, "Final.");
+  assert.ok(!requests[0].contents[0].includes("<think>oops <think>"), "nested <think> should have been stripped");
+});

@@ -36,6 +36,18 @@ function sanitizeRwkvPayload(payload: Record<string, unknown>): Record<string, u
     }
   };
   const withHints = raw.map((msg, idx) => {
+    if (msg?.role === "assistant") {
+      const r1 = typeof msg.reasoning_content === "string" ? msg.reasoning_content : undefined;
+      const r2 = typeof msg.reasoning === "string" ? msg.reasoning : undefined;
+      if ((r1 && /<\/?think>/.test(r1)) || (r2 && /<\/?think>/.test(r2))) {
+        mutated = true;
+        const cleaned: Record<string, any> = { ...msg };
+        if (r1 !== undefined) cleaned.reasoning_content = r1.replace(/<\/?think>/g, "");
+        if (r2 !== undefined) cleaned.reasoning = r2.replace(/<\/?think>/g, "");
+        return cleaned;
+      }
+      return msg;
+    }
     if (msg?.role === "system" && typeof msg.content === "string" && /[A-Za-z]:\\/.test(msg.content)) {
       const normalized = msg.content.replace(/[A-Za-z]:\\[^\s<>"'`)]+/g, (m: string) => m.replaceAll("\\", "/"));
       if (normalized !== msg.content) {

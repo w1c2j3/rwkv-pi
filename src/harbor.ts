@@ -1041,7 +1041,7 @@ export interface HarborBenchmarkOptions {
 }
 
 function isInfraTransportError(message: string): boolean {
-  return /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EPIPE|UND_ERR_CONNECT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|fetch failed|socket hang up|The operation was aborted due to timeout|Request timed out|Incomplete Lightning stream|Lightning tokenizer returned HTTP 5\d\d/i.test(message);
+  return /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EPIPE|UND_ERR_CONNECT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|fetch failed|socket hang up|The operation was aborted due to timeout|Request timed out|Incomplete Lightning stream|Lightning stream idle timeout|Lightning (?:tokenizer|continuation) returned HTTP 5\d\d|\bHTTP 5\d\d\b|^(?:502|503|504)\b|\b(?:502|503|504)\b.*(?:Bad Gateway|Service Unavailable|Gateway Timeout|status|error)/i.test(message);
 }
 
 function assistantText(msg: AssistantMessage | undefined): string {
@@ -1750,7 +1750,7 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
       };
       await atomicWriteJson(join(trialDir, "trial.json"), record);
       completedRecords.set(job.trialId, record);
-      flushChain = flushChain.then(async () => {
+      flushChain = flushChain.catch(() => {}).then(async () => {
         const summary = await persistSummary();
         options.onTrialComplete?.(record, summary);
       });

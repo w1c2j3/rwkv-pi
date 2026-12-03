@@ -26,6 +26,11 @@ test("parses and validates RWKV sampling overrides and sticky session ID", () =>
   assert.equal(base.epochBudgetTokens, 12000);
   assert.equal(base.sampling, undefined);
   assert.equal(base.sessionId, undefined);
+  assert.equal(base.maxThinkingTokens, 4096);
+  assert.equal(base.streamIdleTimeoutMs, 180_000);
+  assert.equal(readConfig({ RWKV_MAX_THINKING_TOKENS: "0", RWKV_STREAM_IDLE_TIMEOUT_MS: "0" }).maxThinkingTokens, 0);
+  assert.throws(() => readConfig({ RWKV_MAX_THINKING_TOKENS: "-1" }), /RWKV_MAX_THINKING_TOKENS/);
+  assert.throws(() => readConfig({ RWKV_STREAM_IDLE_TIMEOUT_MS: "abc" }), /RWKV_STREAM_IDLE_TIMEOUT_MS/);
 
   const custom = readConfig({
     RWKV_TEMPERATURE: "0.25",
