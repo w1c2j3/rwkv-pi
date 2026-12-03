@@ -199,3 +199,5 @@
 !/conformance/rwkv-pi-xml-continuation-v3/render.json
 !/conformance/rwkv-pi-xml-continuation-v3/parse.json
 !/conformance/rwkv-pi-xml-continuation-v3/tokens.json
+!/assets/
+!/assets/rwkv_vocab_v20230424.txt
