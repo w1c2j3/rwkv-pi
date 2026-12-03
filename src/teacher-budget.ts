@@ -10,7 +10,8 @@ export async function budgetedTeacher(original: Provider<"openai-completions">) 
   const modulePath = process.env.TEACHER_BUDGET_MODULE;
   if (!path || !allocationPath || !modulePath) throw new Error("Launch DeepSeek with scripts/run-deepseek-subagents.py (budget lock required).");
   const allocation = JSON.parse(readFileSync(allocationPath, "utf8"));
-  if (!Number.isSafeInteger(allocation.priorChargedMicroCny) || allocation.priorChargedMicroCny < 0 ||
+  if (!allocation || typeof allocation !== "object" ||
+      !Number.isSafeInteger(allocation.priorChargedMicroCny) || allocation.priorChargedMicroCny < 0 ||
       !Number.isSafeInteger(allocation.allocatedMicroCny) || allocation.allocatedMicroCny <= 0 ||
       allocation.priorChargedMicroCny + allocation.allocatedMicroCny > 10000000) throw new Error("Invalid shared budget allocation.");
   const { PaidTrialBudget } = await import(pathToFileURL(modulePath).href);

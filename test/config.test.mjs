@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readConfig } from "../dist/config.js";
+import { dockerHostPath, parseEnvironment } from "../dist/environment.js";
+import { renderPrompt } from "../dist/prompt.js";
+import { parseTask } from "../dist/tasks.js";
 
 test("rejects invalid token budgets before starting a model request", () => {
   for (const value of ["-1", "0", "NaN", "1.5", "9007199254740993"]) {
@@ -60,4 +63,18 @@ test("parses and validates RWKV sampling overrides and sticky session ID", () =>
   assert.throws(() => readConfig({ RWKV_ALPHA_FREQUENCY: "NaN" }), /RWKV_ALPHA_FREQUENCY/);
   assert.throws(() => readConfig({ RWKV_ALPHA_DECAY: "0" }), /RWKV_ALPHA_DECAY/);
   assert.throws(() => readConfig({ RWKV_SESSION_ID: "bad\nid" }), /RWKV_SESSION_ID/);
+  assert.equal(readConfig({ RWKV_API_KEY_FILE: "   " }).apiKey, "rwkv-local");
+  assert.throws(() => readConfig({ RWKV_API_KEY: "abc\r\nX-Injected: 1" }), /RWKV_API_KEY/);
+});
+
+test("dockerHostPath, parseEnvironment, renderPrompt, and parseTask harden edge inputs", () => {
+  assert.equal(dockerHostPath("/mnt/f/foo", "/mnt/f/=/srv/data"), "/srv/data/foo");
+  assert.equal(dockerHostPath("/mnt/f/foo", "/mnt/f=/srv/a=b"), "/srv/a=b/foo");
+  assert.equal(dockerHostPath("/mnt/f/foo", "/mnt/f"), "/mnt/f/foo");
+  assert.throws(() => parseEnvironment({ kind: "docker", image: "img", rootfsDigest: "sha256:" + "0".repeat(64), workdir: "/app\n", path: "/usr/bin" }), /control/);
+  assert.throws(() => renderPrompt([{ role: "user", content: [null] }]), /text messages only/);
+  assert.throws(() => parseTask({
+    schemaVersion: 1, id: "t1", family: "f1", split: ["train"], source: "s", prompt: "p",
+    files: { "a.txt": "x" }, tools: ["read"], checks: [{ type: "file_equals", path: "a.txt", expected: "x" }],
+  }), /Invalid task split/);
 });

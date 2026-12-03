@@ -31,18 +31,27 @@ def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> None:
     subprocess.run(cmd, check=True, env=env)
 
 
-def detect_gpus() -> tuple[str, int, int]:
+def detect_gpus(selected: str = "") -> tuple[str, int, int]:
     out = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=index,memory.total", "--format=csv,noheader,nounits"],
         text=True,
     ).strip().splitlines()
-    indices = []
-    min_mib = 999999
+    by_idx: dict[str, int] = {}
+    ordered: list[str] = []
     for line in out:
-        idx_s, mem_s = [x.strip() for x in line.split(",")]
-        indices.append(idx_s)
-        min_mib = min(min_mib, int(mem_s))
-    return ",".join(indices), len(indices), min_mib
+        if not line.strip():
+            continue
+        idx_s, mem_s = [x.strip() for x in line.split(",", 1)]
+        by_idx[idx_s] = int(mem_s)
+        ordered.append(idx_s)
+    chosen = [d.strip() for d in selected.split(",") if d.strip()] if selected else ordered
+    if not chosen:
+        raise RuntimeError("No GPUs detected or selected.")
+    missing = [d for d in chosen if d not in by_idx]
+    if missing:
+        raise RuntimeError(f"Selected GPU device(s) not found in nvidia-smi: {missing}")
+    min_mib = min(by_idx[d] for d in chosen)
+    return ",".join(chosen), len(chosen), min_mib
 
 
 def find_latest_checkpoint(ckpt_root: pathlib.Path) -> pathlib.Path | None:
@@ -52,7 +61,7 @@ def find_latest_checkpoint(ckpt_root: pathlib.Path) -> pathlib.Path | None:
     best_dir = None
     for p in ckpt_root.iterdir():
         m = re.match(r"^checkpoint-(\d+)$", p.name)
-        if m and (p / "training.pth").exists():
+        if m and p.is_dir() and (p / "training.pth").is_file() and (p / "checkpoint.json").is_file():
             st = int(m.group(1))
             if st > best_step:
                 best_step = st
@@ -60,17 +69,37 @@ def find_latest_checkpoint(ckpt_root: pathlib.Path) -> pathlib.Path | None:
     return best_dir
 
 
+def cleanup_stale_tmp_checkpoints(ckpt_root: pathlib.Path) -> None:
+    if not ckpt_root.exists():
+        return
+    for p in ckpt_root.glob("checkpoint-*.tmp"):
+        print(f"[CLEANUP] Removing stale partial checkpoint {p}", flush=True)
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
+
+
+def atomic_merge_nora(merge_bin: pathlib.Path, base: pathlib.Path, adapter: pathlib.Path, out: pathlib.Path, env: dict[str, str]) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out.with_name(out.stem + ".partial.pth")
+    tmp_out.unlink(missing_ok=True)
+    run_cmd([str(merge_bin), "--method", "nora", "--model", str(base), "--adapter", str(adapter), "--output", str(tmp_out)], env=env)
+    tmp_out.replace(out)
+
+
 def ensure_decompressed(gz_or_jsonl: pathlib.Path) -> pathlib.Path:
-    if gz_or_jsonl.suffix == ".jsonl" and gz_or_jsonl.exists():
+    if gz_or_jsonl.suffix == ".jsonl" and gz_or_jsonl.exists() and gz_or_jsonl.stat().st_size > 0:
         return gz_or_jsonl
     jsonl_path = gz_or_jsonl.with_suffix("") if gz_or_jsonl.suffix == ".gz" else gz_or_jsonl
     if jsonl_path.exists() and jsonl_path.stat().st_size > 0:
         return jsonl_path
-    if not gz_or_jsonl.exists():
-        raise FileNotFoundError(f"Missing dataset archive: {gz_or_jsonl}")
-    print(f"[DATA] Decompressing {gz_or_jsonl} -> {jsonl_path} ...", flush=True)
+    gz_path = gz_or_jsonl if gz_or_jsonl.suffix == ".gz" else gz_or_jsonl.with_name(gz_or_jsonl.name + ".gz")
+    if not gz_path.exists():
+        raise FileNotFoundError(f"Missing dataset archive: {gz_path}")
+    print(f"[DATA] Decompressing {gz_path} -> {jsonl_path} ...", flush=True)
     tmp_path = jsonl_path.with_suffix(".jsonl.tmp")
-    with gzip.open(gz_or_jsonl, "rb") as rf, tmp_path.open("wb") as wf:
+    with gzip.open(gz_path, "rb") as rf, tmp_path.open("wb") as wf:
         shutil.copyfileobj(rf, wf, length=16 * 1024 * 1024)
     tmp_path.replace(jsonl_path)
     return jsonl_path
@@ -96,13 +125,13 @@ def ensure_stage1ab_base(work: pathlib.Path, portable: pathlib.Path, env: dict[s
                 str(work / "weights"),
             ]
         )
-    merge_bin = portable / "rwkv_merge_nora"
+    merge_bin = portable / "rwkv_peft_weight_merge"
     ad_1a = work / "checkpoints-pro8-20261121/stage1a-final/adapter-final.pth"
     ad_1b = work / "checkpoints-pro8-20261121/stage1b-final/adapter-final.pth"
     merged_1a = work / "weights/rwkv7-g1l-7.2b-stage1a-merged.pth"
-    if not merged_1a.exists():
-        run_cmd([str(merge_bin), "--base", str(raw_base), "--adapter", str(ad_1a), "--output", str(merged_1a)], env=env)
-    run_cmd([str(merge_bin), "--base", str(merged_1a), "--adapter", str(ad_1b), "--output", str(merged_ab)], env=env)
+    if not (merged_1a.exists() and merged_1a.stat().st_size > 14_000_000_000):
+        atomic_merge_nora(merge_bin, raw_base, ad_1a, merged_1a, env)
+    atomic_merge_nora(merge_bin, merged_1a, ad_1b, merged_ab, env)
     return merged_ab
 
 
@@ -126,10 +155,7 @@ def main() -> None:
         ld_parts.append(env["LD_LIBRARY_PATH"])
     env["LD_LIBRARY_PATH"] = ":".join(ld_parts)
 
-    devs, n_gpus, min_mib = detect_gpus()
-    if args.devices:
-        devs = args.devices
-        n_gpus = len(devs.split(","))
+    devs, n_gpus, min_mib = detect_gpus(args.devices)
 
     per_gpu = (args.batch_size + n_gpus - 1) // n_gpus
     if min_mib >= 135000:
@@ -141,11 +167,12 @@ def main() -> None:
     else:
         # H100 / A100 (80G): chunk=384 with adaptive stride=1/2 single-window pool
         chunk, mbsz = 384, max(per_gpu + 2, 19)
+    mbsz = max(1, min(mbsz, 65535 // chunk))
 
     print(f"[HW] Detected {n_gpus} GPUs ({devs}), min_VRAM={min_mib} MiB -> chunk={chunk}, micro-bsz={mbsz}", flush=True)
 
     tune_bin = args.portable / "rwkv_nora_tune_dp"
-    merge_bin = args.portable / "rwkv_merge_nora"
+    merge_bin = args.portable / "rwkv_peft_weight_merge"
     vocab = args.portable / "assets/rwkv_vocab_v20230424.txt"
 
     cur_base = ensure_stage1ab_base(args.work, args.portable, env)
@@ -168,10 +195,12 @@ def main() -> None:
 
         if not final_adapter.exists():
             ds_dir = args.work / "datasets" / ds_name
+            raw_jsonl = ds_dir / "train.jsonl"
             train_jsonl = ensure_decompressed(
-                ds_dir / ("train.jsonl" if (ds_dir / "train.jsonl").exists() else "train.jsonl.gz")
+                raw_jsonl if (raw_jsonl.exists() and raw_jsonl.stat().st_size > 0) else ds_dir / "train.jsonl.gz"
             )
             ckpt_dir.mkdir(parents=True, exist_ok=True)
+            cleanup_stale_tmp_checkpoints(ckpt_dir)
             cmd = [
                 str(tune_bin),
                 "--model", str(cur_base),
@@ -204,7 +233,7 @@ def main() -> None:
             print(f"[DONE] {tag} training finished in {(time.time()-t0)/3600:.2f}h", flush=True)
 
         print(f"[MERGE] Merging {final_adapter} into {cur_base} -> {merged_out}", flush=True)
-        run_cmd([str(merge_bin), "--base", str(cur_base), "--adapter", str(final_adapter), "--output", str(merged_out)], env=env)
+        atomic_merge_nora(merge_bin, cur_base, final_adapter, merged_out, env)
         cur_base = merged_out
 
     print(f"[ALL COMPLETE] Final 6.5B expanded base ready at: {cur_base}", flush=True)

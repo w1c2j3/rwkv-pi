@@ -29,7 +29,12 @@ export function parseEnvironment(value: unknown): TaskEnvironment {
     if (typeof env[field] !== "string" || !env[field]) throw new Error(`Task environment requires ${field}.`);
   }
   if (!/^sha256:[0-9a-f]{64}$/.test(String(env.rootfsDigest))) throw new Error("Task environment rootfsDigest must be sha256:<hex>.");
-  if (!String(env.workdir).startsWith("/") || String(env.workdir) === "/") throw new Error("Task environment workdir must be an absolute directory.");
+  if (!String(env.workdir).startsWith("/") || String(env.workdir) === "/" || /[\r\n\0]/.test(String(env.workdir))) {
+    throw new Error("Task environment workdir must be an absolute directory without control characters.");
+  }
+  if (/[\r\n\0]/.test(String(env.image)) || /[\r\n\0]/.test(String(env.path))) {
+    throw new Error("Task environment image/path must not contain control characters.");
+  }
   if (env.setupPatch !== undefined && typeof env.setupPatch !== "string") throw new Error("Task environment setupPatch must be text.");
   return env as unknown as TaskEnvironment;
 }
@@ -40,17 +45,34 @@ export function parseEnvironment(value: unknown): TaskEnvironment {
  * RWKV_DOCKER_PATH_MAP="/mnt/f=/srv/rwkv-pi-data;/opt/rwkv-pi=/srv/runtime" (longest prefix wins).
  */
 export function dockerHostPath(path: string, map = process.env.RWKV_DOCKER_PATH_MAP ?? ""): string {
-  const pairs = map.split(";").filter(Boolean).map((pair) => pair.split("=") as [string, string])
-    .sort((a, b) => b[0].length - a[0].length);
+  const pairs: [string, string][] = [];
+  for (const rawEntry of map.split(";")) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+    const eq = entry.indexOf("=");
+    if (eq <= 0) continue;
+    const rawInner = entry.slice(0, eq);
+    const rawHost = entry.slice(eq + 1);
+    if (!rawHost) continue;
+    const inner = rawInner === "/" ? "/" : rawInner.replace(/\/+$/, "");
+    const host = rawHost === "/" ? "/" : rawHost.replace(/\/+$/, "");
+    pairs.push([inner, host]);
+  }
+  pairs.sort((a, b) => b[0].length - a[0].length);
   for (const [inner, host] of pairs) {
-    if (path === inner || path.startsWith(inner.endsWith("/") ? inner : inner + "/")) return host + path.slice(inner.length);
+    if (inner === "/") {
+      if (path === "/") return host;
+      if (path.startsWith("/")) return host === "/" ? path : host + path;
+    } else if (path === inner || path.startsWith(inner + "/")) {
+      return host + path.slice(inner.length);
+    }
   }
   return path;
 }
 
 /** Digest of an image's layer diff_ids as this daemon reports them. */
 export async function rootfsDigest(image: string): Promise<string> {
-  const { stdout } = await run("docker", ["image", "inspect", "--format", "{{json .RootFS.Layers}}", image]);
+  const { stdout } = await run("docker", ["image", "inspect", "--format", "{{json .RootFS.Layers}}", "--", image]);
   return "sha256:" + createHash("sha256").update(JSON.stringify(JSON.parse(stdout))).digest("hex");
 }
 
@@ -62,7 +84,7 @@ export async function materializeEnvironment(env: TaskEnvironment, cwd: string):
   if (actual !== env.rootfsDigest) throw new Error(`Image ${env.image} has layers ${actual}, task requires ${env.rootfsDigest}.`);
   const user = `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`;
   await run("docker", ["run", "--rm", "--network", "none", "--cap-drop", "ALL", "--user", user, "-v", `${dockerHostPath(cwd)}:/out`,
-    "--entrypoint", "/bin/sh", env.image, "-c", `tar -C '${env.workdir}' -cf - . | tar -C /out -xf - --no-same-owner`],
+    "--entrypoint", "/bin/sh", env.image, "-c", 'tar -C "$1" -cf - . | tar -C /out -xf - --no-same-owner', "_", env.workdir],
   { maxBuffer: 16 * 1024 * 1024 });
   // The image's history contains the clean revision; the task starts from one opaque commit.
   await rm(join(cwd, ".git"), { recursive: true, force: true });

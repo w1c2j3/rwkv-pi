@@ -22,6 +22,7 @@ import os
 import pathlib
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -124,6 +125,10 @@ def init_worker() -> int:
             used_nodes = int(lib.add_token(raw, len(raw)))
             if used_nodes < 0:
                 raise RuntimeError("Trie overflow: increase MAX_NODES")
+    # Match rwkv-lightning's OptimizedTrieTokenizer which registers "<EOD>" as token 0.
+    used_nodes = int(lib.add_token(b"<EOD>", 5))
+    if used_nodes < 0:
+        raise RuntimeError("Trie overflow: increase MAX_NODES")
     _WORKER_LIB = lib
     return used_nodes
 
@@ -240,7 +245,12 @@ def pack_turns_9k6(preamble: str, pairs: list[tuple[str, str]], id_prefix: str) 
         segs: list[dict] = []
         ctx_start = max(0, idx - 2)
         cur_tok = pre_tok
-        if ctx_start < idx:
+        # Only replay prior turns whose u_txt cleanly closes the turn with assistant_tail.
+        can_carry_ctx = (
+            ctx_start < idx
+            and all(pairs[k][1].endswith(assistant_tail) for k in range(ctx_start, idx))
+        )
+        if can_carry_ctx:
             note = ""
             if ctx_start > 0:
                 note = f"\n\n[Prior {ctx_start} tool steps completed; showing recent context.]"
@@ -250,7 +260,7 @@ def pack_turns_9k6(preamble: str, pairs: list[tuple[str, str]], id_prefix: str) 
             cur_text = base_pre
             for k in range(ctx_start, idx):
                 a_txt, u_txt = pairs[k]
-                cur_text += a_txt + (u_txt or "")
+                cur_text += a_txt + u_txt
             c_tok = tok_len(cur_text)
             if c_tok <= 12500:
                 segs.append({"text": cur_text, "train": False})
@@ -265,11 +275,14 @@ def pack_turns_9k6(preamble: str, pairs: list[tuple[str, str]], id_prefix: str) 
         while idx < n:
             a_txt, u_txt = pairs[idx]
             a_tok, u_tok = pair_toks[idx]
-            need = a_tok + (u_tok if (u_txt and idx + 1 < n) else 2)
-            if cur_tok + need > 19200:
-                if added == 0:
-                    idx += 1
-                break
+            if cur_tok + a_tok + 2 > 19200:
+                if added == 0 and cur_tok > pre_tok and pre_tok + a_tok + 2 <= 19200:
+                    segs = [{"text": preamble, "train": False}]
+                    cur_tok = pre_tok
+                else:
+                    if added == 0:
+                        idx += 1
+                    break
             segs.append({"text": a_txt, "train": True, "end_target": 0})
             cur_tok += a_tok
             added += 1
@@ -377,8 +390,9 @@ def convert_swe_rebench_batch(rows_and_tools: tuple[list[dict], str]) -> list[tu
             pairs.append((a_body, u_body))
         if bad or len(pairs) < 2:
             continue
-        tid_raw = str(row.get("trajectory_id") or "")[:24]
-        tid = f"swe_rebench_{tid_raw}"
+        tid_full = str(row.get("trajectory_id") or "")
+        tid_hash = hashlib.blake2b(tid_full.encode("utf-8"), digest_size=6).hexdigest()
+        tid = f"swe_rebench_{tid_full[:24]}_{tid_hash}"
         out.extend(pack_turns_9k6(preamble, pairs, tid))
     return out
 
@@ -471,7 +485,10 @@ def convert_terminalbench_clean() -> list[tuple[str, bytes, int, int, bytes]]:
                         for tc in tcs:
                             cmd = tc.get("cmd")
                             if isinstance(cmd, list):
-                                cmd_str = cmd[-1] if len(cmd) >= 3 and cmd[0] in ("bash", "sh") else " ".join(str(x) for x in cmd)
+                                if len(cmd) == 3 and cmd[0] in ("bash", "sh") and cmd[1] in ("-c", "-lc"):
+                                    cmd_str = str(cmd[2])
+                                else:
+                                    cmd_str = shlex.join(str(x) for x in cmd)
                             else:
                                 cmd_str = str(cmd or "")
                             if not cmd_str.strip():
@@ -489,11 +506,13 @@ def convert_terminalbench_clean() -> list[tuple[str, bytes, int, int, bytes]]:
                             continue
                         a_body = f"></think>\n{msg}\n\n"
                     obs = truncate_obs((s.get("obs") or "").strip())
-                    u_body = f"User: <tool_response>\n{obs}\n</tool_response>\n\nAssistant: <think" if obs else ""
+                    has_more_agent = any(st.get("src") == "agent" for st in steps[pos:])
+                    u_body = f"User: <tool_response>\n{obs}\n</tool_response>\n\nAssistant: <think" if (obs or (tcs and has_more_agent)) else ""
                     pairs.append((a_body, u_body))
                 if len(pairs) >= 2:
-                    trial_raw = str(r.get("trial_id") or "")[:20]
-                    tid = f"tbench_{trial_raw}"
+                    trial_full = str(r.get("trial_id") or "")
+                    trial_hash = hashlib.blake2b(trial_full.encode("utf-8"), digest_size=6).hexdigest()
+                    tid = f"tbench_{trial_full[:20]}_{trial_hash}"
                     out.extend(pack_turns_9k6(preamble, pairs, tid))
     return out
 

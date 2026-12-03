@@ -42,16 +42,17 @@ PI_REPO="${RWKV_PI_REPO:-https://github.com/w1c2j3/rwkv-pi.git}"
 ENGINE_VERSION="v1.8.15"
 INSTALL_ONLY=0
 
+need_arg() { [ $# -ge 2 ] || die "Missing value for $1"; }
 while [ $# -gt 0 ]; do
   case "$1" in
-    --dir) INSTALL_DIR="$2"; shift 2 ;;
-    --precision) PRECISION="$2"; shift 2 ;;
-    --cuda) CUDA_VER="$2"; shift 2 ;;
-    --deepseek-key) DEEPSEEK_KEY="$2"; shift 2 ;;
-    --hf-endpoint) HF_ENDPOINT="${2%/}"; shift 2 ;;
+    --dir) need_arg "$@"; INSTALL_DIR="$2"; shift 2 ;;
+    --precision) need_arg "$@"; PRECISION="$2"; shift 2 ;;
+    --cuda) need_arg "$@"; CUDA_VER="$2"; shift 2 ;;
+    --deepseek-key) need_arg "$@"; DEEPSEEK_KEY="$2"; shift 2 ;;
+    --hf-endpoint) need_arg "$@"; HF_ENDPOINT="${2%/}"; shift 2 ;;
     --official-hf) HF_ENDPOINT="https://huggingface.co"; NODE_MIRROR="https://nodejs.org/dist"; NPM_REGISTRY="https://registry.npmjs.org"; shift ;;
-    --port) PORT="$2"; shift 2 ;;
-    --api-key) API_KEY="$2"; shift 2 ;;
+    --port) need_arg "$@"; PORT="$2"; shift 2 ;;
+    --api-key) need_arg "$@"; API_KEY="$2"; shift 2 ;;
     --install-only) INSTALL_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "Unknown argument: $1" ;;
@@ -223,16 +224,16 @@ fi
 DEFAULT_MODEL_ID="${MODEL_FILE%.rwkvq}"
 DEFAULT_MODEL_ID="${DEFAULT_MODEL_ID%.pth}"
 
-cat > "$INSTALL_DIR/engine.conf" <<EOF
-INSTALL_DIR="$INSTALL_DIR"
-MODEL_PATH="$MODEL_PATH"
-VOCAB_PATH="$INSTALL_DIR/bundle/rwkv_vocab_v20230424.txt"
-HOST="127.0.0.1"
-PORT="$PORT"
-API_KEY="$API_KEY"
-DECODE_BATCH="$DECODE_BATCH"
-CHUNK_SIZE="$CHUNK_SIZE"
-EOF
+{
+  printf 'INSTALL_DIR=%q\n' "$INSTALL_DIR"
+  printf 'MODEL_PATH=%q\n' "$MODEL_PATH"
+  printf 'VOCAB_PATH=%q\n' "$INSTALL_DIR/bundle/rwkv_vocab_v20230424.txt"
+  printf 'HOST=%q\n' "127.0.0.1"
+  printf 'PORT=%q\n' "$PORT"
+  printf 'API_KEY=%q\n' "$API_KEY"
+  printf 'DECODE_BATCH=%q\n' "$DECODE_BATCH"
+  printf 'CHUNK_SIZE=%q\n' "$CHUNK_SIZE"
+} > "$INSTALL_DIR/engine.conf"
 chmod 600 "$INSTALL_DIR/engine.conf"
 
 cat > "$INSTALL_DIR/rwkv-pi/.env" <<EOF
@@ -379,7 +380,7 @@ case "$cmd" in
       let txt = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
       const upsert = (s, k, v) => {
         const re = new RegExp("^" + k + "=.*$", "m");
-        return re.test(s) ? s.replace(re, k + "=" + v) : s.trimEnd() + "\n" + k + "=" + v + "\n";
+        return re.test(s) ? s.replace(re, () => k + "=" + v) : s.trimEnd() + "\n" + k + "=" + v + "\n";
       };
       txt = upsert(txt, "DEEPSEEK_API_KEY", key);
       txt = upsert(txt, "RWKV_WEB_API_KEY", key);

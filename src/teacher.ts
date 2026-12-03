@@ -19,13 +19,13 @@ export function withDeepSeekChinese(prompt: string): string {
 }
 
 export function readTeacherConfig(env: NodeJS.ProcessEnv = process.env): TeacherConfig {
-  if (!env.TEACHER_BASE_URL || !env.TEACHER_MODEL) throw new Error("Set TEACHER_BASE_URL and TEACHER_MODEL for the teacher.");
-  const kind = env.TEACHER_KIND || "qwen";
+  if (!env.TEACHER_BASE_URL?.trim() || !env.TEACHER_MODEL?.trim()) throw new Error("Set TEACHER_BASE_URL and TEACHER_MODEL for the teacher.");
+  const kind = env.TEACHER_KIND?.trim() || "qwen";
   if (kind !== "qwen" && kind !== "deepseek") throw new Error("TEACHER_KIND must be qwen or deepseek.");
   const config = readConfig({
     RWKV_BACKEND: "openai",
     RWKV_BASE_URL: env.TEACHER_BASE_URL, RWKV_MODEL: env.TEACHER_MODEL,
-    RWKV_API_KEY: env.TEACHER_API_KEY, RWKV_API_KEY_FILE: env.TEACHER_API_KEY_FILE,
+    RWKV_API_KEY: env.TEACHER_API_KEY, RWKV_API_KEY_FILE: env.TEACHER_API_KEY_FILE?.trim(),
     RWKV_CONTEXT_WINDOW: env.TEACHER_CONTEXT_WINDOW, RWKV_MAX_TOKENS: env.TEACHER_MAX_TOKENS,
     RWKV_EDIT_MODE: env.TEACHER_EDIT_MODE ?? env.RWKV_EDIT_MODE,
     RWKV_HISTORY_MODE: env.TEACHER_HISTORY_MODE ?? env.RWKV_HISTORY_MODE,
@@ -33,13 +33,17 @@ export function readTeacherConfig(env: NodeJS.ProcessEnv = process.env): Teacher
     RWKV_EPOCH_HARD_SLACK_TOKENS: env.TEACHER_EPOCH_HARD_SLACK_TOKENS ?? env.RWKV_EPOCH_HARD_SLACK_TOKENS,
     RWKV_EPOCH_KEEP_RECENT_PAIRS: env.TEACHER_EPOCH_KEEP_RECENT_PAIRS ?? env.RWKV_EPOCH_KEEP_RECENT_PAIRS,
     RWKV_EPOCH_MAX_RESULT_TOKENS: env.TEACHER_EPOCH_MAX_RESULT_TOKENS ?? env.RWKV_EPOCH_MAX_RESULT_TOKENS,
+    RWKV_WORKLIST_BUDGET_TOKENS: env.TEACHER_WORKLIST_BUDGET_TOKENS ?? env.RWKV_WORKLIST_BUDGET_TOKENS,
+    RWKV_WORKLIST_KEEP_RECENT_PAIRS: env.TEACHER_WORKLIST_KEEP_RECENT_PAIRS ?? env.RWKV_WORKLIST_KEEP_RECENT_PAIRS,
+    RWKV_WORKLIST_FOLD_TRIGGER_TOKENS: env.TEACHER_WORKLIST_FOLD_TRIGGER_TOKENS ?? env.RWKV_WORKLIST_FOLD_TRIGGER_TOKENS,
   });
   const sessionId = env.TEACHER_SESSION_ID?.trim() || randomUUID();
+  if (/[\r\n\0]/.test(sessionId)) throw new Error("TEACHER_SESSION_ID must not contain control characters.");
   if (kind === "deepseek") {
     const official = config.baseUrl === "https://api.deepseek.com" && config.modelId === "deepseek-flash";
     const selfHosted = config.modelId === "rwkv-ds41f-1017" || env.TEACHER_SELF_HOSTED === "1";
     if (!official && !selfHosted) throw new Error("This paid profile requires official deepseek-flash or self-hosted rwkv-ds41f-1017.");
-    const effort = env.TEACHER_REASONING_EFFORT || "high";
+    const effort = env.TEACHER_REASONING_EFFORT?.trim() || "high";
     if (effort !== "low" && effort !== "high") throw new Error("DeepSeek thinking stays enabled: use low or high.");
     if (official && (config.maxTokens > 16384 || config.contextWindow > 131072)) throw new Error("Paid trial context/output limits exceeded.");
     return { ...config, kind, reasoningEffort: effort, sessionId };
@@ -75,6 +79,7 @@ export function createTeacherProvider(config: TeacherConfig = readTeacherConfig(
     ...(config.historyMode === "epoch" ? {
       rwkvPiEpochConfig: {
         budgetTokens: config.epochBudgetTokens,
+        ...(config.epochHardSlackTokens !== undefined ? { hardCapTokens: config.epochBudgetTokens + config.epochHardSlackTokens } : {}),
         keepRecentPairs: config.epochKeepRecentPairs,
         maxResultTokens: config.epochMaxResultTokens,
       },

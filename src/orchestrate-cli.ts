@@ -41,20 +41,25 @@ try {
   console.error(`rwkv-pi-orchestrate: main=${teacher.modelId}; subagents=${readConfig().modelId}; concurrency limit=${subagentLimits().concurrency}.`);
   // The seven-tool pi used for RWKV training (grep/find spawn hooks) is the patched pi source checkout (npm run pi:setup).
   const piNext = fileURLToPath(new URL("../.upstream/pi", import.meta.url));
-  if (!process.env.RWKV_PI_SOURCE && existsSync(join(piNext, "packages/coding-agent/src/cli.ts"))) process.env.RWKV_PI_SOURCE = piNext;
-  const source = process.env.RWKV_PI_SOURCE ? resolve(process.env.RWKV_PI_SOURCE) : undefined;
+  const source = process.env.RWKV_PI_SOURCE !== undefined
+    ? (process.env.RWKV_PI_SOURCE.trim() ? resolve(process.env.RWKV_PI_SOURCE) : undefined)
+    : existsSync(join(piNext, "packages/coding-agent/src/experimental/source-resolver.ts"))
+      ? piNext
+      : undefined;
   const piEntry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
   const piCli = source ? join(source, "packages/coding-agent/src/cli.ts") : join(dirname(piEntry), "bundle", "cli.js");
   const preload = source ? ["--import", pathToFileURL(join(source, "packages/coding-agent/src/experimental/source-resolver.ts")).href] : [];
   const userArgs = process.argv.slice(2);
-  const userTools = userArgs.some((arg) => arg === "--tools" || arg === "-t" || arg.startsWith("--tools="));
+  const flagEnd = userArgs.indexOf("--");
+  const flagArgs = flagEnd >= 0 ? userArgs.slice(0, flagEnd) : userArgs;
+  const userTools = flagArgs.some((arg) => arg === "--tools" || arg === "-t" || arg.startsWith("--tools=") || arg === "--no-tools" || arg === "-nt");
   const child = spawn(process.execPath, [
     ...preload, piCli,
     "--extension", fileURLToPath(new URL("./orchestrator-extension.js", import.meta.url)),
     "--provider", "teacher", "--model", teacher.modelId, "--thinking", "high",
     ...(userTools ? [] : ["--tools", ORCHESTRATOR_TOOLS.join(",")]),
     ...userArgs,
-  ], { stdio: "inherit", env: process.env });
+  ], { stdio: "inherit", env: { ...process.env, ...(source ? { RWKV_PI_SOURCE: source } : {}) } });
   const forward = (signal: NodeJS.Signals) => child.kill(signal);
   process.on("SIGINT", forward); process.on("SIGTERM", forward);
   child.once("error", (error) => { console.error(`rwkv-pi-orchestrate: ${error.message}`); process.exitCode = 1; });

@@ -1,6 +1,6 @@
 // Real teacher -> RWKV collection. Runtime and task assets remain outside this repository.
-import {mkdirSync, writeFileSync, readFileSync, appendFileSync, existsSync} from 'node:fs';
-import {join, resolve, dirname} from 'node:path';
+import {mkdirSync, writeFileSync, readFileSync, appendFileSync, existsSync, lstatSync, realpathSync, renameSync} from 'node:fs';
+import {join, resolve, dirname, sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {randomUUID, createHash} from 'node:crypto';
 import {InMemoryCredentialStore, InMemoryModelsStore} from '@earendil-works/pi-ai';
@@ -8,8 +8,26 @@ import {createAgentSession, createExtensionRuntime, ModelRuntime, SessionManager
 import {delegationTools, delegationEligibility} from './delegation.mjs';
 import {verifySecurityAuditReport} from './security_audit_verifier.mjs';
 
-const save = (p, x) => writeFileSync(p, JSON.stringify(x, null, 2) + '\n', {mode:0o600});
+const save = (p, x) => {
+  const tmp = p + '.' + randomUUID().slice(0, 8) + '.tmp';
+  writeFileSync(tmp, JSON.stringify(x, null, 2) + '\n', {mode:0o600});
+  renameSync(tmp, p);
+};
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+
+function readRegularInside(rootDir, rel, taskPathFn) {
+  try {
+    const rootReal = realpathSync(rootDir);
+    const p = taskPathFn(rootDir, rel);
+    const st = lstatSync(p);
+    if (!st.isFile()) return null;
+    const real = realpathSync(p);
+    if (!real.startsWith(rootReal + sep)) return null;
+    return readFileSync(real);
+  } catch {
+    return null;
+  }
+}
 const WORKFLOW = '本次采用真实协作（两阶段闭环，9.6K滚动上下文）：第一阶段（仅当 State Ledger 中尚未记录 subagent_wait 完成时执行）最多调用 3 次只读工具（如 ls 查看目录或 read 阅读 README.md），严禁逐个通读源码，随后立即调用 subagent_plan、subagent_start、subagent_wait 将任务委派给 RWKV 子 agent 执行。第二阶段（一旦 subagent_wait 返回，或 State Ledger 已显示 subagent_wait 完成）：严禁再次调用 subagent_plan/subagent_start！若子 agent 产生有效修改可先 subagent_diff 审查再 subagent_apply；若子 agent 失败或验收未过，主工作区 read/write/edit/bash 已完全解锁，请严格按【用 read 读 1 个目标文件（<=150 行）确认 1-based 行号与首行锚点 -> 立即用 edit({"path":...,"edits":[{"start_line":...,"end_line":...,"start_text":...,"new_text":...}]}) 原子批量修改或 write 修改该文件 -> 再读下一个文件】的增量方式直接修复（严禁未读盲改或用 bash 一次性 cat 多个文件），最后调用 subagent_verify 通过独立验收并用简体中文简洁总结。';
 const SECURITY_AUDIT_WORKFLOW = '本次采用【多 Agent 并发安全审计模式】：\n1. 先用 1-3 次只读工具（ls/find/read）摸清仓库技术栈、入口点与模块布局，严禁修改任何文件。\n2. 立即调用 subagent_plan 按攻击面拆分为 4-10 个无依赖并行只读子任务（write 必须为 false），例如：鉴权与越权、SQL/命令/模板注入、SSRF/路径穿越/文件上传、反序列化与加密随机性、硬编码密钥/依赖/CI配置等，随后单次调用 subagent_start 全量并发拉起并用 subagent_wait 回收结果。\n3. 收集所有子 Agent 证据后，用 read 交叉复核高危点（P0/P1）的真实代码与准确 1-based 行号，剔除误报并统一校准严重度。\n4. 最终按 P0（紧急可远程利用/RCE/鉴权绕过/真密钥）→ P1（高危注入/SSRF/越权）→ P2（中危边界与配置）→ P3（低危加固建议）输出结构化清单，每条必须附带真实存在的 `path:line`、触发机理与最小修复建议，严禁凭空编造文件或行号。';
 
@@ -34,7 +52,7 @@ export async function runDelegatedTask(input, options) {
   const effectiveHistoryMode=options.historyMode??options.provider.rwkvPiHistoryMode??'full';
   const effectiveEpochConfig=options.epoch??options.provider.rwkvPiEpochConfig;
   const effectiveWorklistConfig=options.worklist??options.provider.rwkvPiWorklistConfig;
-  const sandbox=new WorkspaceSandbox(cwd);await sandbox.probe();await sandbox.probeSearch(['read','write','edit','bash','grep','find','ls']);
+  const sandbox=new WorkspaceSandbox(cwd,undefined,undefined,options.spillHostDir);await sandbox.probe();await sandbox.probeSearch(['read','write','edit','bash','grep','find','ls']);
   const agentCwd=sandbox.cwd;
   const {id:_id,split:_split,...definition}=task;
   const record={schemaVersion:1,runId,task,taskSha256:digest(definition),role:'teacher',
@@ -59,7 +77,7 @@ export async function runDelegatedTask(input, options) {
     for(const check of checksToRun) {
       try {
         if(check.type==='file_equals') {
-          const actual=readFileSync(taskPath(cwd,check.path),'utf8');checks.push({passed:actual===check.expected,detail:'file_equals:'+check.path});
+          const actual=(await sandbox.readFile(taskPath(agentCwd,check.path))).toString('utf8');checks.push({passed:actual===check.expected,detail:'file_equals:'+check.path});
         } else {
           const r=await sandbox.exec(check.argv,{timeoutMs:check.timeoutMs});
           checks.push({passed:r.exitCode===0&&(check.expectedStdout===undefined||r.stdout.toString()===check.expectedStdout),
@@ -68,7 +86,7 @@ export async function runDelegatedTask(input, options) {
       }catch(e){checks.push({passed:false,detail:String(e.message)});}
     }
     const immutableChanges=Object.entries(immutable).filter(([name,h])=>{
-      const p=taskPath(cwd,name);return !existsSync(p)||sha(readFileSync(p))!==h;
+      const raw=readRegularInside(cwd,name,taskPath);return raw===null||sha(raw)!==h;
     }).map(([name])=>name);
     const passed=checks.every(c=>c.passed)&&immutableChanges.length===0;
     const result={at:Date.now(),passed,checks,immutableChanges,
@@ -106,7 +124,12 @@ export async function runDelegatedTask(input, options) {
       return t.execute(callId,args,signal,onUpdate,ctx);
     }};
   });
-  const extraWebTools=options.webTools??[];
+  const requestedWeb=task.tools.filter(t=>t==='web_search'||t==='web_fetch');
+  const extraWebTools=(options.webTools??[]).filter(t=>requestedWeb.includes(t.name));
+  if(extraWebTools.length!==requestedWeb.length){
+    const provided=new Set(extraWebTools.map(t=>t.name));
+    throw Error(`Task requests web tools [${requestedWeb.filter(n=>!provided.has(n)).join(', ')}] not provided by collector`);
+  }
   const workflowPrompt=isSecurityAudit?SECURITY_AUDIT_WORKFLOW:WORKFLOW;
   const resourceLoader={getExtensions:()=>({extensions:[],errors:[],runtime:createExtensionRuntime()}),getSkills:()=>({skills:[],diagnostics:[]}),
     getPrompts:()=>({prompts:[],diagnostics:[]}),getThemes:()=>({themes:[],diagnostics:[]}),getAgentsFiles:()=>({agentsFiles:[]}),
@@ -167,8 +190,11 @@ export async function runDelegatedTask(input, options) {
       record.auditVerification=auditVerification;
     }
     record.delegationAcceptance=delegationEligibility({agents:manager.list(),messages:record.messages,events:record.delegationEvents,checks:record.checks,teacher:options.teacherIdentity,conversation:record.conversation,mode,auditVerification});
-    if(final.passed&&record.delegationAcceptance.passed)record.status='passed';
-  }catch(e){record.error=String(e.message);}
+    record.status=final.passed&&record.delegationAcceptance.passed?'passed':'failed';
+  }catch(e){
+    record.status=interrupted==='timeout'?'timeout':interrupted==='request_budget'?'budget_exhausted':'error';
+    record.error=String(e.message);
+  }
   finally {
     clearTimeout(timer);manager.shutdown();await manager.wait(undefined,10000);unsubscribe();session.dispose();
     record.delegatedWorkers=structuredClone(manager.list());

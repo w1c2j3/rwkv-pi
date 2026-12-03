@@ -4,8 +4,22 @@ import { OnlineRlCluster, resolveClusterUrls } from "./online-rl-client.js";
 import { runOnlineRl, type OnlineRlOptions, type RlAlgorithm } from "./online-rl.js";
 
 function num(value: string | undefined, fallback: number, name: string): number {
-  const n = value === undefined ? fallback : Number(value);
+  if (value === undefined) return fallback;
+  const trimmed = value.trim();
+  const n = trimmed ? Number(trimmed) : Number.NaN;
   if (!Number.isFinite(n)) throw new Error(`Invalid numeric option --${name}: ${value}`);
+  return n;
+}
+
+function intOpt(value: string | undefined, fallback: number, name: string, min = 0): number {
+  const n = num(value, fallback, name);
+  if (!Number.isSafeInteger(n) || n < min) throw new Error(`--${name} must be an integer >= ${min}: ${value}`);
+  return n;
+}
+
+function posFloat(value: string | undefined, fallback: number, name: string, allowZero = false): number {
+  const n = num(value, fallback, name);
+  if (allowZero ? n < 0 : n <= 0) throw new Error(`--${name} must be ${allowZero ? ">= 0" : "> 0"}: ${value}`);
   return n;
 }
 
@@ -117,48 +131,51 @@ try {
     const editMode = values["edit-mode"];
     if (editMode !== "line" && editMode !== "text") throw new Error("--edit-mode must be line or text.");
 
-    const dpWorldSize = num(values["dp-world-size"], 1, "dp-world-size");
+    const dpWorldSize = intOpt(values["dp-world-size"], 1, "dp-world-size", 1);
     const urls = resolveClusterUrls(values.urls, values.url, dpWorldSize);
-    const cluster = new OnlineRlCluster(urls, num(values["timeout-sec"], 3600, "timeout-sec") * 1000);
+    const timeoutSec = posFloat(values["timeout-sec"], 3600, "timeout-sec");
+    const topP = values["top-p"] !== undefined ? posFloat(values["top-p"], 1.0, "top-p") : undefined;
+    if (topP !== undefined && topP > 1) throw new Error(`--top-p must be in (0, 1]: ${values["top-p"]}`);
     const options: OnlineRlOptions = {
       tasksPath: values.tasks,
       evalTasksPath: values["eval-tasks"],
       outputDir: values.out,
-      steps: num(values.steps, 100, "steps"),
-      groupSize: num(values["group-size"], 4, "group-size"),
-      tasksPerRank: num(values["tasks-per-rank"], 1, "tasks-per-rank"),
-      maxTurns: num(values["max-turns"], 16, "max-turns"),
-      maxTokensPerTurn: num(values["max-tokens"], 2048, "max-tokens"),
-      temperature: num(values.temperature, 1.0, "temperature"),
-      ...(values["top-p"] !== undefined ? { topP: num(values["top-p"], 1.0, "top-p") } : {}),
-      ...(values["top-k"] !== undefined ? { topK: num(values["top-k"], 0, "top-k") } : {}),
+      steps: intOpt(values.steps, 100, "steps", 1),
+      groupSize: intOpt(values["group-size"], 4, "group-size", 1),
+      tasksPerRank: intOpt(values["tasks-per-rank"], 1, "tasks-per-rank", 1),
+      maxTurns: intOpt(values["max-turns"], 16, "max-turns", 1),
+      maxTokensPerTurn: intOpt(values["max-tokens"], 2048, "max-tokens", 1),
+      temperature: posFloat(values.temperature, 1.0, "temperature"),
+      ...(topP !== undefined ? { topP } : {}),
+      ...(values["top-k"] !== undefined ? { topK: intOpt(values["top-k"], 0, "top-k", 0) } : {}),
       ...(values["presence-penalty"] !== undefined ? { presencePenalty: num(values["presence-penalty"], 0.0, "presence-penalty") } : {}),
       ...(values["repetition-penalty"] !== undefined ? { repetitionPenalty: num(values["repetition-penalty"], 0.0, "repetition-penalty") } : {}),
-      ...(values["penalty-decay"] !== undefined ? { penaltyDecay: num(values["penalty-decay"], 0.996, "penalty-decay") } : {}),
+      ...(values["penalty-decay"] !== undefined ? { penaltyDecay: posFloat(values["penalty-decay"], 0.996, "penalty-decay") } : {}),
       requirePassVariance: values["require-pass-variance"],
       algorithm,
-      drGrpoGroupBudget: values["dr-grpo-group-budget"] ? num(values["dr-grpo-group-budget"], 0, "dr-grpo-group-budget") : undefined,
-      lr: num(values.lr, 2e-5, "lr"),
-      lrMin: num(values["lr-min"], 3e-6, "lr-min"),
-      warmupSteps: num(values["warmup-steps"], 10, "warmup-steps"),
+      drGrpoGroupBudget: values["dr-grpo-group-budget"] !== undefined ? intOpt(values["dr-grpo-group-budget"], 1, "dr-grpo-group-budget", 1) : undefined,
+      lr: posFloat(values.lr, 2e-5, "lr"),
+      lrMin: posFloat(values["lr-min"], 3e-6, "lr-min", true),
+      warmupSteps: intOpt(values["warmup-steps"], 10, "warmup-steps", 0),
       lrSchedule,
-      klBeta: num(values["kl-beta"], 0.03, "kl-beta"),
-      klClip: num(values["kl-clip"], 10.0, "kl-clip"),
-      maxResampleAttempts: num(values["max-resample"], 3, "max-resample"),
+      klBeta: posFloat(values["kl-beta"], 0.03, "kl-beta", true),
+      klClip: posFloat(values["kl-clip"], 10.0, "kl-clip"),
+      maxResampleAttempts: intOpt(values["max-resample"], 3, "max-resample", 0),
       sandbox,
       editMode,
-      maxToolResultChars: num(values["max-result-chars"], 6000, "max-result-chars"),
-      toolTimeoutMs: num(values["tool-timeout-ms"], 60000, "tool-timeout-ms"),
-      minGenHeadroom: num(values["min-gen-headroom"], 512, "min-gen-headroom"),
+      maxToolResultChars: intOpt(values["max-result-chars"], 6000, "max-result-chars", 1),
+      toolTimeoutMs: intOpt(values["tool-timeout-ms"], 60000, "tool-timeout-ms", 1),
+      minGenHeadroom: intOpt(values["min-gen-headroom"], 512, "min-gen-headroom", 0),
       identicalCallLimit: 2,
       targetFailureLimit: 3,
-      saveEvery: num(values["save-every"], 10, "save-every"),
-      checkpointEvery: num(values["checkpoint-every"], 20, "checkpoint-every"),
-      evalEvery: num(values["eval-every"], 20, "eval-every"),
-      evalLimit: num(values["eval-limit"], 64, "eval-limit"),
-      seed: num(values.seed, 1234, "seed"),
+      saveEvery: intOpt(values["save-every"], 10, "save-every", 0),
+      checkpointEvery: intOpt(values["checkpoint-every"], 20, "checkpoint-every", 0),
+      evalEvery: intOpt(values["eval-every"], 20, "eval-every", 0),
+      evalLimit: intOpt(values["eval-limit"], 64, "eval-limit", 0),
+      seed: intOpt(values.seed, 1234, "seed", Number.MIN_SAFE_INTEGER),
       keepWorkspaces: values["keep-workspaces"],
     };
+    const cluster = new OnlineRlCluster(urls, timeoutSec * 1000);
     try {
       const summary = await runOnlineRl(cluster, options);
       console.log(JSON.stringify(summary));

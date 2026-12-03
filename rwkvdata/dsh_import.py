@@ -131,11 +131,28 @@ NUMBER_WORDS = {"two": ["两", "二"], "three": ["三"], "five": ["五"], "six":
                 "seventy-five percent": ["百分之七十五"], "seventy five percent": ["百分之七十五"]}
 
 
+_ZH_ALTS_ORDERED = sorted(
+    ((k, re.compile(rf"(?<![a-z]){re.escape(k)}(?![a-z])"), zs) for k, zs in ZH_ALTS.items()),
+    key=lambda item: len(item[0]),
+    reverse=True,
+)
+
+
 def _alts(value: str) -> list[str]:
     low = value.lower()
     if low in NUMBER_WORDS:
         return NUMBER_WORDS[low]
-    return [z for k, zs in ZH_ALTS.items() if k in low for z in zs]
+    matched_keys: list[str] = []
+    out: list[str] = []
+    for k, pat, zs in _ZH_ALTS_ORDERED:
+        if any(k in longer for longer in matched_keys):
+            continue
+        if pat.search(low):
+            matched_keys.append(k)
+            for z in zs:
+                if z not in out:
+                    out.append(z)
+    return out
 
 
 def _extend(values: list) -> list:
@@ -189,14 +206,40 @@ def _mappable(expect: dict) -> bool:
     return True
 
 
+def _toml_val(v) -> str:
+    if v is None:
+        return '""'
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return json.dumps(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(_toml_val(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return _toml_str(json.dumps(v, ensure_ascii=False))
+    return _toml_str(str(v))
+
+
+def _validate_task_id(task_id: str) -> str:
+    if not isinstance(task_id, str) or not task_id or task_id in (".", "..") or any(c in task_id for c in ("/", "\\", "\x00")):
+        raise ValueError(f"Unsafe DSH task_id: {task_id!r}")
+    return task_id
+
+
 def skip_reason(row: dict, task: Path, translations: dict | None = None) -> str | None:
     if row["dataset"] not in DATASETS or row.get("web"):
         return "web_or_other_dataset"
+    _validate_task_id(row["task_id"])
     if not (task / "environment" / "workspace").is_dir():
         return "no_workspace"
     turns_file = task / "environment" / "turns.json"
     turns = json.loads(turns_file.read_text()) if turns_file.is_file() else [(task / "instruction.md").read_text()]
-    if not all(_zh(t) for t in turns) and f"{PREFIX}{row['dataset']}-{row['task_id']}" not in (translations or {}):
+    name = f"{PREFIX}{row['dataset']}-{row['task_id']}"
+    tr = (translations or {}).get(name)
+    if tr is not None:
+        if not isinstance(tr, list) or len(tr) != len(turns):
+            return "translation_turn_count_mismatch"
+    elif not all(_zh(t) for t in turns):
         return "not_chinese"
     expect = json.loads((task / "tests" / "expect.json").read_text())
     if len(expect.get("turns") or []) != len(turns):
@@ -208,14 +251,15 @@ def skip_reason(row: dict, task: Path, translations: dict | None = None) -> str 
 
 def import_task(row: dict, task: Path, out_root: Path, agent_timeout: int = 900, verifier_timeout: int = 300,
                 translated: list[str] | None = None, base_image: str | None = None) -> Path:
-    name = f"{PREFIX}{row['dataset']}-{row['task_id']}"
+    task_id = _validate_task_id(row["task_id"])
+    name = f"{PREFIX}{row['dataset']}-{task_id}"
     task_dir = out_root / name
     if task_dir.exists():
         raise FileExistsError(task_dir)
     turns_file = task / "environment" / "turns.json"
     turns = json.loads(turns_file.read_text()) if turns_file.is_file() else [(task / "instruction.md").read_text()]
     expect = _pi_expect_tools(json.loads((task / "tests" / "expect.json").read_text()))
-    if translated:
+    if translated is not None:
         if len(translated) != len(turns):
             raise ValueError(f"{name}: translation turn count")
         turns, expect = translated, zh_expect(expect)
@@ -233,8 +277,8 @@ def import_task(row: dict, task: Path, out_root: Path, agent_timeout: int = 900,
         lines += ["[[steps]]", f"name = {_toml_str(s)}", "", "[steps.agent]", f"timeout_sec = {agent_timeout}.0", "",
                   "[steps.verifier]", f"timeout_sec = {verifier_timeout}.0", ""]
     lines += ["[metadata]", 'source = "RWKV-Agent-Lab/rwkv-dsh-training-questions"',
-              *(f"dsh_{k} = {json.dumps(v if v is not None else '', ensure_ascii=False)}" for k, v in meta.items()),
-              f"dsh_translated_from_english = {'true' if translated else 'false'}", "",
+              *(f"dsh_{k} = {_toml_val(v)}" for k, v in meta.items()),
+              f"dsh_translated_from_english = {'true' if translated is not None else 'false'}", "",
               "[verifier]", f"timeout_sec = {verifier_timeout}.0", 'environment_mode = "shared"', "",
               "[agent]", f"timeout_sec = {agent_timeout}.0", "",
               "[environment]", "build_timeout_sec = 900.0", "cpus = 2", "memory_mb = 4096", "storage_mb = 8192", "",
@@ -259,6 +303,8 @@ def run(root: Path, out_root: Path, translations: Path | None = None, *, base_im
     zh = json.loads(translations.read_text()) if translations else {}
     counts: dict[str, int] = {}
     for line in (root / "index.jsonl").read_text().splitlines():
+        if not line.strip():
+            continue
         row = json.loads(line)
         task = root / row["dataset"] / row["task_id"]
         reason = skip_reason(row, task, zh)
@@ -266,7 +312,8 @@ def run(root: Path, out_root: Path, translations: Path | None = None, *, base_im
             reason = "exists"
         if reason is None:
             name = f"{PREFIX}{row['dataset']}-{row['task_id']}"
-            import_task(row, task, out_root, translated=zh.get(name), base_image=base_image)
-            reason = "imported_translated" if name in zh else "imported"
+            tr = zh.get(name)
+            import_task(row, task, out_root, translated=tr, base_image=base_image)
+            reason = "imported_translated" if tr is not None else "imported"
         counts[reason] = counts.get(reason, 0) + 1
     return counts

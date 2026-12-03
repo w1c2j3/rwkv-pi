@@ -15,7 +15,7 @@ type Message = Record<string, any>;
 function text(content: unknown): string {
   if (content == null) return "";
   if (typeof content === "string") return content;
-  if (Array.isArray(content) && content.every(p => p.type === "text" && typeof p.text === "string")) return content.map(p => p.text).join("\n");
+  if (Array.isArray(content) && content.every(p => p != null && typeof p === "object" && p.type === "text" && typeof p.text === "string")) return content.map(p => p.text).join("\n");
   throw new Error("RWKV continuation accepts text messages only.");
 }
 

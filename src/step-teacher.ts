@@ -30,14 +30,17 @@ export function readStepConfig(env: NodeJS.ProcessEnv = process.env): StepConfig
   const config = readConfig({
     RWKV_BACKEND: "openai", RWKV_MODEL: model,
     RWKV_BASE_URL: billing === "plan" ? "https://api.stepfun.com/step_plan/v1" : "https://api.stepfun.com/v1",
-    RWKV_API_KEY: env.STEP_API_KEY, RWKV_API_KEY_FILE: env.STEP_API_KEY_FILE,
-    RWKV_CONTEXT_WINDOW: env.STEP_CONTEXT_WINDOW || (model === "step-5-preview" ? "1000000" : "256000"),
-    RWKV_MAX_TOKENS: env.STEP_MAX_TOKENS || "16384",
+    RWKV_API_KEY: env.STEP_API_KEY, RWKV_API_KEY_FILE: env.STEP_API_KEY_FILE?.trim(),
+    RWKV_CONTEXT_WINDOW: env.STEP_CONTEXT_WINDOW?.trim() || (model === "step-5-preview" ? "1000000" : "256000"),
+    RWKV_MAX_TOKENS: env.STEP_MAX_TOKENS?.trim() || "16384",
     RWKV_HISTORY_MODE: env.STEP_HISTORY_MODE ?? env.RWKV_HISTORY_MODE,
     RWKV_EPOCH_BUDGET_TOKENS: env.STEP_EPOCH_BUDGET_TOKENS ?? env.RWKV_EPOCH_BUDGET_TOKENS,
     RWKV_EPOCH_HARD_SLACK_TOKENS: env.STEP_EPOCH_HARD_SLACK_TOKENS ?? env.RWKV_EPOCH_HARD_SLACK_TOKENS,
     RWKV_EPOCH_KEEP_RECENT_PAIRS: env.STEP_EPOCH_KEEP_RECENT_PAIRS ?? env.RWKV_EPOCH_KEEP_RECENT_PAIRS,
     RWKV_EPOCH_MAX_RESULT_TOKENS: env.STEP_EPOCH_MAX_RESULT_TOKENS ?? env.RWKV_EPOCH_MAX_RESULT_TOKENS,
+    RWKV_WORKLIST_BUDGET_TOKENS: env.STEP_WORKLIST_BUDGET_TOKENS ?? env.RWKV_WORKLIST_BUDGET_TOKENS,
+    RWKV_WORKLIST_KEEP_RECENT_PAIRS: env.STEP_WORKLIST_KEEP_RECENT_PAIRS ?? env.RWKV_WORKLIST_KEEP_RECENT_PAIRS,
+    RWKV_WORKLIST_FOLD_TRIGGER_TOKENS: env.STEP_WORKLIST_FOLD_TRIGGER_TOKENS ?? env.RWKV_WORKLIST_FOLD_TRIGGER_TOKENS,
   });
   if (!config.apiKey) throw new Error("The Step API key file is empty.");
   const contextLimit = model === "step-5-preview" ? 1000000 : 256000;
@@ -64,6 +67,7 @@ export function createStepProvider(config: StepConfig = readStepConfig()): Provi
     ...(config.historyMode === "epoch" ? {
       rwkvPiEpochConfig: {
         budgetTokens: config.epochBudgetTokens,
+        ...(config.epochHardSlackTokens !== undefined ? { hardCapTokens: config.epochBudgetTokens + config.epochHardSlackTokens } : {}),
         keepRecentPairs: config.epochKeepRecentPairs,
         maxResultTokens: config.epochMaxResultTokens,
       },

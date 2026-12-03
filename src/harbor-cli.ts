@@ -55,11 +55,11 @@ try {
   } else {
     if (!values.tasks || !values.out) throw new Error("--tasks and --out are required.");
     if (values.thinking !== "high" && values.thinking !== "off") throw new Error("--thinking must be high or off.");
-    const editRaw = values["edit-mode"] ?? process.env.RWKV_EDIT_MODE ?? "line";
+    const editRaw = values["edit-mode"] ?? (process.env.RWKV_EDIT_MODE?.trim() || "line");
     if (editRaw !== "line" && editRaw !== "text") {
       throw new Error("--edit-mode must be line or text.");
     }
-    const historyRaw = values["history-mode"] ?? process.env.RWKV_HISTORY_MODE ?? "epoch";
+    const historyRaw = values["history-mode"] ?? (process.env.RWKV_HISTORY_MODE?.trim() || "epoch");
     if (historyRaw !== "full" && historyRaw !== "epoch" && historyRaw !== "worklist" && historyRaw !== "working-set") {
       throw new Error("--history-mode must be full, epoch, worklist, or working-set.");
     }
@@ -68,19 +68,26 @@ try {
       throw new Error("--container-network must be auto, bridge, none, or host.");
     }
     const baseConfig = readConfig();
-    const endpoints = values.endpoints
+    const endpoints = values.endpoints !== undefined
       ? values.endpoints.split(",").map((s) => s.trim()).filter(Boolean)
       : [baseConfig.baseUrl];
+    if (endpoints.length === 0) throw new Error("--endpoints must contain at least one URL.");
     const concurrency = Number(values.concurrency);
     const repetitions = Number(values.k);
     const maxRequests = Number(values["max-requests"]);
     if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new Error("--concurrency must be a positive integer.");
     if (!Number.isSafeInteger(repetitions) || repetitions < 1) throw new Error("--k must be a positive integer.");
     if (!Number.isSafeInteger(maxRequests) || maxRequests < 1) throw new Error("--max-requests must be a positive integer.");
-    const limit = values.limit !== undefined ? Number(values.limit) : undefined;
+    const limit = values.limit !== undefined ? (values.limit.trim() ? Number(values.limit) : Number.NaN) : undefined;
     if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error("--limit must be a positive integer.");
-    const maxAgentTimeoutSec = values["max-agent-timeout-sec"] !== undefined ? Number(values["max-agent-timeout-sec"]) : undefined;
-    const maxVerifierTimeoutSec = values["max-verifier-timeout-sec"] !== undefined ? Number(values["max-verifier-timeout-sec"]) : undefined;
+    const posNum = (raw: string | undefined, name: string) => {
+      if (raw === undefined) return undefined;
+      const n = raw.trim() ? Number(raw) : Number.NaN;
+      if (!Number.isFinite(n) || n <= 0) throw new Error(`--${name} must be a positive number.`);
+      return n;
+    };
+    const maxAgentTimeoutSec = posNum(values["max-agent-timeout-sec"], "max-agent-timeout-sec");
+    const maxVerifierTimeoutSec = posNum(values["max-verifier-timeout-sec"], "max-verifier-timeout-sec");
 
     const summary = await runHarborBenchmark({
       tasksPath: values.tasks,

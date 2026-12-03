@@ -102,7 +102,7 @@ class TestExport(unittest.TestCase):
             text = harbor_export.dockerfile(bundle.load(path))
             self.assertIn("react@18.3.1", text)
             self.assertLess(text.index("ARG NPM_REGISTRY"), text.index("/opt/web"))
-            self.assertIn("COPY workspace/ /app/\nRUN ln -s /opt/web/node_modules /app/node_modules\n", text)
+            self.assertIn("COPY workspace/ /app/\nRUN [ -e /app/node_modules ] || ln -s /opt/web/node_modules /app/node_modules\n", text)
             raw["task"]["toolchains"] = ["cobol"]
             path.write_text(json.dumps(raw, ensure_ascii=False))
             with self.assertRaises(ValueError):
@@ -257,6 +257,37 @@ class TestSelfHostedDeepSeek(unittest.TestCase):
             (trial / "steps" / "step-2" / "agent").mkdir(parents=True)
             (trial / "steps" / "step-2" / "agent" / "trajectory.json").write_text("{}")
             self.assertEqual(collect.collected(root / "jobs", tasks_dir=tasks_dir), {"q1"})
+
+    def test_bundle_dsh_import_and_empty_workspace_hardening(self):
+        from rwkvdata import bundle, dsh_import
+        # Blank lines in load_turns and empty files in write_workspace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            turns_file = root / "turns.jsonl"
+            turns_file.write_text('{"id":"a","turns":["t1"]}\n\n   \n{"id":"b","turns":["t2"]}\n')
+            self.assertEqual(bundle.load_turns(turns_file), {"a": ["t1"], "b": ["t2"]})
+            ws = root / "empty-ws"
+            bundle.write_workspace(ws, {})
+            self.assertTrue(ws.is_dir())
+            # Unsafe task id / "." workspace path rejected
+            bad_bundle = root / "bad.json"
+            bad_bundle.write_text(json.dumps({
+                "schemaVersion": 1,
+                "task": {"id": "../escape", "family": "f", "domain": "d", "prompt": "p", "files": {}, "checks": []},
+            }))
+            with self.assertRaises(ValueError):
+                bundle.load(bad_bundle)
+            bad_dot = root / "bad_dot.json"
+            bad_dot.write_text(json.dumps({
+                "schemaVersion": 1,
+                "task": {"id": "ok-id", "family": "f", "domain": "d", "prompt": "p", "files": {".": "x"}, "checks": []},
+            }))
+            with self.assertRaises(ValueError):
+                bundle.load(bad_dot)
+        # Word-boundary & longest-match in dsh_import._alts prevents "%" / _MISSING pollution
+        self.assertEqual(dsh_import._alts("1.5 percent"), ["1.5%"])
+        self.assertNotIn("没有", dsh_import._alts("see you"))
+        self.assertEqual(dsh_import._alts("satellite"), [])
 
 
 if __name__ == "__main__":

@@ -19,9 +19,21 @@ import { installRwkvSubagentCommand } from "./rwkv-subagent-command.js";
 import { installRwkvInspector } from "./rwkv-inspector.js";
 
 function selectsTool(name: string, argv: readonly string[] = process.argv, env: NodeJS.ProcessEnv = process.env): boolean {
-  const idx = argv.findIndex((arg) => arg === "--tools" || arg === "-t");
-  const fromArgv = idx >= 0 ? argv[idx + 1] : argv.find((arg) => arg.startsWith("--tools="))?.slice("--tools=".length);
-  const raw = fromArgv ?? env.RWKV_TOOLS;
+  const end = argv.indexOf("--");
+  const flags = end >= 0 ? argv.slice(0, end) : argv;
+  let fromArgv: string | undefined;
+  for (let i = 0; i < flags.length; i++) {
+    const arg = flags[i]!;
+    if (arg === "--tools" || arg === "-t") {
+      fromArgv = flags[i + 1] ?? "";
+      i++;
+    } else if (arg.startsWith("--tools=")) {
+      fromArgv = arg.slice("--tools=".length);
+    } else if (arg === "--no-tools" || arg === "-nt") {
+      fromArgv = "";
+    }
+  }
+  const raw = fromArgv !== undefined ? fromArgv : env.RWKV_TOOLS;
   return Boolean(raw?.split(",").map((s) => s.trim()).includes(name));
 }
 
@@ -115,7 +127,7 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
         ...bashDef,
         async execute(callId: string, args: any, signal?: AbortSignal, onUpdate?: any, ctx?: any) {
           const cmd = typeof args?.command === "string"
-            ? args.command.replace(/(?<![\w.-])\/workspace(?=\/|$|[\s"'`),;:])/g, cwd)
+            ? args.command.replace(/(?<![\w.-])\/workspace(?=\/|$|[\s"'`),;:])/g, () => cwd)
             : args?.command;
           return (bashDef as any).execute(callId, { ...args, command: cmd }, signal, onUpdate, ctx);
         },

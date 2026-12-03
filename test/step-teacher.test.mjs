@@ -76,4 +76,19 @@ test('real pi codec preserves system/tools, Chinese reasoning and tool-result co
   assert.equal(last.stopReason,'stop');assert.match(last.content.find(b=>b.type==='text').text,/你好/);
   assert.equal(payloads[1].messages.at(-1).role,'tool');
   assert.equal(payloads[1].messages.find(m=>m.role==='assistant').reasoning_content,'先读取文件确认内容。');
+
+  // Verify epochHardSlackTokens, worklist env forwarding, and whitespace STEP_CONTEXT_WINDOW.
+  const stepCfg = readStepConfig({
+    STEP_API_KEY: 'k', STEP_MODEL: 'step-5-preview', STEP_CONTEXT_WINDOW: '   ',
+    STEP_EPOCH_BUDGET_TOKENS: '10000', STEP_EPOCH_HARD_SLACK_TOKENS: '500',
+  });
+  assert.equal(stepCfg.contextWindow, 1000000);
+  const stepProv = createStepProvider(stepCfg);
+  assert.equal(stepProv.rwkvPiEpochConfig.hardCapTokens, 10500);
+  const wlCfg = readStepConfig({
+    STEP_API_KEY: 'k', RWKV_HISTORY_MODE: 'worklist',
+    RWKV_WORKLIST_BUDGET_TOKENS: '9000', RWKV_WORKLIST_KEEP_RECENT_PAIRS: '3', RWKV_WORKLIST_FOLD_TRIGGER_TOKENS: '5000',
+  });
+  const wlProv = createStepProvider(wlCfg);
+  assert.deepEqual(wlProv.rwkvPiWorklistConfig, { budgetTokens: 9000, keepRecentPairs: 3, foldTriggerTokens: 5000 });
 });

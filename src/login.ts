@@ -64,10 +64,13 @@ export async function runAccountCommand(command: string, args: string[]): Promis
   } });
   const key = v.key ?? (v["key-file"] ? readFileSync(v["key-file"], "utf8").trim() : undefined);
   if (!v.url || !key) throw new Error("rwkv-pi token needs --url and --key or --key-file.");
-  const int = (s?: string) => (s === undefined ? undefined : Number(s));
+  if ((v["adapter-version"] !== undefined || v["adapter-scale"] !== undefined) && !v["adapter-id"]) {
+    throw new Error("--adapter-id is required when --adapter-version or --adapter-scale is set.");
+  }
+  const numOpt = (s?: string) => (s === undefined ? undefined : (s.trim() ? Number(s) : Number.NaN));
   console.log(encodeToken({
     url: v.url, key, model: v.model, name: v.name,
-    contextWindow: int(v["context-window"]), maxTokens: int(v["max-tokens"]),
-    adapter: v["adapter-id"] ? { id: v["adapter-id"], version: v["adapter-version"], scale: int(v["adapter-scale"]) } : undefined,
+    contextWindow: numOpt(v["context-window"]), maxTokens: numOpt(v["max-tokens"]),
+    adapter: v["adapter-id"] ? { id: v["adapter-id"], version: v["adapter-version"], scale: numOpt(v["adapter-scale"]) } : undefined,
   }));
 }

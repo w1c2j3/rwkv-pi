@@ -5,19 +5,58 @@
 // boundary in a copy of RWKV's actual workspace without injecting synthetic handoff prompts
 // into the recorded training history. RWKV prefix steps carry supervised=false (train=false),
 // while verified teacher climb-out steps carry supervised=true (train=true).
-import {appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {createHash, randomUUID} from 'node:crypto';
-import {dirname, join, resolve} from 'node:path';
+import {dirname, join, resolve, sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {InMemoryCredentialStore, InMemoryModelsStore} from '@earendil-works/pi-ai';
 import {createAgentSession, createExtensionRuntime, ModelRuntime, SessionManager, SettingsManager} from '@earendil-works/pi-coding-agent';
 
 const save = (p, x) => {
-  const tmp = p + '.tmp';
+  const tmp = p + '.' + randomUUID().slice(0, 8) + '.tmp';
   writeFileSync(tmp, JSON.stringify(x, null, 2) + '\n', {mode: 0o600});
-  writeFileSync(p, readFileSync(tmp), {mode: 0o600});
+  renameSync(tmp, p);
 };
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+
+function readRegularInside(rootDir, rel, taskPathFn) {
+  try {
+    const rootReal = realpathSync(rootDir);
+    const p = taskPathFn(rootDir, rel);
+    const st = lstatSync(p);
+    if (!st.isFile()) return null;
+    const real = realpathSync(p);
+    if (!real.startsWith(rootReal + sep)) return null;
+    return readFileSync(real);
+  } catch {
+    return null;
+  }
+}
+
+function restoreRegularInside(rootDir, rel, content, taskPathFn) {
+  const rootReal = realpathSync(rootDir);
+  const parts = rel.split('/');
+  let cur = rootDir;
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = join(cur, parts[i]);
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        rmSync(cur, {recursive: true, force: true});
+        mkdirSync(cur);
+      }
+    } catch {
+      mkdirSync(cur);
+    }
+  }
+  const target = taskPathFn(rootDir, rel);
+  const parentReal = realpathSync(dirname(target));
+  if (parentReal !== rootReal && !parentReal.startsWith(rootReal + sep)) {
+    throw Error(`Immutable restore parent escapes workspace: ${rel}`);
+  }
+  rmSync(target, {recursive: true, force: true});
+  writeFileSync(target, content, {flag: 'wx'});
+}
 
 function appendSystemGuide(msg, suffix) {
   if (!msg || (msg.role !== 'system' && msg.role !== 'developer')) return;
@@ -150,7 +189,7 @@ export async function runDaggerTask(input, options) {
     : tools.map(t => (TOLERANT_TOOL_NAMES.includes(t.name) ? withTolerance(t, dir, fsImpl) : t));
 
   const task = parseTask(input);
-  const {runTask} = task.answerEvidence && (options.sandbox ?? 'bubblewrap') !== 'none' && existsSync(teacherHarnessPath)
+  const {runTask} = task.answerEvidence && existsSync(teacherHarnessPath)
     ? await import(pathToFileURL(teacherHarnessPath).href)
     : distHarness;
   if (task.environment) throw Error('DAgger collector requires sandbox tasks without external Docker images');
@@ -163,138 +202,156 @@ export async function runDaggerTask(input, options) {
   const effectiveEpochConfig = options.epoch ?? {budgetTokens: 9600, keepRecentPairs: 2, maxResultTokens: 2000};
   const immutableList = options.immutableFiles ?? [];
 
-  // --- Phase 1: RWKV Student Rollout ---
-  const useSandbox = (options.sandbox ?? 'bubblewrap') === 'bubblewrap';
-  const studentSpillDir = useSandbox ? join(resolve(options.outputDir), 'student-spill') : undefined;
-  const studentWebTools = options.createWebTools ? options.createWebTools('student', {spillHostDir: studentSpillDir}) : undefined;
-  let studentResult;
-  if (options.acquireStudentSlot) await options.acquireStudentSlot();
-  try {
-    studentResult = await runTask(task, {
-      provider: options.studentProvider,
-      role: 'student',
-      outputDir: join(options.outputDir, 'student'),
-      followups,
-      maxRequests: options.studentMaxRequests ?? 20,
-      timeoutMs: options.studentTimeoutMs ?? 480000,
-      sandbox: options.sandbox ?? 'bubblewrap',
-      ...(studentSpillDir ? {spillHostDir: studentSpillDir} : {}),
-      thinkingLevel: 'high',
-      editMode: effectiveEditMode,
-      historyMode: effectiveHistoryMode,
-      epoch: effectiveEpochConfig,
-      ...(studentWebTools ? {webTools: studentWebTools} : {}),
-    });
-  } finally {
-    if (options.releaseStudentSlot) options.releaseStudentSlot();
-  }
-
-  const studentRecord = studentResult.record;
-  const studentDir = dirname(studentResult.path);
-  const studentWorkspace = join(studentDir, 'workspace');
-
-  if (isStudentInfrastructureError(studentRecord)) {
-    throw Error(`Student infrastructure error: ${studentRecord.error}`);
-  }
-
-  // Check if student violated immutableFiles even if checks passed
-  let studentTouchedImmutable = false;
-  for (const rel of immutableList) {
-    if (Object.hasOwn(task.files, rel)) {
-      const p = taskPath(studentWorkspace, rel);
-      if (!existsSync(p) || readFileSync(p, 'utf8') !== task.files[rel]) {
-        studentTouchedImmutable = true;
-        break;
-      }
+  const filterTaskWebTools = (allTools) => {
+    const requested = task.tools.filter(t => t === 'web_search' || t === 'web_fetch');
+    if (requested.length === 0) return [];
+    const list = (allTools ?? []).filter(t => requested.includes(t.name));
+    if (list.length !== requested.length) {
+      const provided = new Set(list.map(t => t.name));
+      throw Error(`Task requests web tools [${requested.filter(n => !provided.has(n)).join(', ')}] not provided by collector`);
     }
-  }
-
-  if (studentRecord.status === 'passed' && !studentTouchedImmutable) {
-    return {
-      kind: 'student_passed',
-      record: studentRecord,
-      path: studentResult.path,
-      studentFailureKind: 'passed',
-    };
-  }
-
-  const failureKind = studentTouchedImmutable ? 'immutable_modified' : classifyStudentFailure(studentRecord);
-
-  // --- Phase 2: Teacher In-Place Climb-Out from RWKV's Pitfall ---
-  const {messages, studentSteps, userCount, pendingIds} = prepareDaggerScene(studentRecord);
-  const runId = randomUUID();
-  const dir = resolve(options.outputDir, runId);
-  const cwd = join(dir, 'workspace');
-  mkdirSync(dir, {recursive: true});
-  cpSync(studentWorkspace, cwd, {recursive: true, verbatimSymlinks: true});
-
-  // Restore any immutable files that RWKV accidentally corrupted so acceptance remains achievable
-  for (const rel of immutableList) {
-    if (Object.hasOwn(task.files, rel)) {
-      const p = taskPath(cwd, rel);
-      mkdirSync(dirname(p), {recursive: true});
-      writeFileSync(p, task.files[rel]);
-    }
-  }
-  const immutableHashes = Object.fromEntries(
-    immutableList.filter(rel => existsSync(taskPath(cwd, rel))).map(rel => [rel, sha(readFileSync(taskPath(cwd, rel)))]),
-  );
-
-  const piTools = task.tools.filter(t => t !== 'web_search' && t !== 'web_fetch');
-  const teacherSpillDir = useSandbox ? join(dir, 'spill') : undefined;
-  if (studentSpillDir && teacherSpillDir && existsSync(studentSpillDir)) {
-    cpSync(studentSpillDir, teacherSpillDir, {recursive: true, verbatimSymlinks: true});
-  }
-  let sandbox;
-  let agentCwd = cwd;
-  if (useSandbox) {
-    sandbox = new WorkspaceSandbox(cwd, undefined, undefined, teacherSpillDir);
-    await sandbox.probe();
-    await sandbox.probeSearch(piTools);
-    agentCwd = sandbox.cwd;
-  }
-
-  const model = options.provider.getModels()[0];
-  const {id: _id, split: _split, ...definition} = task;
-  const record = {
-    schemaVersion: 1,
-    runId,
-    task,
-    taskSha256: digest(definition),
-    role: 'teacher',
-    collectionMode: 'on-policy-rwkv-dagger-v1',
-    model: {provider: model.provider, id: model.id},
-    provenance: runtimeProvenance(),
-    isolation: sandbox?.kind ?? 'none',
-    workspacePath: agentCwd,
-    responseAdapter: 'none',
-    editMode: effectiveEditMode,
-    historyMode: effectiveHistoryMode,
-    startedAt: new Date().toISOString(),
-    finishedAt: '',
-    budget: {maxRequests: options.maxRequests ?? 48, timeoutMs: options.timeoutMs ?? 1200000},
-    generation: {contextWindow: model.contextWindow, maxTokens: model.maxTokens, thinkingLevel: options.thinkingLevel ?? 'high'},
-    status: 'error',
-    checks: [],
-    steps: [...studentSteps],
-    messages: [...messages],
-    dagger: {
-      studentRunId: studentRecord.runId,
-      studentModel: studentRecord.model?.id,
-      studentStatus: studentRecord.status,
-      studentFailureKind: failureKind,
-      studentError: studentRecord.error ?? null,
-      studentPrefixSteps: studentSteps.length,
-      teacherRecoverySteps: 0,
-      interruptedToolCallsClosed: pendingIds,
-    },
+    return list;
   };
 
-  const checkpoint = () => save(join(dir, 'checkpoint.json'), record);
-  const logEvent = e => appendFileSync(join(dir, 'events.jsonl'), JSON.stringify(e) + '\n', {mode: 0o600});
-  checkpoint();
+  // --- Phase 1: RWKV Student Rollout ---
+  const useSandbox = (options.sandbox ?? 'bubblewrap') === 'bubblewrap';
+  const studentSpillDir = useSandbox ? join(resolve(options.outputDir), 'student-spill-' + randomUUID()) : undefined;
+  const studentWebToolsRaw = options.createWebTools ? options.createWebTools('student', {spillHostDir: studentSpillDir}) : undefined;
+  const studentWebTools = studentWebToolsRaw ? filterTaskWebTools(studentWebToolsRaw) : undefined;
+  let studentResult;
+  try {
+    if (options.acquireStudentSlot) await options.acquireStudentSlot();
+    try {
+      studentResult = await runTask(task, {
+        provider: options.studentProvider,
+        role: 'student',
+        outputDir: join(options.outputDir, 'student'),
+        followups,
+        maxRequests: options.studentMaxRequests ?? 20,
+        timeoutMs: options.studentTimeoutMs ?? 480000,
+        sandbox: options.sandbox ?? 'bubblewrap',
+        ...(studentSpillDir ? {spillHostDir: studentSpillDir} : {}),
+        thinkingLevel: 'high',
+        editMode: effectiveEditMode,
+        historyMode: effectiveHistoryMode,
+        epoch: effectiveEpochConfig,
+        ...(studentWebTools?.length ? {webTools: studentWebTools} : {}),
+      });
+    } finally {
+      if (options.releaseStudentSlot) options.releaseStudentSlot();
+    }
 
-  const extraWebTools = options.createWebTools ? options.createWebTools('teacher', {spillHostDir: teacherSpillDir}) : (options.webTools ?? []);
+    const studentRecord = studentResult.record;
+    const studentDir = dirname(studentResult.path);
+    const studentWorkspace = join(studentDir, 'workspace');
+
+    if (isStudentInfrastructureError(studentRecord)) {
+      throw Error(`Student infrastructure error: ${studentRecord.error}`);
+    }
+
+    // Check if student violated immutableFiles even if checks passed (never follow symlinks outside workspace).
+    let studentTouchedImmutable = false;
+    for (const rel of immutableList) {
+      if (Object.hasOwn(task.files, rel)) {
+        const raw = readRegularInside(studentWorkspace, rel, taskPath);
+        if (raw === null || raw.toString('utf8') !== task.files[rel]) {
+          studentTouchedImmutable = true;
+          break;
+        }
+      }
+    }
+
+    if (studentRecord.status === 'passed' && !studentTouchedImmutable) {
+      return {
+        kind: 'student_passed',
+        record: studentRecord,
+        path: studentResult.path,
+        studentFailureKind: 'passed',
+      };
+    }
+
+    const failureKind = studentTouchedImmutable ? 'immutable_modified' : classifyStudentFailure(studentRecord);
+
+    // --- Phase 2: Teacher In-Place Climb-Out from RWKV's Pitfall ---
+    const {messages, studentSteps, userCount, pendingIds} = prepareDaggerScene(studentRecord);
+    const runId = randomUUID();
+    const dir = resolve(options.outputDir, runId);
+    const cwd = join(dir, 'workspace');
+    mkdirSync(dir, {recursive: true});
+    cpSync(studentWorkspace, cwd, {recursive: true, verbatimSymlinks: true});
+
+    // Safely restore any immutable files without following student-created symlinks on the host.
+    for (const rel of immutableList) {
+      if (Object.hasOwn(task.files, rel)) {
+        restoreRegularInside(cwd, rel, task.files[rel], taskPath);
+      }
+    }
+    const immutableHashes = Object.fromEntries(
+      immutableList
+        .map(rel => [rel, readRegularInside(cwd, rel, taskPath)])
+        .filter(([, raw]) => raw !== null)
+        .map(([rel, raw]) => [rel, sha(raw)]),
+    );
+
+    const piTools = task.tools.filter(t => t !== 'web_search' && t !== 'web_fetch');
+    const teacherSpillDir = useSandbox ? join(dir, 'spill') : undefined;
+    if (studentSpillDir && teacherSpillDir && existsSync(studentSpillDir)) {
+      cpSync(studentSpillDir, teacherSpillDir, {recursive: true, verbatimSymlinks: true});
+    }
+    if (studentSpillDir) rmSync(studentSpillDir, {recursive: true, force: true});
+
+    let sandbox;
+    let agentCwd = cwd;
+    if (useSandbox) {
+      sandbox = new WorkspaceSandbox(cwd, undefined, undefined, teacherSpillDir);
+      await sandbox.probe();
+      await sandbox.probeSearch(piTools);
+      agentCwd = sandbox.cwd;
+    }
+
+    const model = options.provider.getModels()[0];
+    const {id: _id, split: _split, ...definition} = task;
+    const record = {
+      schemaVersion: 1,
+      runId,
+      task,
+      taskSha256: digest(definition),
+      role: 'teacher',
+      collectionMode: 'on-policy-rwkv-dagger-v1',
+      model: {provider: model.provider, id: model.id},
+      provenance: runtimeProvenance(),
+      isolation: sandbox?.kind ?? 'none',
+      workspacePath: agentCwd,
+      responseAdapter: 'none',
+      editMode: effectiveEditMode,
+      historyMode: effectiveHistoryMode,
+      startedAt: new Date().toISOString(),
+      finishedAt: '',
+      budget: {maxRequests: options.maxRequests ?? 48, timeoutMs: options.timeoutMs ?? 1200000},
+      generation: {contextWindow: model.contextWindow, maxTokens: model.maxTokens, thinkingLevel: options.thinkingLevel ?? 'high'},
+      status: 'error',
+      checks: [],
+      steps: [...studentSteps],
+      messages: [...messages],
+      dagger: {
+        studentRunId: studentRecord.runId,
+        studentModel: studentRecord.model?.id,
+        studentStatus: studentRecord.status,
+        studentFailureKind: failureKind,
+        studentError: studentRecord.error ?? null,
+        studentPrefixSteps: studentSteps.length,
+        teacherRecoverySteps: 0,
+        interruptedToolCallsClosed: pendingIds,
+      },
+    };
+
+    const checkpoint = () => save(join(dir, 'checkpoint.json'), record);
+    const logEvent = e => appendFileSync(join(dir, 'events.jsonl'), JSON.stringify(e) + '\n', {mode: 0o600});
+    checkpoint();
+
+    const extraWebTools = filterTaskWebTools(
+      options.createWebTools ? options.createWebTools('teacher', {spillHostDir: teacherSpillDir}) : (options.webTools ?? []),
+    );
   const settingsManager = SettingsManager.inMemory({
     compaction: {enabled: false},
     retry: {enabled: false, provider: {maxRetries: 0}},
@@ -458,7 +515,14 @@ export async function runDaggerTask(input, options) {
       for (const check of task.checks) {
         try {
           if (check.type === 'file_equals') {
-            const actual = readFileSync(taskPath(cwd, check.path), 'utf8');
+            let actual;
+            if (sandbox) {
+              actual = (await sandbox.readFile(taskPath(agentCwd, check.path))).toString('utf8');
+            } else {
+              const raw = readRegularInside(cwd, check.path, taskPath);
+              if (raw === null) throw Error(`Missing or unsafe file: ${check.path}`);
+              actual = raw.toString('utf8');
+            }
             record.checks.push({passed: actual === check.expected, detail: 'file_equals:' + check.path});
           } else if (sandbox) {
             const r = await sandbox.exec(check.argv, {timeoutMs: check.timeoutMs});
@@ -481,8 +545,8 @@ export async function runDaggerTask(input, options) {
     });
 
     const immutableViolated = Object.entries(immutableHashes).some(([rel, h]) => {
-      const p = taskPath(cwd, rel);
-      return !existsSync(p) || sha(readFileSync(p)) !== h;
+      const raw = readRegularInside(cwd, rel, taskPath);
+      return raw === null || sha(raw) !== h;
     });
     if (immutableViolated) {
       record.checks.push({passed: false, detail: 'immutable_files_modified'});
@@ -509,4 +573,9 @@ export async function runDaggerTask(input, options) {
     studentPath: studentResult.path,
     studentFailureKind: failureKind,
   };
+  } finally {
+    if (studentSpillDir && existsSync(studentSpillDir)) {
+      rmSync(studentSpillDir, {recursive: true, force: true});
+    }
+  }
 }

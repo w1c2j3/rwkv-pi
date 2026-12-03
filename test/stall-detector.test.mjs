@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { StallDetector, repeatedProse, stallLimits } from '../dist/stall-detector.js';
+import { StallDetector, prose, repeatedProse, stallLimits } from '../dist/stall-detector.js';
 
 let id = 0;
 function step(detector, name, args, text, error = false) {
@@ -55,4 +55,10 @@ test('budget limits terminate open tool loops but allow a final answer at the li
   step(good, 'read', { path: 'a' }, 'a');
   assert.equal(good.turn(final('Done.'), []), undefined);
   assert.throws(() => stallLimits({ RWKV_COLLAB_MAX_TURNS: '0' }), /positive/);
+  // Non-error tool output beginning with RWKV_REPEAT_GUARD: must not falsely trigger identical_call.
+  const okGuard = new StallDetector();
+  assert.equal(step(okGuard, 'read', { path: 'log.txt' }, 'RWKV_REPEAT_GUARD: literal file text', false), undefined);
+  assert.equal(step(okGuard, 'read', { path: 'log2.txt' }, 'RWKV_REPEAT_GUARD: blocked', true).code, 'identical_call');
+  assert.equal(prose({ content: 'plain string' }), '');
+  assert.equal(prose({ content: [null, { type: 'text', text: 'hi' }] }), 'hi');
 });

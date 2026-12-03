@@ -62,6 +62,7 @@ function tokenizeBatchNative(tokenizerBin: string, vocabPath: string, texts: rea
     const errChunks: Buffer[] = [];
     child.stdout.on("data", (c: Buffer) => chunks.push(c));
     child.stderr.on("data", (c: Buffer) => errChunks.push(c));
+    child.stdin.on("error", () => {});
     child.once("error", reject);
     child.once("close", (code) => {
       if (code !== 0) {
@@ -69,7 +70,13 @@ function tokenizeBatchNative(tokenizerBin: string, vocabPath: string, texts: rea
         return;
       }
       const outStr = Buffer.concat(chunks).toString("utf8").trim();
-      const lines = outStr ? outStr.split("\n").map((l) => JSON.parse(l) as number[]) : [];
+      let lines: number[][];
+      try {
+        lines = outStr ? outStr.split("\n").map((l) => JSON.parse(l) as number[]) : [];
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
       if (lines.length !== texts.length) {
         reject(new Error(`tokenize-native count mismatch (${lines.length} !== ${texts.length})`));
         return;
@@ -687,11 +694,19 @@ try {
     if (!values.help) process.exitCode = 1;
   } else {
     const outDir = resolve(values.out);
-    const recoveryRatio = Number(values["recovery-ratio"]);
+    const recoveryRaw = values["recovery-ratio"].trim();
+    const recoveryRatio = recoveryRaw ? Number(recoveryRaw) : Number.NaN;
     if (!Number.isFinite(recoveryRatio) || recoveryRatio < 0 || recoveryRatio > 1) {
       throw new Error("--recovery-ratio must be in [0, 1].");
     }
-    const limit = values.limit !== undefined ? Number(values.limit) : Infinity;
+    let limit = Infinity;
+    if (values.limit !== undefined) {
+      const limitRaw = values.limit.trim();
+      limit = limitRaw ? Number(limitRaw) : Number.NaN;
+      if (!Number.isSafeInteger(limit) || limit < 1) {
+        throw new Error("--limit must be a positive integer.");
+      }
+    }
 
     if (values["dataset-in"]) {
       const defaultTok = existsSync(resolve(values.tokenizer))

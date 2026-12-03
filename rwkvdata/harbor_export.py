@@ -83,10 +83,12 @@ results = []
 for check in spec["checks"]:
     try:
         r = subprocess.run(check["argv"], cwd="/app", capture_output=True, text=True,
-                           timeout=check["timeoutSec"])
+                           errors="replace", timeout=check["timeoutSec"])
         ok, tail = r.returncode == 0, (r.stdout + r.stderr)[-4000:]
     except subprocess.TimeoutExpired:
         ok, tail = False, "timeout"
+    except OSError as exc:
+        ok, tail = False, str(exc)
     results.append({"group": check["group"], "name": check["name"], "passed": ok, "output": tail})
 rewards = {}
 for group in sorted({c["group"] for c in results}):
@@ -197,7 +199,7 @@ def dockerfile(bundle: Bundle, base_image: str | None = None) -> str:
         extra += ("RUN unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY && mkdir -p /opt/web && cd /opt/web \\\n"
                   "    && echo '{\"private\":true}' > package.json && npm install --no-audit --no-fund --save-exact --ignore-scripts "
                   f'--registry "$NPM_REGISTRY" {" ".join(WEB_PACKAGES)}\n')
-        link = "RUN ln -s /opt/web/node_modules /app/node_modules\n"
+        link = "RUN [ -e /app/node_modules ] || ln -s /opt/web/node_modules /app/node_modules\n"
     # rm -f: the script may delete itself
     setup = f"RUN bash {SETUP_SCRIPT} && rm -f {SETUP_SCRIPT}\n" if SETUP_SCRIPT in bundle.files else ""
     return head + extra + "WORKDIR /app\n" + copy + link + setup
@@ -238,6 +240,8 @@ def export(bundle: Bundle, out_root: Path, *, faults: dict | None = None, base_i
     }
     names = [f"step-{i + 1}" for i in range(len(turns))]
 
+    if not bundle.id or bundle.id in (".", "..") or any(c in bundle.id for c in ("/", "\\", "\x00")):
+        raise ValueError(f"Unsafe bundle id: {bundle.id!r}")
     task_dir = out_root / bundle.id
     if task_dir.exists():
         raise FileExistsError(task_dir)

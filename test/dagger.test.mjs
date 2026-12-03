@@ -7,7 +7,7 @@ import { buildDataset } from "../dist/dataset.js";
 import { createRwkvProvider, readConfig } from "../dist/provider.js";
 import { createTeacherProvider, readTeacherConfig } from "../dist/teacher.js";
 import { runDaggerTask } from "../data_pipeline/dagger_rollout.mjs";
-import { packTrajectory } from "../pipeline/trajectory-packing.mjs";
+import { packTrajectory, tokenLayout } from "../pipeline/trajectory-packing.mjs";
 import { mockServer, toolCall } from "./helpers/mock-server.mjs";
 
 test("DAgger mode: skips teacher when RWKV student passes, and climbs out seamlessly with train=false prefix when RWKV stumbles", async () => {
@@ -222,4 +222,17 @@ test("DAgger mode: skips teacher when RWKV student passes, and climbs out seamle
     await teacherServer.close();
     await rm(outDir, { recursive: true, force: true });
   }
+});
+
+test("tokenLayout handles >131K-token segments without V8 call stack overflow", () => {
+  const bigPrompt = new Array(140_000).fill(7);
+  const bigResp = [42, 43];
+  const eod = [0];
+  const layout = tokenLayout(
+    [{ text: "p", train: false }, { text: "r", train: true, end_target: 0 }, { text: "<EOD>", train: false }],
+    [bigPrompt, bigResp, eod],
+  );
+  assert.equal(layout.tokens.length, 140_003);
+  assert.equal(layout.labels[140_002], 0);
+  assert.equal(layout.train[140_002], 1);
 });

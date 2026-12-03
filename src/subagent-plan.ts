@@ -14,17 +14,17 @@ export class SubagentPlan {
       if (s.dependsOn?.some(d => !seen.has(d))) throw new Error("Dependencies must name earlier steps in this plan.");
       seen.add(s.name);
     }
-    this.current = { id: `plan-${++this.revision}`, goal, steps: structuredClone(steps), executions: {} };
+    this.current = { id: `plan-${++this.revision}`, goal, steps: structuredClone(steps), executions: Object.create(null) as Record<string, string> };
     return this.current;
   }
   reset() { this.current = undefined; }
   prepare(names: string[] | undefined, agents: Subagent[]): PlannedStep[] {
     const p = this.current;
     if (!p) throw new Error("First call subagent_plan with concrete RWKV execution steps.");
-    const previous = (name: string) => agents.find(a => a.id === p.executions[name]);
+    const previous = (name: string) => (Object.hasOwn(p.executions, name) ? agents.find(a => a.id === p.executions[name]) : undefined);
     const finished = (name: string) => {
       const a = previous(name);
-      return a?.state === "completed" && (!a.write || !a.changes?.length || a.applied === true);
+      return a?.state === "completed" && (!a.write || a.applied === true || (Array.isArray(a.changes) && a.changes.length === 0));
     };
     const ready = p.steps.filter(s => {
       const a = previous(s.name);

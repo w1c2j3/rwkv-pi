@@ -16,8 +16,9 @@ export function stallLimits(env: NodeJS.ProcessEnv = process.env): StallLimits {
 
 const fingerprint = (value: unknown) => createHash("sha256").update(canonical(value)).digest("hex");
 export function prose(message: any, thinking = false): string {
-  return (message?.content ?? []).filter((b: any) => b.type === (thinking ? "thinking" : "text"))
-    .map((b: any) => thinking ? b.thinking : b.text).join("");
+  if (!Array.isArray(message?.content)) return "";
+  return message.content.filter((b: any) => b && typeof b === "object" && b.type === (thinking ? "thinking" : "text"))
+    .map((b: any) => String((thinking ? b.thinking : b.text) ?? "")).join("");
 }
 const normalized = (s: string) => s.replace(/\s+/g, " ").trim();
 
@@ -54,7 +55,7 @@ export class StallDetector {
       const call = calls.find((c: any) => c.id === result.toolCallId);
       if (!call) continue;
       const text = prose(result);
-      if (text.startsWith(REPEAT_GUARD_PREFIX)) return { code: "identical_call", detail: text };
+      if (result.isError && text.startsWith(REPEAT_GUARD_PREFIX)) return { code: "identical_call", detail: text };
       this.failures = result.isError ? this.failures + 1 : 0;
       if (this.failures >= this.limits.consecutiveErrors) return { code: "consecutive_errors", detail: `连续 ${this.failures} 个工具调用失败，包含参数变化后的重试。` };
       const key = fingerprint([call.name, call.arguments, result.isError ?? false, result.content]);

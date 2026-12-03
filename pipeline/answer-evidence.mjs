@@ -35,17 +35,28 @@ export async function withAnswerEvidence(task, cwd, record, runChecks) {
     if (!task.answerEvidence) return runChecks();
     const directory = join(cwd, EVIDENCE_DIR);
     // The path is reserved and never mentioned to the agent; if it exists the agent wrote it.
-    if (await lstat(directory).then(() => true, () => false)) {
+    let statError;
+    const exists = await lstat(directory).then(() => true, (err) => { statError = err; return false; });
+    if (exists) {
         record.checks.push({ passed: false, detail: `Reserved ${EVIDENCE_DIR} path existed after the run; acceptance refused.` });
         return;
     }
-    await mkdir(directory);
+    if (statError && statError.code !== "ENOENT") {
+        record.checks.push({ passed: false, detail: `Cannot inspect ${EVIDENCE_DIR} (${statError.code ?? statError.message}); acceptance refused.` });
+        return;
+    }
+    let created = false;
     try {
+        await mkdir(directory);
+        created = true;
         await writeFile(join(directory, "final.json"), JSON.stringify(answerEvidence(record.messages)) + "\n");
         return await runChecks();
+    } catch (err) {
+        record.checks.push({ passed: false, detail: `Failed to write ${EVIDENCE_DIR}/final.json: ${err?.message ?? err}` });
+        return;
     }
     finally {
-        await rm(directory, { recursive: true, force: true });
+        if (created) await rm(directory, { recursive: true, force: true });
     }
 }
 

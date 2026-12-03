@@ -34,7 +34,8 @@ export function tokenLayout(segments,encoded){
   for(let i=0;i<segments.length;i++){
     const s=segments[i],ids=encoded[i];
     if(!ids.length)throw Error('Empty token segment');
-    tokens.push(...ids);labels.push(...ids);train.push(...ids.map(()=>s.train?1:0));
+    const flag=s.train?1:0;
+    for(let j=0;j<ids.length;j++){const id=ids[j];tokens.push(id);labels.push(id);train.push(flag);}
     if(s.end_target!==undefined){if(!s.train||s.end_target!==0)throw Error('Invalid EOS override');overrides.push(tokens.length);}
   }
   for(const index of overrides){

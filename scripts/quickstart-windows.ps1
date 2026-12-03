@@ -305,7 +305,8 @@ $EngineConfJson = @{
   decodeBatch = $DecodeBatch
   chunkSize = $ChunkSize
 } | ConvertTo-Json -Depth 4
-Set-Content -Path (Join-Path $InstallDir "engine.json") -Value $EngineConfJson -Encoding Ascii
+$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[System.IO.File]::WriteAllText((Join-Path $InstallDir "engine.json"), $EngineConfJson + "`n", $Utf8NoBom)
 
 $EnvLines = @(
   "RWKV_BACKEND=lightning"
@@ -340,7 +341,7 @@ $EnvLines = @(
   "DEEPSEEK_API_KEY=$DeepSeekKey"
   "RWKV_WEB_API_KEY=$DeepSeekKey"
 ) -join "`n"
-Set-Content -Path $EnvPath -Value ($EnvLines + "`n") -Encoding Ascii
+[System.IO.File]::WriteAllText($EnvPath, ($EnvLines + "`n"), $Utf8NoBom)
 
 # Provide python3 shims (for CMD/PowerShell and Git Bash) so `python3` never hits Windows Store's stub.
 Set-Content -Path (Join-Path $InstallDir "bin\python3.cmd") -Value "@echo off`r`npython %*`r`n" -Encoding Ascii
@@ -469,7 +470,7 @@ switch ($Action.ToLowerInvariant()) {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-      & node -e "const fs=require('node:fs'); const [f,k]=process.argv.slice(1); let t=fs.existsSync(f)?fs.readFileSync(f,'utf8'):''; const up=(s,n,v)=>{const r=new RegExp('^'+n+'=.*$','m'); return r.test(s)?s.replace(r,n+'='+v):s.trimEnd()+'\n'+n+'='+v+'\n';}; t=up(t,'DEEPSEEK_API_KEY',k); t=up(t,'RWKV_WEB_API_KEY',k); fs.writeFileSync(f,t,'utf8');" $EnvFile $Arg2
+      & node -e "const fs=require('node:fs'); const [f,k]=process.argv.slice(1); let t=fs.existsSync(f)?fs.readFileSync(f,'utf8'):''; const up=(s,n,v)=>{const r=new RegExp('^'+n+'=.*$','m'); return r.test(s)?s.replace(r,()=>n+'='+v):s.trimEnd()+'\n'+n+'='+v+'\n';}; t=up(t,'DEEPSEEK_API_KEY',k); t=up(t,'RWKV_WEB_API_KEY',k); fs.writeFileSync(f,t,'utf8');" $EnvFile $Arg2
     } finally {
       $ErrorActionPreference = $prev
     }

@@ -38,6 +38,7 @@ class Bundle:
 def write_workspace(root: Path, files: dict[str, str]) -> None:
     """Materialize bundle files. Bundles carry text only, so a file starting with a shebang is made executable
     (scripts that Makefiles and tests call as ./script must keep working in the task image)."""
+    root.mkdir(parents=True, exist_ok=True)
     for rel, text in files.items():
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -60,7 +61,20 @@ def with_turns(b: Bundle, turns: list[str]) -> Bundle:
 
 def load_turns(path: str | Path) -> dict[str, list[str]]:
     """Reviewed turns by bundle id from a JSON-lines file of {"id", "turns"} records."""
-    return {r["id"]: r["turns"] for r in map(json.loads, Path(path).read_text(encoding="utf-8").splitlines()) if r}
+    out: dict[str, list[str]] = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        r = json.loads(line)
+        if r:
+            out[r["id"]] = r["turns"]
+    return out
+
+
+def _validate_id(task_id: str, path: Path) -> str:
+    if not isinstance(task_id, str) or not task_id or task_id in (".", "..") or any(c in task_id for c in ("/", "\\", "\x00")):
+        raise ValueError(f"{path}: unsafe task id {task_id!r}")
+    return task_id
 
 
 def load(path: str | Path) -> Bundle:
@@ -69,15 +83,17 @@ def load(path: str | Path) -> Bundle:
     if raw.get("schemaVersion") != 1:
         raise ValueError(f"{path}: unsupported bundle schemaVersion {raw.get('schemaVersion')!r}")
     task = raw["task"]
+    task_id = _validate_id(task["id"], path)
     for name in task["files"]:
-        if name.startswith(("/", "\\")) or ".." in Path(name).parts or ":" in name:
+        parts = Path(name).parts
+        if not name or not parts or name.startswith(("/", "\\")) or "\\" in name or "\x00" in name or ".." in parts or ":" in name:
             raise ValueError(f"{path}: unsafe workspace path {name!r}")
     checks = tuple(
         Check(tuple(c["argv"]), c.get("timeoutMs", 60000) / 1000)
         for c in task["checks"] if c.get("type") == "command"
     )
     return Bundle(
-        id=task["id"],
+        id=task_id,
         family=task["family"],
         domain=task["domain"],
         difficulty=task.get("difficulty", ""),

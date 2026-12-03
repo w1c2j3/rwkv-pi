@@ -201,11 +201,16 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
   const stateId = env.RWKV_STATE_ID?.trim() || undefined;
   if (stateId && /[\r\n\0]/.test(stateId)) throw new Error("RWKV_STATE_ID must not contain control characters.");
   if (stateId && backend !== "lightning") throw new Error("RWKV_STATE_ID requires the Lightning backend.");
+  const keyFile = env.RWKV_API_KEY_FILE?.trim();
+  const apiKey = env.RWKV_API_KEY?.trim()
+    || (keyFile ? readFileSync(keyFile, "utf8").trim() : "rwkv-local");
+  if (!apiKey) throw new Error(`RWKV_API_KEY_FILE is empty: ${keyFile}`);
+  if (/[\r\n\0]/.test(apiKey)) throw new Error("RWKV_API_KEY must not contain control characters.");
   return {
     backend: backend as RwkvConfig["backend"],
     baseUrl: url.toString().replace(/\/+$/, ""),
     modelId: env.RWKV_MODEL?.trim() || "rwkv7",
-    apiKey: env.RWKV_API_KEY?.trim() || (env.RWKV_API_KEY_FILE ? readFileSync(env.RWKV_API_KEY_FILE, "utf8").trim() : "rwkv-local"),
+    apiKey,
     contextWindow,
     maxTokens,
     repeatFailureLimit,

@@ -8,27 +8,37 @@ import { dataRoot } from "./config.js";
 const ignored = new Set([".git", ".upstream", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".pi"]);
 /** Bounded, best-effort evidence snapshot. Never copies a workspace or changes its contents. */
 export function snapshot(root: string, exclude: readonly string[] = []): Tree {
-  const tree: Tree = { files: {}, skipped: [] };
+  const tree: Tree = { files: Object.create(null) as Record<string, string>, skipped: [] };
   const excluded = new Set(exclude.map(p => resolve(p)));
+  const skippedDirs = new Set<string>();
   let entries = 0, bytes = 0;
-  const skip = (path: string, reason: string) => { if (tree.skipped.length < 1000) tree.skipped.push({ path, reason }); };
+  const skipDir = (dirRel: string, reason: string) => {
+    if (skippedDirs.has(dirRel)) return;
+    skippedDirs.add(dirRel);
+    tree.skipped.push({ path: dirRel, reason });
+  };
+  const skip = (path: string, reason: string, dirRel: string) => {
+    if (tree.skipped.length < 1000) tree.skipped.push({ path, reason });
+    else skipDir(dirRel, "skip list cap (directory excluded)");
+  };
   const walk = (directory: string): void => {
+    const dirRel = relative(root, directory);
     let names: string[];
-    try { names = readdirSync(directory).sort(); } catch { skip(relative(root, directory), "unreadable directory"); return; }
+    try { names = readdirSync(directory).sort(); } catch { skipDir(dirRel, "unreadable directory"); return; }
     for (const name of names) {
-      if (++entries > 20_000 || bytes >= 16 * 1024 * 1024) { skip(relative(root, directory), "snapshot budget"); break; }
+      if (++entries > 20_000 || bytes >= 16 * 1024 * 1024) { skipDir(dirRel, "snapshot budget"); break; }
       const path = join(directory, name), rel = relative(root, path);
-      if (excluded.has(resolve(path))) { skip(rel, "own trace output"); continue; }
-      if (ignored.has(name) || /^\.env(?:\.|$)|\.(?:key|pem)$/.test(name)) { skip(rel, "excluded dependency/cache/credential path"); continue; }
+      if (excluded.has(resolve(path))) { skip(rel, "own trace output", dirRel); continue; }
+      if (ignored.has(name) || /^\.env(?:\.|$)|\.(?:key|pem)$/.test(name)) { skip(rel, "excluded dependency/cache/credential path", dirRel); continue; }
       try {
         const stat = lstatSync(path);
-        if (stat.isSymbolicLink()) { skip(rel, "symlink (not followed)"); continue; }
+        if (stat.isSymbolicLink()) { skip(rel, "symlink (not followed)", dirRel); continue; }
         if (stat.isDirectory()) { walk(path); continue; }
-        if (!stat.isFile() || stat.size > 1024 * 1024) { skip(rel, "non-file or larger than 1 MiB"); continue; }
+        if (!stat.isFile() || stat.size > 1024 * 1024) { skip(rel, "non-file or larger than 1 MiB", dirRel); continue; }
         const raw = readFileSync(path), text = raw.toString("utf8");
-        if (raw.includes(0) || !Buffer.from(text).equals(raw)) { skip(rel, "binary"); continue; }
+        if (raw.includes(0) || !Buffer.from(text).equals(raw)) { skip(rel, "binary", dirRel); continue; }
         bytes += raw.length; tree.files[rel] = text;
-      } catch { skip(rel, "unreadable or changed during snapshot"); }
+      } catch { skip(rel, "unreadable or changed during snapshot", dirRel); }
     }
   };
   walk(root);
@@ -76,7 +86,7 @@ export class CollaborationTrace {
       const excluded = [...this.original.skipped, ...after.skipped].map(s => s.path);
       this.rwkvOnlyChangedFiles = [...new Set([...Object.keys(this.original.files), ...Object.keys(after.files)])]
         .filter(p => !excluded.some(x => !x || p === x || p.startsWith(x + "/")))
-        .filter(p => this.original.files[p] !== after.files[p]);
+        .filter(p => (Object.hasOwn(this.original.files, p) ? this.original.files[p] : undefined) !== (Object.hasOwn(after.files, p) ? after.files[p] : undefined));
       this.save("final.json", after);
       this.save("rwkv-file-changes.json", { files: this.rwkvOnlyChangedFiles, attribution: "Bounded before/after snapshot; concurrent user edits may affect attribution." });
       return;
@@ -84,7 +94,13 @@ export class CollaborationTrace {
     const after = snapshot(this.cwd, [this.directory]), rwkvMessages = this.messages.slice(0, this.handoff.index), qwenMessages = this.messages.slice(this.handoff.index);
     const trees = [this.original, this.handoff.tree, after];
     const excluded = trees.flatMap(t => t.skipped.map(s => s.path));
-    const covered = (tree: Tree) => Object.fromEntries(Object.entries(tree.files).filter(([p]) => !excluded.some(x => !x || p === x || p.startsWith(x + "/"))));
+    const covered = (tree: Tree) => {
+      const out = Object.create(null) as Record<string, string>;
+      for (const [p, v] of Object.entries(tree.files)) {
+        if (!excluded.some(x => !x || p === x || p.startsWith(x + "/"))) out[p] = v;
+      }
+      return out;
+    };
     const record = buildRecord({ mode: "interactive", task: { id: this.directory.split("/").at(-1)!, prompt: this.prompt },
       original: covered(this.original), rwkvFiles: covered(this.handoff.tree), qwenFiles: covered(after),
       rwkv: { model: this.rwkv, status: "handed-off", error: this.handoff.reason.detail, actions: toolActions(rwkvMessages), finalAnswer: finalAnswer(rwkvMessages) },

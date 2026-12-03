@@ -41,7 +41,7 @@ export function parseTask(value: unknown): Task {
   for (const field of ["id", "family", "source", "prompt"] as const) {
     if (typeof value[field] !== "string" || !value[field].trim()) throw new Error(`Task requires ${field}.`);
   }
-  if (!["train", "validation", "test", "smoke"].includes(String(value.split))) throw new Error("Invalid task split.");
+  if (typeof value.split !== "string" || !["train", "validation", "test", "smoke"].includes(value.split)) throw new Error("Invalid task split.");
   if (!object(value.files)) throw new Error("Task files must map relative paths to text.");
   for (const [path, content] of Object.entries(value.files)) {
     taskPath("/workspace", path);

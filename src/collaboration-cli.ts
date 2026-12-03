@@ -93,6 +93,7 @@ function repairRuns(runs: string): string[] {
 async function main(): Promise<void> {
   if (existsSync(".env")) loadEnvFile(".env");
   const [command, ...rest] = process.argv.slice(2);
+  if (!command || command === "help" || command === "--help" || command === "-h") { console.log(USAGE); return; }
   const { values } = parseArgs({ args: rest, options: {
     task: { type: "string" }, out: { type: "string" }, "rwkv-run": { type: "string" }, "qwen-run": { type: "string" },
     runs: { type: "string" }, "max-requests": { type: "string", default: "32" }, "timeout-ms": { type: "string", default: "900000" },
@@ -100,7 +101,8 @@ async function main(): Promise<void> {
     thinking: { type: "string", default: "high" }, sandbox: { type: "string", default: "bubblewrap" },
     "qwen-always": { type: "boolean", default: false }, help: { type: "boolean" },
   } });
-  if (values.help || !command || command === "help") { console.log(USAGE); return; }
+  if (values.help) { console.log(USAGE); return; }
+  if (!["report", "scan", "run"].includes(command)) throw new Error(`Unknown command ${command}.\n${USAGE}`);
   const out = resolve(values.out ?? join(dataRoot(), "runs", "collaboration", command === "scan" ? "pipeline" : "harness"));
 
   if (command === "report") {
@@ -135,6 +137,15 @@ async function main(): Promise<void> {
     if (!values.task) throw new Error("--task is required.");
     if (values.thinking !== "high" && values.thinking !== "off") throw new Error("--thinking must be high or off.");
     if (values.sandbox !== "bubblewrap" && values.sandbox !== "none") throw new Error("--sandbox must be bubblewrap or none.");
+    const posInt = (raw: string, name: string) => {
+      const n = raw.trim() ? Number(raw) : Number.NaN;
+      if (!Number.isSafeInteger(n) || n < 1) throw new Error(`--${name} must be a positive integer.`);
+      return n;
+    };
+    const maxRequests = posInt(values["max-requests"], "max-requests");
+    const timeoutMs = posInt(values["timeout-ms"], "timeout-ms");
+    const teacherMaxRequests = posInt(values["teacher-max-requests"], "teacher-max-requests");
+    const teacherTimeoutMs = posInt(values["teacher-timeout-ms"], "teacher-timeout-ms");
     const tasks = parseTasks(await readFile(values.task, "utf8"));
     if (tasks.length !== 1) throw new Error("collab run takes exactly one task.");
     const task = tasks[0]!;
@@ -142,7 +153,7 @@ async function main(): Promise<void> {
     const teacher = createTeacherProvider();
     const common = { sandbox: values.sandbox, thinkingLevel: values.thinking } as const;
     const rwkv = await runTask(task, { ...common, provider: createRwkvProvider(rwkvConfig), role: "student",
-      outputDir: join(out, "rwkv"), maxRequests: Number(values["max-requests"]), timeoutMs: Number(values["timeout-ms"]), contextBudget: rwkvConfig });
+      outputDir: join(out, "rwkv"), maxRequests, timeoutMs, contextBudget: rwkvConfig });
     console.log(JSON.stringify({ rwkv: rwkv.record.status, requests: rwkv.record.steps.length, run: rwkv.path }));
     if (rwkv.record.status === "passed" && !values["qwen-always"]) {
       console.log("RWKV passed every check; no Qwen continuation needed (use --qwen-always to have Qwen review it anyway).");
@@ -152,7 +163,7 @@ async function main(): Promise<void> {
     const rwkvTree = readTree(join(dirname(rwkv.path), "workspace"));
     const continuation = continuationTask(task, rwkvTree.files, attemptEvidence(participant(rwkv.record, rwkv.path, rwkvRaw), rwkv.record.messages));
     const qwen = await runTask(continuation, { ...common, provider: teacher, role: "teacher",
-      outputDir: join(out, "qwen"), maxRequests: Number(values["teacher-max-requests"]), timeoutMs: Number(values["teacher-timeout-ms"]) });
+      outputDir: join(out, "qwen"), maxRequests: teacherMaxRequests, timeoutMs: teacherTimeoutMs });
     console.log(JSON.stringify({ qwen: qwen.record.status, requests: qwen.record.steps.length, run: qwen.path }));
     const record = await reportFromRuns(rwkv.path, qwen.path, "harness");
     console.log(renderMarkdown(record));
