@@ -146,10 +146,15 @@ async function one(job){
  row.reportedTokens=modelReqs.reduce((n,r)=>({input:n.input+(r.usage?.prompt_tokens??0),output:n.output+(r.usage?.completion_tokens??0)}),{input:0,output:0});
  row.seconds=(Date.now()-begin)/1000;state.results.push(row);save();
 }
-try{await Promise.all(Array.from({length:ex.workflowConcurrency??2},async()=>{while(queue.length&&!budget.state.halted)await one(queue.shift());}));}
+let workerError=null;
+try{
+ const settled=await Promise.allSettled(Array.from({length:ex.workflowConcurrency??2},async()=>{while(queue.length&&!budget.state.halted)await one(queue.shift());}));
+ const rejected=settled.find(s=>s.status==='rejected');
+ if(rejected)workerError=rejected.reason;
+}
 finally{
  await budget.settled();
- const chosenKeys=new Map(state.results.map(r=>[r.taskKey??r.questionId,r.questionId]));
+ const chosenKeys=new Map(state.results.filter(r=>!passedIds.has(r.questionId)).map(r=>[r.taskKey??r.questionId,r.questionId]));
  for(const r of budget.state.requests.slice(start)){
   const [pk,tk,n]=r.taskId.split('/'),qid=chosenKeys.get(tk);
   if(pk!==profileId||!qid)continue;
@@ -157,6 +162,7 @@ finally{
   const rawWeb=join(target,'raw',r.id+'.web.json');if(existsSync(rawWeb))copyFileSync(rawWeb,join(target,'traces',qid,n+'.json'));
  }
  for(const row of state.results){
+  if(passedIds.has(row.questionId))continue;
   const tk=row.taskKey??row.questionId;
   const requests=budget.state.requests.slice(start).filter(r=>r.taskId.startsWith(profileId+'/'+tk+'/'));
   const modelRequests=requests.filter(r=>!r.kind),webRequests=requests.filter(r=>Boolean(r.kind));
@@ -166,6 +172,7 @@ finally{
   row.reportedTokens=modelRequests.reduce((n,r)=>({input:n.input+(r.usage?.prompt_tokens??0),output:n.output+(r.usage?.completion_tokens??0)}),{input:0,output:0});
  }
  state.finishedAt=new Date().toISOString();state.costUpperCny=(budget.charged()-before)/1e6;state.budgetHalted=budget.state.halted;state.pendingJobs=queue;
- state.state=queue.length||budget.state.halted||state.results.some(r=>r.status==='harness_error')?'collection_stopped':'awaiting_independent_trajectory_review';save();
- if(queue.length||budget.state.halted||state.results.some(r=>r.status==='harness_error'))process.exitCode=1;
+ state.state=workerError||queue.length||budget.state.halted||state.results.some(r=>r.status==='harness_error')?'collection_stopped':'awaiting_independent_trajectory_review';save();
+ if(workerError||queue.length||budget.state.halted||state.results.some(r=>r.status==='harness_error'))process.exitCode=1;
 }
+if(workerError)throw workerError;

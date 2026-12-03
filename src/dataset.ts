@@ -1,6 +1,7 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { RunRecord } from "./harness.js";
-import { digest } from "./provenance.js";
+import { canonical } from "./loop-guard.js";
+import { digest, sha256 } from "./provenance.js";
 import { object, parseTask } from "./tasks.js";
 
 function targetMessage(message: AssistantMessage): Record<string, unknown> {
@@ -9,7 +10,7 @@ function targetMessage(message: AssistantMessage): Record<string, unknown> {
   const calls = message.content.filter((block) => block.type === "toolCall").map((block) => ({
     id: block.id, type: "function", function: { name: block.name, arguments: JSON.stringify(block.arguments) },
   }));
-  if (!text && !calls.length) throw new Error("Empty assistant target.");
+  if (!text.trim() && !calls.length) throw new Error("Empty assistant target.");
   return { role: "assistant", content: text || null, ...(thinking ? { reasoning_content: thinking } : {}), ...(calls.length ? { tool_calls: calls } : {}) };
 }
 
@@ -53,20 +54,25 @@ export function buildDataset(runs: RunRecord[], includeSmoke = false, approvedQu
     const task = parseTask(run.task);
     const { id: _id, split: _split, ...definition } = task;
     if (run.taskSha256 !== digest(definition)) throw new Error(`Task fingerprint mismatch: ${run.runId}`);
-    const contentFingerprint = digest([task.prompt, task.files, task.tools, task.checks]);
+    const smoke = run.role === "smoke" || task.split === "smoke";
+    const effectiveSplit = smoke ? "smoke" : task.split;
+    const contentFingerprint = sha256(canonical([task.prompt, task.files, task.tools, task.checks]));
+    if (smoke && !includeSmoke) {
+      rejected.push({ runId: run.runId, reason: "smoke_fixture" });
+      continue;
+    }
     for (const [registry, key] of [[families, task.family], [taskSplits, contentFingerprint]] as const) {
-      if (registry.has(key) && registry.get(key) !== task.split) throw new Error(`Dataset leakage across splits: ${key}`);
-      registry.set(key, task.split);
+      if (registry.has(key) && registry.get(key) !== effectiveSplit) throw new Error(`Dataset leakage across splits: ${key}`);
+      registry.set(key, effectiveSplit);
     }
     if (taskIds.has(task.id) && taskIds.get(task.id) !== run.taskSha256) throw new Error(`Task ID has conflicting definitions: ${task.id}`);
     taskIds.set(task.id, run.taskSha256);
-    const smoke = run.role === "smoke" || task.split === "smoke";
     if (run.role === "question-author" && !approvedQuestionAuthors.has(run.runId)) {
       rejected.push({ runId: run.runId, reason: "question_author_needs_independent_acceptance" });
       continue;
     }
-    if ((smoke && !includeSmoke) || run.status !== "passed" || run.checks.length !== task.checks.length || !run.checks.every((check) => check.passed)) {
-      rejected.push({ runId: run.runId, reason: smoke && !includeSmoke ? "smoke_fixture" : "not_verified" });
+    if (run.status !== "passed" || run.checks.length !== task.checks.length || !run.checks.every((check) => object(check) && check.passed === true)) {
+      rejected.push({ runId: run.runId, reason: "not_verified" });
       continue;
     }
     const candidate: Record<string, unknown>[] = [];
@@ -76,10 +82,14 @@ export function buildDataset(runs: RunRecord[], includeSmoke = false, approvedQu
         const meta = step as { supervised?: boolean; excludedFromTraining?: string };
         if (meta.supervised === false || meta.excludedFromTraining) continue;
         if (!step.response || !["stop", "toolUse"].includes(step.response.stopReason)) throw new Error("Incomplete generation.");
-        const messages = [...step.request.messages, targetMessage(step.response)];
+        const target = targetMessage(step.response);
+        if (Boolean(target.tool_calls) !== (step.response.stopReason === "toolUse")) {
+          throw new Error("Assistant stopReason does not match tool_calls presence.");
+        }
+        const messages = [...step.request.messages, target];
         validateMessages(messages, step.request.tools);
         candidate.push({
-          schemaVersion: 1, id: digest([run.runId, index]), split: smoke ? "smoke" : task.split,
+          schemaVersion: 1, id: digest([run.runId, index]), split: effectiveSplit,
           family: task.family, taskId: task.id, taskSha256: run.taskSha256, source: task.source,
           runId: run.runId, step: index, role: run.role, model: run.model, provenance: run.provenance,
           isolation: run.isolation, responseAdapter: run.responseAdapter ?? "none", ...(run.inference ? { inference: run.inference } : {}),

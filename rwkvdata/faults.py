@@ -180,25 +180,39 @@ def validate(files: dict[str, str], commands: list[str], mutants: list[Mutant], 
             return report
         report["baseline_pass"] = True
         used_paths: set[str] = set()
-        for m in mutants[:max_tried]:
-            if len(report["killed"]) >= keep:
-                break
+        deferred: list[Mutant] = []
+
+        def try_mutant(m: Mutant) -> None:
             report["tried"] += 1
             work = Path(tmp) / f"m{report['tried']}"
             shutil.copytree(base, work)
             target = work / m.path
             text = target.read_text(encoding="utf-8")
-            target.write_text(text.replace(m.old + "\n", m.new + "\n", 1)
-                              if (m.old + "\n") in text else text.replace(m.old, m.new, 1), encoding="utf-8")
+            lines = text.split("\n")
+            idx = m.line_no - 1 if 1 <= m.line_no <= len(lines) and lines[m.line_no - 1] == m.old else lines.index(m.old)
+            lines[idx] = m.new
+            target.write_text("\n".join(lines), encoding="utf-8")
             results = runner(work, commands)
             shutil.rmtree(work, ignore_errors=True)
             failing = [(cmd, out) for cmd, (rc, out) in zip(commands, results) if rc not in (0, 124)]
-            if failing and m.path not in used_paths:
+            if failing:
                 used_paths.add(m.path)
                 report["killed"].append({**asdict(m), "failing_command": failing[0][0],
                                          "failure_tail": failing[0][1][-600:]})
-            elif not failing:
+            else:
                 report["survived"] += 1
+
+        for m in mutants:
+            if len(report["killed"]) >= keep or report["tried"] >= max_tried:
+                break
+            if m.path in used_paths:
+                deferred.append(m)
+                continue
+            try_mutant(m)
+        for m in deferred:
+            if len(report["killed"]) >= keep or report["tried"] >= max_tried:
+                break
+            try_mutant(m)
     return report
 
 
@@ -257,7 +271,7 @@ for root, dirs, names in os.walk(__APP__):
         if TEST_FILE.search(rel):
             digests[rel] = hashlib.sha256(open(os.path.join(root, name), "rb").read()).hexdigest()
 record["test_files_sha256"] = digests
-json.dump(record, open("__FAULT_RECORD__", "w"), ensure_ascii=False, indent=1)
+json.dump(record, open(__FAULT_RECORD__, "w"), ensure_ascii=False, indent=1)
 PY
 # Remove byproducts of the confirmation run so the workspace looks as the agent left it.
 find __APPSH__ -name __pycache__ -type d -newer "$0" -prune -exec rm -rf {} + 2>/dev/null
@@ -269,12 +283,19 @@ exit 0
 
 def setup_script(killed: list[dict], commands: list[str], *, app: str = "/app",
                  fault_dir: str = FAULT_DIR) -> str:
+    import shlex
     mutants = [{k: m[k] for k in ("path", "line_no", "old", "new", "operator")} for m in killed]
-    return (SETUP_TEMPLATE
-            .replace("__FAULT_DIR__", fault_dir)
-            .replace("__FAULT_RECORD__", f"{fault_dir}/fault.json")
-            .replace("__APPSH__", app)
-            .replace("__APP__", repr(app))
-            .replace("__MUTANTS__", repr(json.dumps(mutants, ensure_ascii=False)))
-            .replace("__COMMANDS__", repr(json.dumps(commands, ensure_ascii=False)))
-            .replace("__TEST_FILE__", repr(TEST_FILE.pattern)))
+    replacements = {
+        "__FAULT_DIR__": shlex.quote(fault_dir),
+        "__FAULT_RECORD__": repr(f"{fault_dir}/fault.json"),
+        "__APPSH__": shlex.quote(app),
+        "__APP__": repr(app),
+        "__MUTANTS__": repr(json.dumps(mutants, ensure_ascii=False)),
+        "__COMMANDS__": repr(json.dumps(commands, ensure_ascii=False)),
+        "__TEST_FILE__": repr(TEST_FILE.pattern),
+    }
+    return re.sub(
+        r"__(?:FAULT_DIR|FAULT_RECORD|APPSH|APP|MUTANTS|COMMANDS|TEST_FILE)__",
+        lambda m: replacements[m.group(0)],
+        SETUP_TEMPLATE,
+    )

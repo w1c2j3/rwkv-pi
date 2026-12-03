@@ -152,6 +152,9 @@ export function resolveClusterUrls(urlsArg?: string, baseUrl = "http://127.0.0.1
   if (!Number.isSafeInteger(dpWorldSize) || dpWorldSize < 1 || dpWorldSize > 64) {
     throw new Error(`Invalid dpWorldSize: ${dpWorldSize}`);
   }
+  if (basePort + dpWorldSize - 1 > 65535) {
+    throw new Error(`Port range overflow: basePort=${basePort} + dpWorldSize=${dpWorldSize} exceeds 65535.`);
+  }
   const urls: string[] = [];
   for (let r = 0; r < dpWorldSize; r++) {
     const u = new URL(baseUrl);
@@ -303,6 +306,9 @@ export class OnlineRlCluster {
         );
       }
       if (h.step !== first.step) throw new Error(`Step mismatch between rank 0 (${first.step}) and rank ${i} (${h.step}).`);
+      if (h.dp_world_size !== first.dp_world_size) {
+        throw new Error(`dp_world_size mismatch on rank ${i}: expected ${first.dp_world_size}, got ${h.dp_world_size}.`);
+      }
       if (h.dp_rank !== i) throw new Error(`Expected dp_rank=${i} on ${this.ranks[i]!.url}, got dp_rank=${h.dp_rank}.`);
       if (h.ctx !== first.ctx || h.max_batch !== first.max_batch) {
         throw new Error(`Config mismatch on rank ${i}: ctx=${h.ctx}, max_batch=${h.max_batch}.`);

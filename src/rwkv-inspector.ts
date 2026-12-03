@@ -113,15 +113,20 @@ function resolveHostFile(hostCwd: string, rawPath: string): string | undefined {
   return isAbsolute(cleaned) ? cleaned : resolve(hostCwd, cleaned);
 }
 
-function readSnapshot(filePath: string | undefined): string | undefined {
-  if (!filePath) return undefined;
+type FileSnapshot =
+  | { status: "missing" }
+  | { status: "skipped" }
+  | { status: "ok"; text: string };
+
+function readSnapshot(filePath: string | undefined): FileSnapshot {
+  if (!filePath) return { status: "skipped" };
   try {
-    if (!existsSync(filePath)) return undefined;
+    if (!existsSync(filePath)) return { status: "missing" };
     const st = statSync(filePath);
-    if (!st.isFile() || st.size > MAX_SNAPSHOT_BYTES) return undefined;
-    return readFileSync(filePath, "utf8");
+    if (!st.isFile() || st.size > MAX_SNAPSHOT_BYTES) return { status: "skipped" };
+    return { status: "ok", text: readFileSync(filePath, "utf8") };
   } catch {
-    return undefined;
+    return { status: "skipped" };
   }
 }
 
@@ -251,7 +256,12 @@ export function formatToolArgsLines(toolName: string, args: unknown): string[] {
     const edits = obj.edits as Array<Record<string, unknown>>;
     lines.push(`edits: ${edits.length} hunk(s)`);
     for (let i = 0; i < Math.min(edits.length, 6); i++) {
-      const e = edits[i]!;
+      const raw = edits[i];
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        lines.push(`  [${i + 1}] <invalid edit>`);
+        continue;
+      }
+      const e = raw as Record<string, unknown>;
       if ("start_line" in e || "end_line" in e) {
         const anchor = typeof e.start_text === "string" ? ` anchor=${JSON.stringify(e.start_text.slice(0, 48))}` : "";
         const newLen = typeof e.new_text === "string" ? e.new_text.split("\n").length : 0;
@@ -339,7 +349,8 @@ export class RwkvInspectorStore {
   private toolSeq = 0;
   private diffSeq = 0;
   private toolById = new Map<string, InspectorToolEntry>();
-  private preEditSnapshots = new Map<string, { path: string; hostPath: string; content: string | undefined }>();
+  private preEditSnapshots = new Map<string, { path: string; hostPath: string; snapshot: FileSnapshot }>();
+  private subagentDiffCache = new Map<string, { key: string; diffText: string | undefined }>();
   private msgStartedAt: number | undefined;
 
   constructor(config: RwkvConfig, options: { hostCwd: string; sandboxMode: "bwrap" | "host"; defaultOpen?: boolean }) {
@@ -496,25 +507,37 @@ export class RwkvInspectorStore {
     this.preEditSnapshots.set(toolCallId, {
       path: toRelPath(this.hostCwd, rawPath),
       hostPath,
-      content: readSnapshot(hostPath),
+      snapshot: readSnapshot(hostPath),
     });
   }
 
   recordBlockedTool(toolCallId: string, toolName: string, args: unknown, reason: string, actor = "rwkv"): void {
     this.blockedCalls++;
-    const entry: InspectorToolEntry = {
-      seq: ++this.toolSeq,
-      toolCallId,
-      toolName,
-      actor,
-      args,
-      status: "blocked",
-      blockReason: reason,
-      startedAt: Date.now(),
-      finishedAt: Date.now(),
-      durationMs: 0,
-    };
-    this.pushTool(entry);
+    const now = Date.now();
+    const existing = this.toolById.get(toolCallId);
+    if (existing) {
+      existing.toolName = toolName;
+      existing.actor = actor;
+      existing.args = args;
+      existing.status = "blocked";
+      existing.blockReason = reason;
+      existing.finishedAt = now;
+      existing.durationMs = Math.max(0, now - existing.startedAt);
+    } else {
+      const entry: InspectorToolEntry = {
+        seq: ++this.toolSeq,
+        toolCallId,
+        toolName,
+        actor,
+        args,
+        status: "blocked",
+        blockReason: reason,
+        startedAt: now,
+        finishedAt: now,
+        durationMs: 0,
+      };
+      this.pushTool(entry);
+    }
     this.preEditSnapshots.delete(toolCallId);
     this.emit();
   }
@@ -566,21 +589,25 @@ export class RwkvInspectorStore {
     this.preEditSnapshots.delete(toolCallId);
     if (snap && !isError && (toolName === "edit" || toolName === "write")) {
       const after = readSnapshot(snap.hostPath);
-      const diff = computeUnifiedDiff(snap.content, after);
-      if (diff.addedLines > 0 || diff.removedLines > 0) {
-        this.diffs.push({
-          seq: ++this.diffSeq,
-          ts: now,
-          actor,
-          toolName,
-          path: snap.path,
-          kind: diff.kind,
-          addedLines: diff.addedLines,
-          removedLines: diff.removedLines,
-          hunkLines: diff.hunkLines,
-          applied: true,
-        });
-        if (this.diffs.length > MAX_DIFF_ENTRIES) this.diffs.shift();
+      if (snap.snapshot.status !== "skipped" && after.status !== "skipped") {
+        const beforeText = snap.snapshot.status === "ok" ? snap.snapshot.text : undefined;
+        const afterText = after.status === "ok" ? after.text : undefined;
+        const diff = computeUnifiedDiff(beforeText, afterText);
+        if (diff.addedLines > 0 || diff.removedLines > 0) {
+          this.diffs.push({
+            seq: ++this.diffSeq,
+            ts: now,
+            actor,
+            toolName,
+            path: snap.path,
+            kind: diff.kind,
+            addedLines: diff.addedLines,
+            removedLines: diff.removedLines,
+            hunkLines: diff.hunkLines,
+            applied: true,
+          });
+          if (this.diffs.length > MAX_DIFF_ENTRIES) this.diffs.shift();
+        }
       }
     }
     this.emit();
@@ -591,13 +618,24 @@ export class RwkvInspectorStore {
     opts?: { modeLabel?: string; getDiff?: (id: string) => string },
   ): void {
     if (opts?.modeLabel !== undefined) this.subagentModeLabel = opts.modeLabel;
+    const liveIds = new Set(agents.map((a) => a.id));
+    for (const id of this.subagentDiffCache.keys()) {
+      if (!liveIds.has(id)) this.subagentDiffCache.delete(id);
+    }
     this.subagents = agents.map((a) => {
       const seconds = a.startedAt ? Math.round(((a.finishedAt ?? Date.now()) - a.startedAt) / 1000) : 0;
       let diffText: string | undefined;
       if (a.write && a.finishedAt && opts?.getDiff && (a.changes?.length ?? 0) > 0) {
-        try {
-          diffText = opts.getDiff(a.id);
-        } catch {}
+        const cacheKey = `${a.finishedAt}:${a.applied ? 1 : 0}:${a.changes?.length ?? 0}:${a.addedLines ?? 0}:${a.removedLines ?? 0}`;
+        const cached = this.subagentDiffCache.get(a.id);
+        if (cached && cached.key === cacheKey) {
+          diffText = cached.diffText;
+        } else {
+          try {
+            diffText = opts.getDiff(a.id);
+          } catch {}
+          this.subagentDiffCache.set(a.id, { key: cacheKey, diffText });
+        }
       }
       return {
         id: a.id,
@@ -1029,16 +1067,24 @@ export function installRwkvInspector(
   let mountedTui: TUI | undefined;
   let originalLayoutRoot: Component | undefined;
   let splitRoot: HStack | undefined;
-  let leftEntry: { grow?: number } | undefined;
-  let rightEntry: { grow?: number } | undefined;
+  let splitDivider: DividerComponent | undefined;
+  let splitRightPane: VStack | undefined;
+  let splitVisibleFn: ((vp: { width: number; height: number }) => boolean) | undefined;
+  let appliedRightPct: number | undefined;
   let bodyScroll: ScrollView | undefined;
   let unsubscribeStore: (() => void) | undefined;
   let probeInstalled = false;
 
   const updateSplitWidths = () => {
     const rp = store.getRightPct();
-    if (leftEntry) leftEntry.grow = 100 - rp;
-    if (rightEntry) rightEntry.grow = rp;
+    if (!splitRoot || !originalLayoutRoot || !splitDivider || !splitRightPane || !splitVisibleFn) return;
+    if (appliedRightPct === rp) return;
+    appliedRightPct = rp;
+    // HStack.addChild clones entry options internally, so update weights by rebuilding children.
+    splitRoot.clear();
+    splitRoot.addChild(originalLayoutRoot, { basis: 0, grow: 100 - rp, shrink: 1, minSize: 48 });
+    splitRoot.addChild(splitDivider, { basis: 1, grow: 0, shrink: 0, visible: splitVisibleFn });
+    splitRoot.addChild(splitRightPane, { basis: 0, grow: rp, shrink: 1, minSize: 34, visible: splitVisibleFn });
   };
 
   const attachSplitPane = (tui: TUI, theme: Theme): boolean => {
@@ -1081,27 +1127,13 @@ export function installRwkvInspector(
     const isSplitVisible = (vp: { width: number; height: number }) =>
       store.isOpen() && vp.width >= MIN_SPLIT_WIDTH;
 
-    const rp = store.getRightPct();
-    const lEntry = { component: baseRoot, basis: 0 as const, grow: 100 - rp, shrink: 1, minSize: 48 };
-    const rEntry = {
-      component: rightPane,
-      basis: 0 as const,
-      grow: rp,
-      shrink: 1,
-      minSize: 34,
-      visible: isSplitVisible,
-    };
-    leftEntry = lEntry;
-    rightEntry = rEntry;
+    splitDivider = divider;
+    splitRightPane = rightPane;
+    splitVisibleFn = isSplitVisible;
+    appliedRightPct = undefined;
 
-    splitRoot = new HStack(
-      [
-        lEntry,
-        { component: divider, basis: 1, grow: 0, shrink: 0, visible: isSplitVisible },
-        rEntry,
-      ],
-      { align: "stretch" },
-    );
+    splitRoot = new HStack([], { align: "stretch" });
+    updateSplitWidths();
 
     rawTui.setLayoutRoot(splitRoot);
     unsubscribeStore?.();
@@ -1116,7 +1148,8 @@ export function installRwkvInspector(
 
   const ensureMounted = (ctx: ExtensionContext) => {
     if (!ctx.hasUI || ctx.mode !== "tui") return;
-    if (probeInstalled && mountedTui) return;
+    const liveMounted = mountedTui as (TUI & { layoutRoot?: Component }) | undefined;
+    if (probeInstalled && liveMounted && splitRoot && liveMounted.layoutRoot === splitRoot) return;
     probeInstalled = true;
     // Register a zero-height probe widget once to receive the live TUI + Theme instance cleanly.
     const probeKey = "__rwkv_inspector_mount__";

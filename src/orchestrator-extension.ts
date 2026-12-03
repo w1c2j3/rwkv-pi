@@ -5,7 +5,8 @@ import { envInteger, readConfig } from "./config.js";
 import { SubagentManager, type Subagent } from "./subagents.js";
 import { createTeacherProvider, readTeacherConfig, withDeepSeekChinese } from "./teacher.js";
 import { budgetedTeacher } from "./teacher-budget.js";
-import { ProjectParticipation } from "./project-participation.js";
+import { claimParticipationSlot } from "./project-participation.js";
+import { sha256 } from "./provenance.js";
 import { SubagentPlan } from "./subagent-plan.js";
 
 const STATUS_KEY = "rwkv-subagents";
@@ -41,14 +42,15 @@ export async function registerSubagentTools(pi: ExtensionAPI, parent: "rwkv" | "
   const lengthContinues = teacher ? envInteger(process.env, "RWKV_ORCH_LENGTH_CONTINUES", 3, 0) : 0;
   const plan = new SubagentPlan();
   const reviewed = new Map<string, string>();
+  let pendingContinue = false;
   pi.on("input", async (event) => {
     // Native automatic continuation is extension input, not a fresh user task.
-    if (event.source !== "extension") { plan.reset(); reviewed.clear(); }
+    if (event.source !== "extension") { plan.reset(); reviewed.clear(); pendingContinue = false; }
     if (!teacher) return { action: "continue" };
     return { action: "transform", text: `${paid ? withDeepSeekChinese(event.text) : event.text}\n\n${PLAN_SUFFIX}`, images: event.images };
   });
-  let participation: ProjectParticipation | undefined;
-  const metrics = (ctx: ExtensionContext) => participation ??= new ProjectParticipation(ctx.cwd,
+  const participationSlot = claimParticipationSlot(pi, "orchestrator");
+  const metrics = (ctx: ExtensionContext) => participationSlot.get(ctx.cwd,
     teacher ? "plan-rwkv-execute-review" : "rwkv-with-optional-subagents", teacher?.modelId ?? "");
   const refresh = (ctx: ExtensionContext) => ctx.ui.setStatus("project-participation", metrics(ctx).compact());
   let manager: SubagentManager | undefined;
@@ -74,17 +76,22 @@ export async function registerSubagentTools(pi: ExtensionAPI, parent: "rwkv" | "
     if (teacher && !READ_TOOLS.has(event.toolName) && !CONTROL_TOOLS.has(event.toolName)) return { block: true, reason: "规划模式下主模型只负责只读定位和核验；请规划并派 RWKV 执行修改、命令和测试。" };
   });
   pi.on("message_end", (event, ctx) => {
-    if (event.message.role === "assistant") metrics(ctx).message(event.message.provider === "teacher" ? "teacher" : event.message.provider === "rwkv" ? "rwkv" : parent, event.message);
+    if (participationSlot.ownsDirectMetrics && event.message.role === "assistant") {
+      metrics(ctx).message(event.message.provider === "teacher" ? "teacher" : event.message.provider === "rwkv" ? "rwkv" : parent, event.message);
+    }
   });
   pi.on("tool_execution_end", (event, ctx) => {
-    if (teacher ? READ_TOOLS.has(event.toolName) : !CONTROL_TOOLS.has(event.toolName)) {
-      metrics(ctx).tool(ctx.model?.provider === "teacher" ? "teacher" : parent, event.isError);
+    if (participationSlot.ownsDirectMetrics && (teacher ? READ_TOOLS.has(event.toolName) : !CONTROL_TOOLS.has(event.toolName))) {
+      const actor = ctx.model?.provider === "teacher" ? "teacher" : ctx.model?.provider === "rwkv" ? "rwkv" : parent;
+      metrics(ctx).tool(actor, event.isError);
     }
   });
   pi.on("agent_end", (_event, ctx) => { refresh(ctx); });
-  pi.registerCommand("participation", { description: "查看当前项目的 RWKV 生成、工具执行和修改参与度", handler: async (_args, ctx) => {
-    const s = metrics(ctx).summary(); ctx.ui.notify(`${metrics(ctx).compact()}\n统计记录：${s.records}`, "info");
-  } });
+  if (participationSlot.shouldRegisterCommand) {
+    pi.registerCommand("participation", { description: "查看当前项目的 RWKV 生成、工具执行和修改参与度", handler: async (_args, ctx) => {
+      const s = metrics(ctx).summary(); ctx.ui.notify(`${metrics(ctx).compact()}\n统计记录：${s.records}`, "info");
+    } });
+  }
   pi.registerTool({ name: "project_participation", label: "Project participation", description: "Actual cumulative RWKV and main-agent participation for this project, with token coverage, execution counts, failures and applied file-edit events. Not a quality score.", parameters: Type.Object({}),
     async execute(_id, _params, _signal, _update, ctx) { return result(metrics(ctx).summary()); } });
   pi.registerTool({
@@ -159,7 +166,7 @@ export async function registerSubagentTools(pi: ExtensionAPI, parent: "rwkv" | "
       const m = get(ctx), agent = m.list([params.id])[0]!;
       if (!agent.finishedAt) throw new Error("Wait until the RWKV subagent finishes before reviewing its diff.");
       const diff = m.diff(params.id);
-      reviewed.set(params.id, diff);
+      reviewed.set(params.id, sha256(m.diff(params.id, Number.POSITIVE_INFINITY)));
       return { content: [{ type: "text" as const, text: diff }], details: undefined };
     },
   });
@@ -172,7 +179,9 @@ export async function registerSubagentTools(pi: ExtensionAPI, parent: "rwkv" | "
     parameters: Type.Object({ id: Type.String(), files: Type.Optional(Type.Array(Type.String())) }),
     async execute(_id, params, _signal, _update, ctx) {
       const m = get(ctx);
-      if (!reviewed.has(params.id) || reviewed.get(params.id) !== m.diff(params.id)) throw new Error("Inspect the current subagent_diff before applying; the workspace or proposed changes may have changed.");
+      if (!reviewed.has(params.id) || reviewed.get(params.id) !== sha256(m.diff(params.id, Number.POSITIVE_INFINITY))) {
+        throw new Error("Inspect the current subagent_diff before applying; the workspace or proposed changes may have changed.");
+      }
       const applied = m.apply(params.id, params.files);
       metrics(ctx).edits("rwkv", applied.applied.map(c => c.path)); refresh(ctx);
       reviewed.delete(params.id);
@@ -190,19 +199,25 @@ export async function registerSubagentTools(pi: ExtensionAPI, parent: "rwkv" | "
     },
   });
 
-  // A reply cut by the output limit ends pi's agent loop; continue it instead of stopping mid-task.
+  // A reply cut by the output limit ends pi's agent loop; continue it once the loop has fully settled.
   let continued = 0;
   pi.on("agent_end", async (event, ctx) => {
     if (!teacher) return;
+    if ((event as { willRetry?: boolean }).willRetry) return;
     const last = [...event.messages].reverse().find((m: any) => m.role === "assistant") as any;
-    if (last?.stopReason !== "length") { continued = 0; return; }
+    if (last?.stopReason !== "length") { continued = 0; pendingContinue = false; return; }
     // Print/JSON mode exits after the run; a follow-up there would never be processed.
     if (ctx.mode !== "tui" && ctx.mode !== "rpc") return;
-    if (continued >= lengthContinues) { ctx.ui.notify(`${mainModelId} reached the output limit ${continued} times in a row; stopped.`, "warning"); continued = 0; return; }
+    if (continued >= lengthContinues) { ctx.ui.notify(`${mainModelId} reached the output limit ${continued} times in a row; stopped.`, "warning"); continued = 0; pendingContinue = false; return; }
     continued++;
+    pendingContinue = true;
     ctx.ui.notify(`${mainModelId} reply hit the output limit; continuing automatically (${continued}/${lengthContinues}).`, "info");
-    setTimeout(() => pi.sendUserMessage("上一条回复因输出长度上限被截断。请直接从中断处继续完成当前任务。"), 0);
+  });
+  pi.on("agent_settled", async () => {
+    if (!pendingContinue) return;
+    pendingContinue = false;
+    pi.sendUserMessage("上一条回复因输出长度上限被截断。请直接从中断处继续完成当前任务。");
   });
 
-  pi.on("session_shutdown", async () => { manager?.shutdown(); await paid?.settled(); });
+  pi.on("session_shutdown", async () => { pendingContinue = false; manager?.shutdown(); await paid?.settled(); });
 }

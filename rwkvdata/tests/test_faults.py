@@ -145,6 +145,43 @@ class TestFeedbackLoop(unittest.TestCase):
             self.assertTrue(any("test files changed" in x for x in r.reasons), r.reasons)
             self.assertEqual(r.verdict, "reject")
 
+    def test_validate_line_exact_and_setup_script_placeholder_safe(self):
+        from rwkvdata import atif, test_turn
+        # setup_script must not corrupt mutant lines containing placeholder tokens
+        script = faults.setup_script(
+            [{"path": "a.py", "line_no": 1, "old": "x = '__COMMANDS__'", "new": "x = '__TEST_FILE__'", "operator": "eq"}],
+            ["pytest -q"],
+        )
+        py_src = script.split("python3 - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        compile(py_src, "<setup>", "exec")
+        # nested singular test/ directory keeps its parent root
+        self.assertEqual(
+            test_turn.detect_commands({"pkg/test/test_foo.py": "import unittest\n"}),
+            ["cd pkg && python3 -m unittest discover -s test -v"],
+        )
+        # extra.is_copied_context is skipped by atif.merge and qc.evaluate, and reward-only verdict passes
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s1 = [_call(k, "read", {"path": f"f{k}.py"}) for k in range(1, 21)] + [
+                _call(21, "bash", {"command": "make test"}, error=True, output="FAILED"),
+                _call(22, "bash", {"command": "sed -i 's/a/b/' f1.py"}),
+                _call(23, "bash", {"command": "make test"}, output="OK"),
+                {"step_id": 24, "source": "agent", "message": "完成"},
+            ]
+            s2 = [
+                {"step_id": 1, "source": "agent", "message": "dup", "extra": {"is_copied_context": True},
+                 "tool_calls": [{"tool_call_id": "dup1", "function_name": "read", "arguments": {"path": "x"}}]},
+                {"step_id": 2, "source": "agent", "message": "最终完成"},
+            ]
+            self._trial(root, [s1, s2])
+            (root / "steps" / "step-2" / "verifier" / "reward.json").write_text(json.dumps({"bundle_checks": 1.0, "reward": 1.0}))
+            (root / "steps" / "not-a-step").mkdir()
+            merged = atif.merge(root)
+            self.assertFalse(any(s.get("message") == "dup" for s in merged["steps"]))
+            rep = qc.evaluate(root)
+            self.assertEqual(rep.verdict, "accept", rep.reasons)
+            self.assertEqual(rep.repeated_calls, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -76,7 +76,9 @@ export function delegationTools({manager, plan, verify, recordEvent, mode = 'del
       })),
     tool('subagent_diff', '查看已结束子任务的实际文件差异，应用前必须审查当前差异。', Type.Object({id: Type.String()}), args => {
       if (!manager.list([args.id])[0].finishedAt) throw Error('Wait for the child before reviewing changes');
-      const diff = manager.diff(args.id, 64000); if(diff.includes('… diff truncated (')){reviewed.delete(args.id);return {diff,reviewComplete:false};} reviewed.set(args.id, diff); return {diff,reviewComplete:true};
+      const diff = manager.diff(args.id, 64000);
+      if (/\n… diff truncated \(\d+ chars\); full copy at [^\n]+$/.test(diff)) { reviewed.delete(args.id); return {diff, reviewComplete: false}; }
+      reviewed.set(args.id, diff); return {diff, reviewComplete: true};
     }),
     tool('subagent_apply', '应用已审查的RWKV修改。与主工作区发生冲突的文件保留原状并报告。',
       Type.Object({id: Type.String(), files: Type.Optional(Type.Array(Type.String()))}), args => {
@@ -114,11 +116,19 @@ export function delegationEligibility({agents, messages, events, checks, teacher
     studentOutputsAreObservations: true, dualTrackWorkerExportEligible: isAudit && reasons.length === 0, semanticReviewRequired: true};
 }
 
-const PRIVATE_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[?::1\]?|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[0-1])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2})$/i;
+const PRIVATE_IPV4 = /^(?:0(?:\.\d{1,3}){3}|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[0-1])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2})$/;
+const PRIVATE_IPV6 = /^(?:::1?|::ffff:.*|f[cd][0-9a-f]{2}:.*|fe[89ab][0-9a-f]:.*)$/i;
+
+function isPrivateHost(rawHostname) {
+  const host = rawHostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (PRIVATE_IPV4.test(host) || PRIVATE_IPV6.test(host)) return true;
+  return false;
+}
 
 export function assertPublicHttpUrl(rawUrl) {
   const u = new URL(rawUrl);
-  if (!['https:', 'http:'].includes(u.protocol) || u.username || u.password || PRIVATE_HOST.test(u.hostname)) {
+  if (!['https:', 'http:'].includes(u.protocol) || u.username || u.password || isPrivateHost(u.hostname)) {
     throw Error('Public HTTP(S) URL without credentials required');
   }
   return u.href;

@@ -1,6 +1,6 @@
 // Real Pi main loop and child subprocess, simulated model endpoints. Engineering validation only.
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { execFile } from 'node:child_process';
@@ -10,6 +10,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const exec = promisify(execFile);
+
+describe('orchestrator-flow', { concurrency: 2 }, () => {
 
 test('native planning loop delegates to RWKV, requires diff review, applies output and records actual participants', { timeout: 60000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'orchestrator-flow-'));
@@ -137,4 +139,6 @@ test('opt-in subagents run a real RWKV main loop and RWKV child without teacher 
   assert.equal(record.direct.teacher.responses, 0);
   assert.equal(record.direct.rwkv.responses, 8);
   assert.equal(record.subagents['rwkv-1'].state, 'completed');
+});
+
 });

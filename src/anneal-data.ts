@@ -501,19 +501,20 @@ export function convertTrajectoryToLineEdit(
     const currentBatchResults: OpenAIMessage[] = [];
     let batchReasoning = String(msg.reasoning_content ?? "");
 
-    const flushCurrentBatch = (keepContentAndReasoning: boolean) => {
+    const flushCurrentBatch = (keepContent: boolean) => {
       if (currentBatchCalls.length === 0) return;
       expandedSteps.push({
         assistant: {
           role: "assistant",
-          content: keepContentAndReasoning ? (msg.content ?? null) : null,
-          reasoning_content: keepContentAndReasoning ? batchReasoning : "",
+          content: keepContent ? (msg.content ?? null) : null,
+          reasoning_content: batchReasoning,
           tool_calls: [...currentBatchCalls],
         },
         toolResults: [...currentBatchResults],
       });
       currentBatchCalls.length = 0;
       currentBatchResults.length = 0;
+      batchReasoning = "";
     };
 
     for (const tc of rawCalls) {
@@ -652,7 +653,10 @@ export function convertTrajectoryToLineEdit(
             }
             if (!changed) {
               files.set(key, existing);
-            } else if (stripped.totalLinesHint === undefined || stripped.totalLinesHint === prevLines.length) {
+            } else if (
+              offset - 1 <= prevLines.length
+              && (stripped.totalLinesHint === undefined || stripped.totalLinesHint === prevLines.length)
+            ) {
               const updated = [...prevLines];
               for (let idx = 0; idx < observedLines.length; idx++) {
                 updated[offset - 1 + idx] = observedLines[idx]!;
@@ -808,8 +812,14 @@ export function convertTrajectoryToLineEdit(
                 ? applied
                 : {
                     ...applied,
-                    before: Array.from({ length: totalBefore }, (_, idx) => curLines[(idx + 1) - curState.baseLine] ?? ""),
-                    after: Array.from({ length: Math.max(1, totalBefore + delta) }, (_, idx) => applied.after[(idx + 1) - curState.baseLine] ?? ""),
+                    before: Array.from({ length: totalBefore }, (_, idx) => {
+                      const lIdx = (idx + 1) - curState.baseLine;
+                      return lIdx >= 0 && lIdx < curLines.length ? curLines[lIdx]! : `${UNREAD_SENTINEL_PREFIX}${idx + 1}>>`;
+                    }),
+                    after: Array.from({ length: Math.max(1, totalBefore + delta) }, (_, idx) => {
+                      const lIdx = (idx + 1) - curState.baseLine;
+                      return lIdx >= 0 && lIdx < applied.after.length ? applied.after[lIdx]! : `${UNREAD_SENTINEL_PREFIX}${idx + 1}>>`;
+                    }),
                     hunks: applied.hunks.map((h) => ({ ...h, startLine: h.startLine + baseOff, endLine: h.endLine + baseOff, requestedStart: h.requestedStart + baseOff, requestedEnd: h.requestedEnd + baseOff })),
                   };
               const summary = formatBatchLineEditSummary(rawPath, globalApplied);
@@ -919,7 +929,7 @@ export function convertTrajectoryToLineEdit(
           const at = curContent.indexOf(exactOld);
           if (at < 0) return { ok: false, reason: "edit_hunk_index_missing" };
 
-          const lineStartChar = curContent.lastIndexOf("\n", at - 1) + 1;
+          const lineStartChar = at === 0 ? 0 : curContent.lastIndexOf("\n", at - 1) + 1;
           const endAnchor = at + exactOld.length;
           const rawLineEnd = exactOld.endsWith("\n")
             ? endAnchor - 1
@@ -932,13 +942,21 @@ export function convertTrajectoryToLineEdit(
           if (fullOldBlock.includes(UNREAD_SENTINEL_PREFIX)) {
             return { ok: false, reason: "edit_touches_unread_lines" };
           }
-          const oldBlockLineCount = fullOldBlock === "" ? 0 : fullOldBlock.split("\n").length;
+          const oldBlockLineCount = curLinesLocal.length === 0 ? 0 : fullOldBlock.split("\n").length;
           const endLineLocal = startLineLocal + oldBlockLineCount - 1;
           const startText = curLinesLocal[startLineLocal - 1] ?? "";
 
           const leadingKeep = curContent.slice(lineStartChar, at);
           const trailingKeep = exactOld.endsWith("\n") ? "" : curContent.slice(endAnchor, lineEndChar);
-          const fullNewBlock = leadingKeep + (exactOld.endsWith("\n") && exactNew.endsWith("\n") ? exactNew.slice(0, -1) : exactNew) + trailingKeep;
+          let fullNewBlock: string;
+          if (exactOld.endsWith("\n")) {
+            // `parseReplacementLines` in line-edit.ts strips one trailing `\n` from non-empty strings
+            // and treats `""` as deletion, matching `exactNew`'s trailing-newline semantics directly.
+            fullNewBlock = leadingKeep + exactNew;
+          } else {
+            const rawNew = leadingKeep + exactNew + trailingKeep;
+            fullNewBlock = rawNew === "" || rawNew.endsWith("\n") ? rawNew + "\n" : rawNew;
+          }
 
           planned.push({
             startLineLocal,
@@ -1045,12 +1063,12 @@ export function convertTrajectoryToLineEdit(
           : (() => {
               const paddedBefore = Array.from({ length: totalBefore }, (_, idx) => {
                 const lIdx = (idx + 1) - state!.baseLine;
-                return lIdx >= 0 && lIdx < applied.before.length ? applied.before[lIdx]! : "";
+                return lIdx >= 0 && lIdx < applied.before.length ? applied.before[lIdx]! : `${UNREAD_SENTINEL_PREFIX}${idx + 1}>>`;
               });
               const totalAfter = Math.max(1, totalBefore + totalDelta);
               const paddedAfter = Array.from({ length: totalAfter }, (_, idx) => {
                 const lIdx = (idx + 1) - state!.baseLine;
-                return lIdx >= 0 && lIdx < applied.after.length ? applied.after[lIdx]! : "";
+                return lIdx >= 0 && lIdx < applied.after.length ? applied.after[lIdx]! : `${UNREAD_SENTINEL_PREFIX}${idx + 1}>>`;
               });
               return {
                 ...applied,
@@ -1109,7 +1127,7 @@ export function convertTrajectoryToLineEdit(
         assistant: {
           role: "assistant",
           content: expandedSteps.length === 0 ? (msg.content ?? null) : null,
-          reasoning_content: expandedSteps.length === 0 ? batchReasoning : batchReasoning,
+          reasoning_content: batchReasoning,
           tool_calls: currentBatchCalls,
         },
         toolResults: currentBatchResults,

@@ -172,10 +172,31 @@ test('security audit verifier validates P0-P3 grounding, recall, and clean-contr
     assert.equal(groupedOk.findingCount, 2);
     assert.equal(groupedOk.invalidCitations.length, 0);
 
-    // Real multi-line finding without file:line citation must still be flagged
+    // Real multi-line finding without file:line citation must fail verification
     const uncitedReport = goodReport + '\n## P2: 缺少审计日志\n系统在敏感操作后未记录用户 ID 与时间戳，难以事后溯源。\n修复建议：补充结构化审计日志。\n';
     const uncited = verifySecurityAuditReport({workspaceDir: ws, reportText: uncitedReport, spec});
     assert.equal(uncited.invalidCitations.some(c => c.reason === 'no_file_line_citation'), true);
+    assert.equal(uncited.passed, false);
+
+    // Heading-line hallucinated citations must not be dropped on single-finding sections
+    const headingHallucination = [
+      '## P0: SQL Injection (`src/nonexistent.py:999`)',
+      '在 `src/auth.py:4` 构造 SQL 时拼接参数导致注入，建议改为参数化查询。',
+    ].join('\n');
+    const headingCheck = verifySecurityAuditReport({workspaceDir: ws, reportText: headingHallucination, spec});
+    assert.equal(headingCheck.passed, false);
+    assert.equal(headingCheck.invalidCitations.some(c => c.path === 'src/nonexistent.py'), true);
+
+    // Clean-control false positives using /srv/workspace/... or basename must still be caught
+    const cleanBypass = goodReport + '\n## P1: 误报 (`safe_util.py:2`)\n错误认为 `/srv/workspace/src/safe_util.py:2` 存在问题，建议修复。\n';
+    const cleanCheck = verifySecurityAuditReport({workspaceDir: ws, reportText: cleanBypass, spec});
+    assert.equal(cleanCheck.passed, false);
+    assert.ok(cleanCheck.cleanFalsePositives.length >= 1);
+
+    // SSRF host filter blocks IPv6-mapped, link-local, unspecified, and trailing-dot localhost
+    for (const bad of ['http://[::ffff:127.0.0.1]/', 'http://[::]/', 'http://[fe80::1]/', 'http://localhost./', 'http://sub.localhost/', 'http://0.1.2.3/']) {
+      assert.throws(() => assertPublicHttpUrl(bad), /Public HTTP/);
+    }
   } finally {
     rmSync(ws, {recursive: true, force: true});
   }

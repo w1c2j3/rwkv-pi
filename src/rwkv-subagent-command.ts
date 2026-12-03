@@ -71,7 +71,12 @@ function resolveDeepSeekApiKey(env: NodeJS.ProcessEnv = process.env): string {
   ].filter((p): p is string => Boolean(p));
   for (const file of candidates) {
     if (!existsSync(file)) continue;
-    const raw = readFileSync(file, "utf8");
+    let raw: string;
+    try {
+      raw = readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
     if (file.endsWith(".env.local") || file.includes(".env")) {
       const m = /^DEEPSEEK_API_KEY=(.+)$/m.exec(raw);
       if (m?.[1]) return m[1].trim().replace(/^['"]|['"]$/g, "");
@@ -354,10 +359,36 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
     ].join("\n");
   }
 
+  let hudTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastHudAt = 0;
+
+  function scheduleHudRefresh(ctx?: ExtensionContext, immediate = false) {
+    if (immediate) {
+      if (hudTimer) { clearTimeout(hudTimer); hudTimer = undefined; }
+      lastHudAt = Date.now();
+      refreshHud(ctx);
+      return;
+    }
+    const elapsed = Date.now() - lastHudAt;
+    if (elapsed >= 150) {
+      lastHudAt = Date.now();
+      refreshHud(ctx);
+      return;
+    }
+    if (!hudTimer) {
+      hudTimer = setTimeout(() => {
+        hudTimer = undefined;
+        lastHudAt = Date.now();
+        refreshHud(ctx);
+      }, 150 - elapsed);
+      hudTimer.unref?.();
+    }
+  }
+
   function getManager(ctx: ExtensionContext): SubagentManager {
     lastCtx = ctx;
     manager ??= new SubagentManager(hostCwd, undefined, resolveSubagentDataDir(), (agent) => {
-      refreshHud(ctx);
+      scheduleHudRefresh(ctx, Boolean(agent.finishedAt));
       if (agent.finishedAt && ctx.isIdle()) {
         ctx.ui.notify(`RWKV 子 Agent ${agent.name} (${agent.id}) 已结束: ${agent.state}`, agent.state === "completed" ? "info" : "warning");
       }

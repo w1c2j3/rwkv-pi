@@ -6,10 +6,12 @@ import { CollaborationTrace, collaborationDataRoot } from "./collab-trace.js";
 import { StallDetector, prose, repeatedProse, stallLimits, type StallReason } from "./stall-detector.js";
 import { createTeacherProvider, readTeacherConfig } from "./teacher.js";
 import { budgetedTeacher } from "./teacher-budget.js";
-import { ProjectParticipation } from "./project-participation.js";
+import { claimParticipationSlot } from "./project-participation.js";
+import { SUBAGENT_CONTROL_TOOLS } from "./orchestrator-extension.js";
 
 const REPORT = "rwkv-collaboration";
 const HANDOFF = "rwkv-qwen-handoff";
+const CONTROL_TOOLS = new Set<string>(SUBAGENT_CONTROL_TOOLS);
 
 export default async function collaborationExtension(pi: ExtensionAPI): Promise<void> {
   const config = readTeacherConfig();
@@ -28,8 +30,8 @@ export default async function collaborationExtension(pi: ExtensionAPI): Promise<
   let phaseStarted = 0, lastActivity = 0, activeTools = new Set<string>(), lastProseCheck = 0;
   let uiPausedAt = 0;
   let lastReport: string | undefined;
-  let participation: ProjectParticipation | undefined;
-  const metrics = (ctx: ExtensionContext) => participation ??= new ProjectParticipation(ctx.cwd, "rwkv-first-repair", teacherModel.id);
+  const participationSlot = claimParticipationSlot(pi, "collab");
+  const metrics = (ctx: ExtensionContext) => participationSlot.get(ctx.cwd, "rwkv-first-repair", teacherModel.id);
   const refresh = (ctx: ExtensionContext) => { if (paid) ctx.ui.setStatus("project-participation", metrics(ctx).compact()); };
   const clearTimer = () => { if (timer) clearInterval(timer); timer = undefined; };
 
@@ -47,7 +49,7 @@ export default async function collaborationExtension(pi: ExtensionAPI): Promise<
     ctx.abort();
   };
   const watch = (ctx: ExtensionContext) => {
-    clearTimer(); phaseStarted = lastActivity = Date.now(); activeTools.clear(); lastProseCheck = 0;
+    clearTimer(); uiPausedAt = 0; phaseStarted = lastActivity = Date.now(); activeTools.clear(); lastProseCheck = 0;
     timer = setInterval(() => {
       if (phase === "idle" || cancelled || uiPausedAt || ctx.isIdle()) return;
       if (Date.now() - phaseStarted >= limits.phaseMs) stop({ code: "time_budget", detail: `当前模型执行超过 ${Math.round(limits.phaseMs / 1000)} 秒。` }, ctx);
@@ -60,6 +62,7 @@ export default async function collaborationExtension(pi: ExtensionAPI): Promise<
   };
   const finish = (ctx: ExtensionContext, result: string) => {
     clearTimer();
+    uiPausedAt = 0;
     try {
       const report = trace?.finish(result, stopped);
       if (trace?.lastRecord) {
@@ -82,7 +85,9 @@ export default async function collaborationExtension(pi: ExtensionAPI): Promise<
   pi.on("session_start", (_event, ctx) => {
     unsubscribeInput?.();
     if (ctx.mode === "tui") unsubscribeInput = ctx.ui.onTerminalInput(data => {
-      if (data === "\x1b" || data === "\x03") { cancelled = true; pending = undefined; clearTimer(); }
+      if (data === "\x03" || (data === "\x1b" && !uiPausedAt && phase !== "idle")) {
+        cancelled = true; pending = undefined; clearTimer();
+      }
       return undefined;
     });
     // Clear an older extension's footer on reload. Model transitions are recorded in the log.
@@ -104,7 +109,7 @@ export default async function collaborationExtension(pi: ExtensionAPI): Promise<
         tools: pi.getAllTools().filter(t => pi.getActiveTools().includes(t.name)),
         models: { rwkv: originalModel, teacher: teacherModel }, thinking: originalThinking, limits,
         sessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd });
-    } catch (error) { phase = "idle"; ctx.ui.notify(`无法保存协作轨迹：${String(error)}`, "error"); ctx.abort(); return; }
+    } catch (error) { trace = undefined; monitoring = false; phase = "idle"; ctx.ui.notify(`无法保存协作轨迹：${String(error)}`, "error"); ctx.abort(); return; }
     watch(ctx);
   });
   pi.on("message_start", () => { lastActivity = Date.now(); lastProseCheck = 0; });
@@ -118,14 +123,20 @@ export default async function collaborationExtension(pi: ExtensionAPI): Promise<
     if (reason) stop(reason, ctx);
   });
   pi.on("message_end", (event, ctx) => {
-    trace?.message(event.message); lastActivity = Date.now();
-    if (event.message.role === "assistant") metrics(ctx).message(event.message.provider === "rwkv" ? "rwkv" : "teacher", event.message);
+    lastActivity = Date.now();
+    try { trace?.message(event.message); } catch {}
+    if (participationSlot.ownsDirectMetrics && event.message.role === "assistant") {
+      metrics(ctx).message(event.message.provider === "rwkv" ? "rwkv" : "teacher", event.message);
+    }
   });
   pi.on("tool_execution_start", event => { activeTools.add(event.toolCallId); lastActivity = Date.now(); });
   pi.on("tool_execution_update", () => { lastActivity = Date.now(); });
   pi.on("tool_execution_end", (event, ctx) => {
     activeTools.delete(event.toolCallId); lastActivity = Date.now();
-    metrics(ctx).tool(phase === "teacher" ? "teacher" : "rwkv", event.isError);
+    if (participationSlot.ownsDirectMetrics && !CONTROL_TOOLS.has(event.toolName)) {
+      const actor = phase === "teacher" || ctx.model?.provider === "teacher" ? "teacher" : "rwkv";
+      metrics(ctx).tool(actor, event.isError);
+    }
   });
   // Waiting for the user's existing pi permission/input dialog is not a model stall.
   pi.on("ui_prompt_start", () => { uiPausedAt ||= Date.now(); });
@@ -169,7 +180,9 @@ export default async function collaborationExtension(pi: ExtensionAPI): Promise<
       }
     },
   });
-  pi.registerCommand("participation", { description: "查看本项目 RWKV 与接管模型的实际参与度", handler: async (_args, ctx) => {
-    ctx.ui.notify(`${metrics(ctx).compact()}\n统计记录：${metrics(ctx).directory}`, "info");
-  } });
+  if (participationSlot.shouldRegisterCommand) {
+    pi.registerCommand("participation", { description: "查看本项目 RWKV 与接管模型的实际参与度", handler: async (_args, ctx) => {
+      ctx.ui.notify(`${metrics(ctx).compact()}\n统计记录：${metrics(ctx).directory}`, "info");
+    } });
+  }
 }

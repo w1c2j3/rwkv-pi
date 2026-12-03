@@ -88,9 +88,24 @@ export function diffLines(a: string[], b: string[]): Edit[] {
 /** Unified diff text with `context` lines around each hunk. */
 export function unifiedDiff(path: string, before: string | undefined, after: string | undefined, context = 3): string {
   if (before === after) return "";
-  const edits = diffLines(lines(before ?? ""), lines(after ?? ""));
+  const oldLines = lines(before ?? "");
+  const newLines = lines(after ?? "");
+  const oldNoNewline = (before ?? "") !== "" && !(before ?? "").endsWith("\n");
+  const newNoNewline = (after ?? "") !== "" && !(after ?? "").endsWith("\n");
+  const edits = diffLines(oldLines, newLines);
   const output = [`--- ${before === undefined ? "/dev/null" : "a/" + path}`, `+++ ${after === undefined ? "/dev/null" : "b/" + path}`];
   const changed = edits.map((edit) => edit.op !== "=");
+  // Trailing-newline-only change (same line list, different final newline): emit a 1-line EOF hunk.
+  if (!changed.some(Boolean) && edits.length > 0 && oldNoNewline !== newNoNewline) {
+    const last = edits[edits.length - 1]!.line;
+    const lineNo = oldLines.length;
+    output.push(`@@ -${lineNo},1 +${lineNo},1 @@`);
+    output.push(`-${last}`);
+    if (oldNoNewline) output.push("\\ No newline at end of file");
+    output.push(`+${last}`);
+    if (newNoNewline) output.push("\\ No newline at end of file");
+    return output.join("\n") + "\n";
+  }
   let index = 0;
   while (index < edits.length) {
     if (!changed[index]) { index++; continue; }
@@ -109,10 +124,28 @@ export function unifiedDiff(path: string, before: string | undefined, after: str
     const hunk = edits.slice(start, end);
     const oldCount = hunk.filter((e) => e.op !== "+").length, newCount = hunk.filter((e) => e.op !== "-").length;
     output.push(`@@ -${oldCount ? oldLine : oldLine - 1},${oldCount} +${newCount ? newLine : newLine - 1},${newCount} @@`);
-    for (const edit of hunk) output.push(`${edit.op === "=" ? " " : edit.op}${edit.line}`);
+    let curOld = oldLine - 1;
+    let curNew = newLine - 1;
+    for (const edit of hunk) {
+      output.push(`${edit.op === "=" ? " " : edit.op}${edit.line}`);
+      if (edit.op !== "+") {
+        curOld++;
+        if (oldNoNewline && curOld === oldLines.length && edit.op === "-") {
+          output.push("\\ No newline at end of file");
+        }
+      }
+      if (edit.op !== "-") {
+        curNew++;
+        if (newNoNewline && curNew === newLines.length && edit.op === "+") {
+          output.push("\\ No newline at end of file");
+        }
+      }
+      if (edit.op === "=" && oldNoNewline && newNoNewline && curOld === oldLines.length && curNew === newLines.length) {
+        output.push("\\ No newline at end of file");
+      }
+    }
     index = end;
   }
-  if ((before ?? "") !== "" && !(before ?? "").endsWith("\n")) output.push("\\ No newline at end of original");
   return output.join("\n") + "\n";
 }
 
@@ -154,7 +187,9 @@ export function attribute(original: Record<string, string>, rwkv: Record<string,
   const paths = [...new Set([...Object.keys(original), ...Object.keys(rwkv), ...Object.keys(qwen)])].sort();
   const result: FileAttribution[] = [];
   for (const path of paths) {
-    const o = original[path], r = rwkv[path], q = qwen[path];
+    const o = Object.hasOwn(original, path) ? original[path] : undefined;
+    const r = Object.hasOwn(rwkv, path) ? rwkv[path] : undefined;
+    const q = Object.hasOwn(qwen, path) ? qwen[path] : undefined;
     const rwkvChanged = o !== r, qwenChanged = r !== q;
     if (!rwkvChanged && !qwenChanged) continue;
     const verdict: FileVerdict = !rwkvChanged ? "qwen-only" : !qwenChanged ? "rwkv-kept" : q === o ? "qwen-reverted" : "qwen-corrected";
@@ -344,9 +379,17 @@ export const CONTINUATION_PROMPT =
  * A Qwen task that starts from RWKV's text files. The attempt evidence is copied into the
  * workspace only; an evidence file_equals check proves Qwen did not alter it.
  */
-export function continuationTask(base: Pick<Task, "id" | "family" | "split" | "source" | "prompt" | "tools" | "checks">,
-  rwkvFiles: Record<string, string>, evidence: unknown): Task {
+export function continuationTask(
+  base: Pick<Task, "id" | "family" | "split" | "source" | "prompt" | "tools" | "checks" | "environment" | "answerEvidence">,
+  rwkvFiles: Record<string, string>,
+  evidence: unknown,
+): Task {
   const context = JSON.stringify(evidence, null, 2) + "\n";
+  const safeFiles: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rwkvFiles)) {
+    if (!k || k.includes("\\") || k.includes(":") || k.startsWith("/") || k.split("/").includes("..")) continue;
+    safeFiles[k] = v;
+  }
   return {
     schemaVersion: 1,
     id: `${base.id}-collab-${sha256(context).slice(0, 10)}`,
@@ -354,9 +397,11 @@ export function continuationTask(base: Pick<Task, "id" | "family" | "split" | "s
     split: base.split,
     source: `${base.source} RWKV attempt continued by Qwen (collaboration).`,
     prompt: CONTINUATION_PROMPT + base.prompt,
-    files: { ...rwkvFiles, ".repair-context/attempt.json": context },
+    files: { ...safeFiles, ".repair-context/attempt.json": context },
     tools: base.tools,
     checks: [...base.checks, { type: "file_equals", path: ".repair-context/attempt.json", expected: context }],
+    ...(base.environment ? { environment: base.environment } : {}),
+    ...(base.answerEvidence !== undefined ? { answerEvidence: base.answerEvidence } : {}),
   };
 }
 

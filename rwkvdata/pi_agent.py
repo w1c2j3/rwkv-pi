@@ -20,7 +20,7 @@ ZH_SYSTEM_PROMPT = (
     "只有代码、命令、路径、标识符以及必须引用的原文可以保留英文；不要用英文句子起草分析后只翻译最终答复。"
     "根据实际需要选择工具，不重复操作凑次数。根据真实工具观察完成任务与必要验证，然后简洁结束。"
 )
-PARITY_EXTENSION_PATH = "/root/.pi/agent/harbor-parity.mjs"
+PARITY_EXTENSION_REL = ".pi/agent/harbor-parity.mjs"
 PARITY_EXTENSION = (
     'import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";\n'
     "export default function (pi) {\n"
@@ -31,7 +31,7 @@ PARITY_EXTENSION = (
 
 def _parity_extension_script() -> str:
     """Install the bash parity extension so Harbor hides PI_* session vars and matches rwkv-pi's <rules>."""
-    return f"mkdir -p ~/.pi/agent && printf %s {shlex.quote(PARITY_EXTENSION)} > {shlex.quote(PARITY_EXTENSION_PATH)}"
+    return f'mkdir -p "$HOME/.pi/agent" && printf %s {shlex.quote(PARITY_EXTENSION)} > "$HOME/{PARITY_EXTENSION_REL}"'
 
 
 def _models_json_script(base_url: str) -> str:
@@ -90,7 +90,9 @@ class PreinstalledPi(Pi):
         want = shlex.quote(self._version or "")
         try:
             await self.exec_as_agent(
-                environment, command=f'. ~/.nvm/nvm.sh; [ -z {want} ] || pi --version | grep -qxF {want}')
+                environment,
+                command=f'. ~/.nvm/nvm.sh; command -v pi >/dev/null && ([ -z {want} ] || pi --version | grep -qxF {want})',
+            )
         except Exception:
             await super().install(environment)
         if self._base_url:
@@ -100,7 +102,7 @@ class PreinstalledPi(Pi):
     def build_cli_flags(self) -> str:
         flags = super().build_cli_flags()
         extra = (
-            f"--tools read,write,edit,bash --no-extensions --extension {shlex.quote(PARITY_EXTENSION_PATH)} "
+            f'--tools read,write,edit,bash --no-extensions --extension "$HOME/{PARITY_EXTENSION_REL}" '
             f"--no-skills --no-context-files --no-prompt-templates --no-mcp "
             f"--append-system-prompt {shlex.quote(ZH_SYSTEM_PROMPT)}"
         )

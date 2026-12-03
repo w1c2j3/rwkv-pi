@@ -105,12 +105,16 @@ class Report:
     reasons: list[str] = field(default_factory=list)
 
 
+def _is_copied_context(step: dict) -> bool:
+    return bool(step.get("is_copied_context") or (step.get("extra") or {}).get("is_copied_context"))
+
+
 def _calls(step_name: str, trajectory: dict) -> tuple[list[Call], bool]:
     """Tool calls in order, skipping copied context; also whether the turn got a final answer."""
     calls: list[Call] = []
     answered = False
     for s in trajectory.get("steps", []):
-        if s.get("is_copied_context") or s.get("llm_call_count") == 0 or s.get("source") != "agent":
+        if _is_copied_context(s) or s.get("llm_call_count") == 0 or s.get("source") != "agent":
             continue
         results = {r.get("source_call_id"): r for r in (s.get("observation") or {}).get("results", [])}
         for tc in s.get("tool_calls") or []:
@@ -134,7 +138,7 @@ def _effective(calls: list[Call]) -> tuple[int, int]:
         if c.category == cat.TASK_PLANNING:
             continue
         workspace += 1
-        if c.category == cat.FILE_MODIFICATION:
+        if c.modifies:
             seen.clear()
         if c.signature in seen:
             repeated += 1
@@ -165,7 +169,12 @@ def _repairs(calls: list[Call]) -> tuple[int, bool]:
 def evaluate(trial_dir: str | Path) -> Report:
     trial_dir = Path(trial_dir)
     report = Report(trial=trial_dir.name)
-    step_dirs = sorted((trial_dir / "steps").iterdir(), key=lambda p: int(p.name.split("-")[-1]))
+    steps_dir = trial_dir / "steps"
+    step_dirs = sorted(
+        (p for p in steps_dir.iterdir()
+         if p.is_dir() and p.name.startswith("step-") and p.name.split("-")[-1].isdigit()),
+        key=lambda p: int(p.name.split("-")[-1]),
+    ) if steps_dir.is_dir() else []
     calls: list[Call] = []
     reasoning: list[str] = []
     for step_dir in step_dirs:
@@ -176,7 +185,7 @@ def evaluate(trial_dir: str | Path) -> Report:
             continue
         trajectory = json.loads(path.read_text())
         for s in trajectory.get("steps", []):
-            if s.get("source") == "agent" and not s.get("is_copied_context") and s.get("reasoning_content"):
+            if s.get("source") == "agent" and not _is_copied_context(s) and s.get("reasoning_content"):
                 report.reasoning_steps += 1
                 reasoning.append(str(s["reasoning_content"]))
         step_calls, answered = _calls(step_dir.name, trajectory)
@@ -214,7 +223,8 @@ def evaluate(trial_dir: str | Path) -> Report:
     if step_dirs:
         reward = step_dirs[-1] / "verifier" / "reward.json"
         if reward.is_file():
-            report.final_tests_pass = json.loads(reward.read_text()).get("tests_pass")
+            reward_data = json.loads(reward.read_text())
+            report.final_tests_pass = reward_data.get("tests_pass", reward_data.get("reward"))
 
     # Imported DSH tasks (dsh_import) are short skill tasks graded by their own judge: no length/repair floor.
     short_task = trial_dir.name.startswith(DSH_PREFIX)

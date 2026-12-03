@@ -233,6 +233,7 @@ test("LR schedule, cluster URL expansion, language policy, and reward shaping", 
     "http://127.0.0.1:8851",
     "http://127.0.0.1:8852",
   ]);
+  assert.throws(() => resolveClusterUrls(undefined, "http://127.0.0.1:65535", 2), /Port range overflow/);
   const lrCfg = { lr: 2e-5, lrMin: 2e-6, warmupSteps: 4, totalSteps: 20, schedule: "cosine" };
   assert.ok(Math.abs(computeLearningRate(1, lrCfg) - 5e-6) < 1e-12);
   assert.ok(Math.abs(computeLearningRate(4, lrCfg) - 2e-5) < 1e-12);
@@ -257,6 +258,9 @@ test("LR schedule, cluster URL expansion, language policy, and reward shaping", 
 
   const obsAfterEod = buildToolObservationText(["1: const x = 1;"], ">ok</think>\n<tool_call>{}</tool_call>\n\n<EOD>", "<EOD>");
   assert.equal(obsAfterEod, "User: <tool_response>\n1: const x = 1;\n</tool_response>\n\nAssistant: <think");
+  // Non-EOD stop strings remain in historyIds, so newline padding must inspect rawGeneratedText.
+  const obsAfterFlower = buildToolObservationText(["ok"], ">ok</think>\n<tool_call>{}</tool_call>\n\n✿", "✿");
+  assert.ok(obsAfterFlower.startsWith("\n\nUser: <tool_response>"), `expected leading newlines after non-EOD stop, got: ${JSON.stringify(obsAfterFlower)}`);
 });
 
 test("End-to-end 2-rank NCCL DP Agentic Dr.GRPO + KL + Anchored Line-Edit v2 + Dynamic Sampling", async () => {

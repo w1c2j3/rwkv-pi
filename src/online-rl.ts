@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -360,8 +360,9 @@ export function buildToolObservationText(
   matchedStop?: string | number | number[],
 ): string {
   const stopStr = typeof matchedStop === "string" ? matchedStop : "";
-  const bodyBeforeStop = stopStr && rawGeneratedText.endsWith(stopStr)
-    ? rawGeneratedText.slice(0, -stopStr.length)
+  // Only `<EOD>` is stripped from `env.historyIds`; other stops (`"✿"`, `"\n### User"`) remain in history.
+  const effectiveTail = stopStr === "<EOD>" && rawGeneratedText.endsWith("<EOD>")
+    ? rawGeneratedText.slice(0, -"<EOD>".length)
     : rawGeneratedText;
 
   let out = "";
@@ -372,13 +373,9 @@ export function buildToolObservationText(
       continue;
     }
     if (i === 0) {
-      if (bodyBeforeStop.endsWith("\n\n") || stopStr === "<EOD>") {
-        // After `\n\n` or `<EOD>`, start User turn cleanly without duplicating blank lines.
-        const needNewlines = stopStr === "<EOD>" && !bodyBeforeStop.endsWith("\n") ? "\n\n"
-          : stopStr === "<EOD>" && !bodyBeforeStop.endsWith("\n\n") ? "\n"
-          : "";
-        out += `${needNewlines}User: <tool_response>\n${content}\n</tool_response>\n\n`;
-      } else if (bodyBeforeStop.endsWith("\n")) {
+      if (effectiveTail.endsWith("\n\n")) {
+        out += `User: <tool_response>\n${content}\n</tool_response>\n\n`;
+      } else if (effectiveTail.endsWith("\n")) {
         out += `\nUser: <tool_response>\n${content}\n</tool_response>\n\n`;
       } else {
         out += `\n\nUser: <tool_response>\n${content}\n</tool_response>\n\n`;
@@ -398,16 +395,16 @@ export function buildFollowupUserText(
   matchedStop?: string | number | number[],
 ): string {
   const stopStr = typeof matchedStop === "string" ? matchedStop : "";
-  const bodyBeforeStop = stopStr && rawGeneratedText.endsWith(stopStr)
-    ? rawGeneratedText.slice(0, -stopStr.length)
+  const effectiveTail = stopStr === "<EOD>" && rawGeneratedText.endsWith("<EOD>")
+    ? rawGeneratedText.slice(0, -"<EOD>".length)
     : rawGeneratedText;
   const trimmed = followupPrompt.trim();
   if (stopStr === "\nUser:") {
     return ` ${trimmed}\n\nAssistant: <think`;
   }
-  const sep = (bodyBeforeStop.endsWith("\n\n") || (stopStr === "<EOD>" && bodyBeforeStop.endsWith("\n\n")))
+  const sep = effectiveTail.endsWith("\n\n")
     ? ""
-    : bodyBeforeStop.endsWith("\n")
+    : effectiveTail.endsWith("\n")
       ? "\n"
       : "\n\n";
   return `${sep}User: ${trimmed}\n\nAssistant: <think`;
@@ -556,74 +553,79 @@ async function createRolloutEnv(
   const workDir = join(scratchRoot, `${task.id.replace(/[^a-zA-Z0-9._-]/g, "_")}-${rolloutIndex}-${randomUUID().slice(0, 8)}`);
   const cwd = join(workDir, "workspace");
   await mkdir(cwd, { recursive: true });
-  if (task.environment && options.sandbox === "none") {
-    throw new Error("Container tasks require sandbox isolation.");
-  }
-  const sandbox = options.sandbox === "none" ? undefined : new WorkspaceSandbox(cwd, task.environment);
-  const agentCwd = sandbox?.cwd ?? cwd;
-  const promptCwd = sandbox?.cwd ?? "/workspace";
-  await sandbox?.probe();
-  await sandbox?.probeSearch(piTools);
-  if (task.environment) await materializeEnvironment(task.environment, cwd);
-  for (const [relPath, content] of Object.entries(task.files)) {
-    const target = taskPath(cwd, relPath);
-    await mkdir(dirname(target), { recursive: true });
-    const mode = content.startsWith("#!") ? 0o755 : 0o644;
-    await writeFile(target, content, { flag: "wx", mode });
-  }
-  if (Object.prototype.hasOwnProperty.call(task.files, ".task-setup.sh")) {
-    if (sandbox) {
-      await sandbox.checked(["/bin/bash", ".task-setup.sh"]);
-    } else {
-      await execFileAsync("/bin/bash", [".task-setup.sh"], { cwd, timeout: 30_000, maxBuffer: 1024 * 1024 });
+  try {
+    if (task.environment && options.sandbox === "none") {
+      throw new Error("Container tasks require sandbox isolation.");
     }
-  }
-  const rawTools = sandbox?.tools(piTools) ?? hostTools(cwd, piTools);
-  const wsFs = sandbox?.fs ?? hostFs;
-  const lineTracker = options.editMode === "line" ? new LineViewTracker() : undefined;
-  const customTools = options.editMode === "line"
-    ? createLineModeTools(rawTools, agentCwd, wsFs, { tolerance: true, tracker: lineTracker })
-    : rawTools.map((t) => (TOLERANT_TOOL_NAMES.includes(t.name) ? withTolerance(t, agentCwd, wsFs) : t));
-  const toolsByName = new Map(customTools.map((t) => [t.name, t]));
-  const openaiTools = toOpenAiTools(customTools);
-  const systemText = buildRlSystemPrompt(customTools, promptCwd, options.editMode, options.appendSystemPrompt);
-  const initialPromptText = renderPrompt(
-    [
-      { role: "system", content: systemText },
-      { role: "user", content: task.prompt },
-    ],
-    openaiTools,
-    true,
-    true,
-    "xml",
-  );
-  return {
-    initialPromptText,
-    env: {
-      rolloutIndex,
-      workDir,
-      cwd,
-      sandbox,
-      toolsByName,
+    const sandbox = options.sandbox === "none" ? undefined : new WorkspaceSandbox(cwd, task.environment);
+    const agentCwd = sandbox?.cwd ?? cwd;
+    const promptCwd = sandbox?.cwd ?? "/workspace";
+    await sandbox?.probe();
+    await sandbox?.probeSearch(piTools);
+    if (task.environment) await materializeEnvironment(task.environment, cwd);
+    for (const [relPath, content] of Object.entries(task.files)) {
+      const target = taskPath(cwd, relPath);
+      await mkdir(dirname(target), { recursive: true });
+      const mode = content.startsWith("#!") ? 0o755 : 0o644;
+      await writeFile(target, content, { flag: "wx", mode });
+    }
+    if (Object.prototype.hasOwnProperty.call(task.files, ".task-setup.sh")) {
+      if (sandbox) {
+        await sandbox.checked(["/bin/bash", ".task-setup.sh"]);
+      } else {
+        await execFileAsync("/bin/bash", [".task-setup.sh"], { cwd, timeout: 30_000, maxBuffer: 1024 * 1024 });
+      }
+    }
+    const rawTools = sandbox?.tools(piTools) ?? hostTools(cwd, piTools);
+    const wsFs = sandbox?.fs ?? hostFs;
+    const lineTracker = options.editMode === "line" ? new LineViewTracker() : undefined;
+    const customTools = options.editMode === "line"
+      ? createLineModeTools(rawTools, agentCwd, wsFs, { tolerance: true, tracker: lineTracker })
+      : rawTools.map((t) => (TOLERANT_TOOL_NAMES.includes(t.name) ? withTolerance(t, agentCwd, wsFs) : t));
+    const toolsByName = new Map(customTools.map((t) => [t.name, t]));
+    const openaiTools = toOpenAiTools(customTools);
+    const systemText = buildRlSystemPrompt(customTools, promptCwd, options.editMode, options.appendSystemPrompt);
+    const initialPromptText = renderPrompt(
+      [
+        { role: "system", content: systemText },
+        { role: "user", content: task.prompt },
+      ],
       openaiTools,
-      historyIds: [],
-      turns: [],
-      guardMessages: [],
-      toolCallsLog: [],
-      active: true,
-      userTurnIndex: 0,
-      completedAssistantTurns: 0,
-      generatedTokens: 0,
-      cachedTokens: 0,
-      prefillTokens: 0,
-      finalStopReason: "max_turns",
-      finalAnswerText: "",
-      editCalls: 0,
-      editFailures: 0,
-      truncated: false,
-      loopGuardTriggered: false,
-    },
-  };
+      true,
+      true,
+      "xml",
+    );
+    return {
+      initialPromptText,
+      env: {
+        rolloutIndex,
+        workDir,
+        cwd,
+        sandbox,
+        toolsByName,
+        openaiTools,
+        historyIds: [],
+        turns: [],
+        guardMessages: [],
+        toolCallsLog: [],
+        active: true,
+        userTurnIndex: 0,
+        completedAssistantTurns: 0,
+        generatedTokens: 0,
+        cachedTokens: 0,
+        prefillTokens: 0,
+        finalStopReason: "max_turns",
+        finalAnswerText: "",
+        editCalls: 0,
+        editFailures: 0,
+        truncated: false,
+        loopGuardTriggered: false,
+      },
+    };
+  } catch (err) {
+    if (!options.keepWorkspaces) rmSync(workDir, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 function extractToolText(result: unknown): string {
@@ -691,7 +693,8 @@ async function executeParsedCall(
     const rawText = slimToolResult(extractToolText(output), options.maxToolResultChars);
     const text = env.cwd !== "/workspace" ? rawText.replaceAll(env.cwd, "/workspace") : rawText;
     const isError = Boolean(object(output) && output.isError === true)
-      || /^(?:Error:|Command exited with code [1-9]\d*)/m.test(text);
+      || /^Error:/.test(text)
+      || (call.name === "bash" && /(?:^|\n)Command exited with code [1-9]\d*/.test(text));
     if (call.name === "edit" && isError) env.editFailures++;
     return { text, isError, loopBlocked: false };
   } catch (error) {
@@ -866,6 +869,19 @@ export async function rolloutTaskGroup(
               const fuOffset = env.historyIds.length;
               env.historyIds.push(...followupIds);
               env.turns.push({ tokens: followupIds, lossMask: 0, offset: fuOffset });
+              env.guardMessages.push(
+                {
+                  role: "assistant",
+                  content: answerText ? [{ type: "text", text: answerText }] : [],
+                  api: "openai-completions",
+                  provider: "rwkv",
+                  model: "rwkv-rl",
+                  usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                  stopReason: "stop",
+                  timestamp: Date.now(),
+                } as Message,
+                { role: "user", content: nextFollowup, timestamp: Date.now() } as Message,
+              );
               return;
             }
             env.active = false;
@@ -945,15 +961,28 @@ export async function rolloutTaskGroup(
     // Independently verify all workspaces in parallel!
     const episodes: EpisodeOutcome[] = await Promise.all(
       envs.map(async (env) => {
-        const canPass = env.finalStopReason === "stop" && !env.truncated && !env.parseError && !env.loopGuardTriggered;
+        let canPass = env.finalStopReason === "stop" && !env.truncated && !env.parseError && !env.loopGuardTriggered;
         if (canPass && entry.task.answerEvidence) {
+          const rootReal = await realpath(env.cwd);
           const evDir = join(env.cwd, ".task-evidence");
-          await mkdir(evDir, { recursive: true });
-          await writeFile(
-            join(evDir, "final.json"),
-            JSON.stringify({ finalAnswer: env.finalAnswerText, toolCalls: env.toolCallsLog }, null, 2) + "\n",
-            "utf8",
-          );
+          const evStat = await lstat(evDir).catch(() => null);
+          if (evStat?.isSymbolicLink()) {
+            canPass = false;
+          } else {
+            await mkdir(evDir, { recursive: true });
+            const evDirReal = await realpath(evDir);
+            const finalPath = join(evDirReal, "final.json");
+            const finalStat = await lstat(finalPath).catch(() => null);
+            if ((evDirReal !== rootReal && !evDirReal.startsWith(rootReal + sep)) || finalStat?.isSymbolicLink()) {
+              canPass = false;
+            } else {
+              await writeFile(
+                finalPath,
+                JSON.stringify({ finalAnswer: env.finalAnswerText, toolCalls: env.toolCallsLog }, null, 2) + "\n",
+                "utf8",
+              );
+            }
+          }
         }
         const checks = canPass ? await evaluateChecks(entry.task, env.cwd, env.sandbox) : [];
         const passed = canPass && checks.length === entry.task.checks.length && checks.every((c) => c.passed);
@@ -1282,7 +1311,13 @@ export async function runOnlineRl(cluster: OnlineRlCluster, options: OnlineRlOpt
     console.log(`[online-rl][eval] step=${serverStep} pass=${passed}/${total} (${(row.passRate * 100).toFixed(1)}%) reward=${rewardMean.toFixed(3)}`);
   };
 
-  for (let update = 1; update <= options.steps; update++) {
+  const startServerStep = cluster.step;
+  const maxConsecutiveSkips = Math.max(10, options.steps * 2);
+  let consecutiveSkips = 0;
+  let attemptIter = 0;
+
+  while (updatesCompleted < options.steps) {
+    attemptIter++;
     const stepStart = performance.now();
     let zeroVarSkipped = 0;
     let ctxSkipped = 0;
@@ -1295,7 +1330,7 @@ export async function runOnlineRl(cluster: OnlineRlCluster, options: OnlineRlOpt
         for (let slot = 0; slot < options.tasksPerRank; slot++) {
           for (let attempt = 0; attempt <= options.maxResampleAttempts; attempt++) {
             const entry = nextTask();
-            const seedBase = options.seed + update * 100_003 + rIdx * 10_007 + slot * 503 + attempt * 71;
+            const seedBase = options.seed + attemptIter * 100_003 + rIdx * 10_007 + slot * 503 + attempt * 71;
             const group = await rolloutTaskGroup(rank, entry, options, seedBase, scratchRoot);
             if (!group) {
               ctxSkipped++;
@@ -1316,9 +1351,15 @@ export async function runOnlineRl(cluster: OnlineRlCluster, options: OnlineRlOpt
 
     const flatGroups = groupsByRank.flat();
     if (!flatGroups.length) {
-      console.warn(`[online-rl] update=${update}: all ${cluster.dpWorldSize * options.tasksPerRank} slots had zero reward variance after resampling; skipping optimizer step.`);
+      consecutiveSkips++;
+      console.warn(`[online-rl] iter=${attemptIter} (completed=${updatesCompleted}/${options.steps}): all ${cluster.dpWorldSize * options.tasksPerRank} slots had zero reward variance after resampling; skipping optimizer step.`);
+      if (consecutiveSkips >= maxConsecutiveSkips) {
+        console.warn(`[online-rl] aborting after ${consecutiveSkips} consecutive zero-variance batches.`);
+        break;
+      }
       continue;
     }
+    consecutiveSkips = 0;
 
     const prepared = await buildTrainingBatch(cluster, groupsByRank, options);
     const nextOptStep = cluster.step + 1;
@@ -1326,7 +1367,7 @@ export async function runOnlineRl(cluster: OnlineRlCluster, options: OnlineRlOpt
       lr: options.lr,
       lrMin: options.lrMin,
       warmupSteps: options.warmupSteps,
-      totalSteps: options.steps,
+      totalSteps: startServerStep + options.steps,
       schedule: options.lrSchedule,
     });
 
@@ -1334,8 +1375,11 @@ export async function runOnlineRl(cluster: OnlineRlCluster, options: OnlineRlOpt
     let publishSeconds = 0;
     let directory: string | undefined;
     let checkpoint: string | undefined;
+    let update = updatesCompleted;
 
     if (trainRes.updated) {
+      updatesCompleted++;
+      update = updatesCompleted;
       const pubStart = performance.now();
       const shouldCheckpoint = options.checkpointEvery > 0 && (update % options.checkpointEvery === 0 || update === options.steps);
       const shouldSave = shouldCheckpoint || (options.saveEvery > 0 && update % options.saveEvery === 0) || update === options.steps;
@@ -1345,7 +1389,6 @@ export async function runOnlineRl(cluster: OnlineRlCluster, options: OnlineRlOpt
       checkpoint = pub.checkpoint;
       if (directory) lastDirectory = directory;
       if (checkpoint) lastCheckpoint = checkpoint;
-      updatesCompleted++;
     }
 
     const allEps = flatGroups.flatMap((g) => g.episodes);
@@ -1394,7 +1437,7 @@ export async function runOnlineRl(cluster: OnlineRlCluster, options: OnlineRlOpt
       `cache=${(metric.cacheHitRate * 100).toFixed(0)}% t=${metric.stepSeconds.toFixed(1)}s`,
     );
 
-    if (options.evalEvery > 0 && evalEntries.length > 0 && (update % options.evalEvery === 0 || update === options.steps)) {
+    if (trainRes.updated && options.evalEvery > 0 && evalEntries.length > 0 && (update % options.evalEvery === 0 || update === options.steps)) {
       await runEval(trainRes.step);
     }
   }

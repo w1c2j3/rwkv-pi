@@ -52,7 +52,11 @@ function piSourceCheck(root: string): Check {
   const lock = json(join(root, "pi-source.lock.json"));
   const checkout = join(root, ".upstream/pi");
   if (!existsSync(checkout)) return { name: "pi source", status: "fail", detail: "missing; run npm run pi:setup" };
-  const head = spawnSync("git", ["-C", checkout, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  const rev = spawnSync("git", ["-C", checkout, "rev-parse", "HEAD"], { encoding: "utf8" });
+  if (rev.status !== 0 || typeof rev.stdout !== "string") {
+    return { name: "pi source", status: "fail", detail: rev.error ? `git unavailable: ${rev.error.message}` : "git rev-parse HEAD failed" };
+  }
+  const head = rev.stdout.trim();
   if (head !== lock.commit) return { name: "pi source", status: "fail", detail: `HEAD ${head.slice(0, 12)} differs from lock ${lock.commit.slice(0, 12)}` };
   const dir = join(root, "patches/pi");
   const patches = existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith(".patch")).sort() : [];
@@ -67,7 +71,11 @@ function tokenizerCheck(root: string): Check {
   if (!existsSync(vocab)) return { name: "native tokenizer", status: "fail", detail: "pinned Lightning source missing; run npm run lightning:setup" };
   if (sha256(readFileSync(vocab)) !== lock.vocabSha256) return { name: "native tokenizer", status: "fail", detail: "vocabulary differs from lightning-source.lock.json" };
   if (!existsSync(binary)) return { name: "native tokenizer", status: "fail", detail: "not built; run npm run lightning:tokenizer" };
-  const proof = existsSync(binary + ".json") ? json(binary + ".json") : {};
+  let proof: Record<string, unknown> = {};
+  if (existsSync(binary + ".json")) {
+    try { proof = json(binary + ".json") ?? {}; }
+    catch (error) { return { name: "native tokenizer", status: "fail", detail: `invalid build proof JSON: ${(error as Error).message}; rebuild with npm run lightning:tokenizer` }; }
+  }
   if (proof.binarySha256 !== sha256(readFileSync(binary)) || proof.engineRevision !== lock.revision || proof.sourceSha256 !== lock.tokenizerSourceSha256) {
     return { name: "native tokenizer", status: "fail", detail: "build proof does not match the lock; rebuild with npm run lightning:tokenizer" };
   }
@@ -135,9 +143,17 @@ export async function runDoctor(options: { env?: NodeJS.ProcessEnv; offline?: bo
 async function main() {
   const { values } = parseArgs({ options: { offline: { type: "boolean", default: false }, json: { type: "boolean", default: false } } });
   if (existsSync(".env")) loadEnvFile(".env");
-  const profile = configuredByEnv() ? undefined : readProfile();
-  if (profile) applyProfile(profile);
+  let profileError: Check | undefined;
+  if (!configuredByEnv()) {
+    try {
+      const profile = readProfile();
+      if (profile) applyProfile(profile);
+    } catch (error) {
+      profileError = { name: "profile", status: "fail", detail: (error as Error).message };
+    }
+  }
   const checks = await runDoctor({ offline: values.offline });
+  if (profileError) checks.unshift(profileError);
   if (values.json) console.log(JSON.stringify(checks, null, 2));
   else for (const check of checks) console.log(`${{ ok: "  ok ", warn: " warn", fail: " FAIL" }[check.status]}  ${check.name.padEnd(17)} ${check.detail}`);
   process.exitCode = checks.some(check => check.status === "fail") ? 1 : 0;

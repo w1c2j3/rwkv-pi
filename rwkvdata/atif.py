@@ -29,7 +29,18 @@ def source_sha256() -> str:
 
 
 def _step_dirs(trial_dir: Path) -> list[Path]:
-    return sorted((trial_dir / "steps").iterdir(), key=lambda p: int(p.name.split("-")[-1]))
+    steps_dir = trial_dir / "steps"
+    if not steps_dir.is_dir():
+        return []
+    return sorted(
+        (p for p in steps_dir.iterdir()
+         if p.is_dir() and p.name.startswith("step-") and p.name.split("-")[-1].isdigit()),
+        key=lambda p: int(p.name.split("-")[-1]),
+    )
+
+
+def _is_copied_context(step: dict) -> bool:
+    return bool(step.get("is_copied_context") or (step.get("extra") or {}).get("is_copied_context"))
 
 
 def merge(trial_dir: Path) -> dict:
@@ -43,7 +54,7 @@ def merge(trial_dir: Path) -> dict:
     reasoning_tokens = 0
     for part in parts:
         for s in part.get("steps", []):
-            if s.get("is_copied_context"):
+            if _is_copied_context(s):
                 continue
             steps.append({**s, "step_id": len(steps) + 1})
         metrics = part.get("final_metrics") or {}

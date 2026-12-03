@@ -58,13 +58,18 @@ if ((ACCOUNT_COMMANDS as readonly string[]).includes(command ?? "")) {
     subagentTools = [...SUBAGENT_CONTROL_TOOLS];
   }
   const userArgs = plugins.args;
-  const userTools = userArgs.some((arg) => arg === "--tools" || arg === "-t" || arg.startsWith("--tools="));
+  const flagEnd = userArgs.indexOf("--");
+  const flagArgs = flagEnd >= 0 ? userArgs.slice(0, flagEnd) : userArgs;
+  const userTools = flagArgs.some((arg) => arg === "--tools" || arg === "-t" || arg.startsWith("--tools=") || arg === "--no-tools" || arg === "-nt");
   const rawTools = (process.env.RWKV_TOOLS?.trim() || DEFAULT_PI_TOOLS.join(",")).split(",").map((s) => s.trim()).filter(Boolean);
   const selectedWeb = WEB_TOOL_NAMES.filter((name) => rawTools.includes(name));
   const builtinRaw = rawTools.filter((name) => !(WEB_TOOL_NAMES as readonly string[]).includes(name));
+  const builtinTools = builtinRaw.length > 0 ? parseToolList(builtinRaw) : [];
   const worklistTools = config.historyMode === "worklist" ? [...WORKLIST_TOOL_NAMES] : [];
   const slashSubagentTools = !subagents && process.env.RWKV_IS_CHILD_SUBAGENT !== "1" ? [...SUBAGENT_CMD_TOOLS] : [];
-  const tools = userTools ? [] : ["--tools", [...parseToolList(builtinRaw), ...selectedWeb, ...worklistTools, ...subagentTools, ...slashSubagentTools].join(",")];
+  const combinedTools = [...builtinTools, ...selectedWeb, ...worklistTools, ...subagentTools, ...slashSubagentTools];
+  if (!userTools && combinedTools.length === 0) throw new Error("Tool list is empty.");
+  const tools = userTools ? [] : ["--tools", combinedTools.join(",")];
   // Training parity: the harness renders no skills, context files, prompt templates or MCP declarations.
   // RWKV_PI_PARITY=0 restores pi's discovery for exploratory use (the model never saw those prompts).
   const parity = process.env.RWKV_PI_PARITY?.trim() !== "0";

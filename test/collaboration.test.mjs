@@ -13,6 +13,11 @@ test("line diff is minimal and lists deletions before insertions", () => {
   assert.match(diff, /@@ -1,3 \+1,3 @@\n a\n-b\n\+x\n c\n/);
   assert.equal(unifiedDiff("f.py", "same\n", "same\n"), "");
   assert.match(unifiedDiff("new.py", undefined, "x\n"), /--- \/dev\/null\n\+\+\+ b\/new.py\n@@ -0,0 \+1,1 @@\n\+x/);
+  const nlOnly = unifiedDiff("nl.py", "a\n", "a");
+  assert.match(nlOnly, /@@ -1,1 \+1,1 @@\n-a\n\+a\n\\ No newline at end of file/);
+  // Prototype property filenames must not crash attribute()
+  const protoFiles = attribute({ constructor: "a\n" }, { constructor: "b\n" }, { constructor: "b\n", toString: "x\n" });
+  assert.deepEqual(protoFiles.map((f) => f.path), ["constructor", "toString"]);
 });
 
 test("three-way attribution separates kept, corrected, reverted and Qwen-only edits", () => {
@@ -55,8 +60,10 @@ test("continuation task is a valid harness task that protects RWKV's evidence", 
   assert.deepEqual(Object.keys(tree.files), ["src/a.py"]);
   assert.deepEqual(tree.skipped.map((s) => s.reason).sort(), ["binary", "generated or vendored directory"]);
   const task = continuationTask({ id: "t", family: "f", split: "train", source: "s", prompt: "do it", tools: ["read", "bash"],
-    checks: [{ type: "command", argv: ["true"], timeoutMs: 1000 }] }, tree.files, { status: "failed" });
+    checks: [{ type: "command", argv: ["true"], timeoutMs: 1000 }], answerEvidence: true }, { ...tree.files, "bad:colon.txt": "skip" }, { status: "failed" });
   parseTask(task);
+  assert.equal(task.answerEvidence, true);
+  assert.equal(task.files["bad:colon.txt"], undefined);
   assert.ok(task.prompt.endsWith("do it"));
   assert.equal(task.checks.at(-1).path, ".repair-context/attempt.json");
 });

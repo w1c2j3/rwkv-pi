@@ -34,7 +34,7 @@ export class ProjectParticipation {
   };
   constructor(cwd: string, mode: string, teacherModel: string, dataRoot = requireDataRoot()) {
     const git = spawnSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], { encoding: "utf8" });
-    this.project = realpathSync(git.status === 0 ? git.stdout.trim() : cwd);
+    this.project = realpathSync(git.status === 0 && typeof git.stdout === "string" && git.stdout.trim() ? git.stdout.trim() : cwd);
     const key = createHash("sha256").update(this.project).digest("hex").slice(0, 24);
     this.directory = join(dataRoot, "runs", "participation", key);
     mkdirSync(this.directory, { recursive: true });
@@ -86,4 +86,33 @@ export class ProjectParticipation {
     const generated = s.incompleteUsage ? `${display(s.knownUsageOutputTokenPercent)}（仅已知用量）` : display(s.rwkvOutputTokenPercent);
     return `RWKV 生成 ${generated} · 工具执行 ${display(s.rwkvToolExecutionPercent)} · 文件修改 ${s.fileEditEvents.rwkv}/${s.fileEditEvents.rwkv + s.fileEditEvents.teacher}`;
   }
+}
+
+interface SharedParticipationSlot {
+  participation?: ProjectParticipation;
+  directMetricsOwner?: string;
+  commandRegistered?: boolean;
+}
+
+const sharedSlots = new WeakMap<object, SharedParticipationSlot>();
+
+export function claimParticipationSlot(host: object, owner: string): {
+  get(cwd: string, mode: string, teacherModel: string): ProjectParticipation;
+  ownsDirectMetrics: boolean;
+  shouldRegisterCommand: boolean;
+} {
+  let slot = sharedSlots.get(host);
+  if (!slot) {
+    slot = {};
+    sharedSlots.set(host, slot);
+  }
+  const ownsDirectMetrics = !slot.directMetricsOwner || slot.directMetricsOwner === owner;
+  if (!slot.directMetricsOwner) slot.directMetricsOwner = owner;
+  const shouldRegisterCommand = !slot.commandRegistered;
+  if (shouldRegisterCommand) slot.commandRegistered = true;
+  return {
+    get: (cwd, mode, teacherModel) => (slot!.participation ??= new ProjectParticipation(cwd, mode, teacherModel)),
+    ownsDirectMetrics,
+    shouldRegisterCommand,
+  };
 }

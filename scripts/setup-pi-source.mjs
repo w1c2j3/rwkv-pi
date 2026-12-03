@@ -1,10 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const lock = JSON.parse(readFileSync(join(root, "pi-source.lock.json"), "utf8"));
+const lockRaw = readFileSync(join(root, "pi-source.lock.json"), "utf8");
+const lock = JSON.parse(lockRaw);
 const checkout = join(root, ".upstream/pi");
 const git = (args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
 if (!existsSync(checkout)) {
@@ -12,11 +14,22 @@ if (!existsSync(checkout)) {
   git(["clone", "--depth", "1", "--branch", lock.tag, lock.repository, checkout]);
   git(["-C", checkout, "switch", "-c", "rwkv-pi"]);
 }
+const patches = join(root, "patches/pi");
+const patchFiles = existsSync(patches) ? readdirSync(patches).filter((name) => name.endsWith(".patch")).sort() : [];
+const aiRoot = dirname(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-ai"))));
+const aiPackage = JSON.parse(readFileSync(join(aiRoot, "package.json"), "utf8"));
+if (aiPackage.version !== lock.version) throw new Error("Installed pi-ai version differs from the source lock.");
+
+const stampHash = createHash("sha256").update(lockRaw).update(aiPackage.version);
+for (const name of patchFiles) stampHash.update(name).update(readFileSync(join(patches, name)));
+const desiredStamp = stampHash.digest("hex");
+const stampPath = join(checkout, ".rwkv-pi-setup.stamp");
+const dataDest = join(checkout, "packages/ai/src/providers/data");
 const revision = git(["-C", checkout, "rev-parse", "HEAD"]);
 if (revision !== lock.commit) throw new Error("pi checkout differs from pi-source.lock.json; refusing to change an existing checkout.");
-const patches = join(root, "patches/pi");
-if (existsSync(patches)) {
-  for (const name of readdirSync(patches).filter((name) => name.endsWith(".patch")).sort()) {
+
+if (!existsSync(stampPath) || readFileSync(stampPath, "utf8").trim() !== desiredStamp || !existsSync(dataDest)) {
+  for (const name of patchFiles) {
     const path = join(patches, name);
     try { git(["-C", checkout, "apply", "--reverse", "--check", path]); }
     catch {
@@ -24,13 +37,10 @@ if (existsSync(patches)) {
       git(["-C", checkout, "apply", path]);
     }
   }
+  // Upstream excludes generated catalog JSON from Git. Use the same pinned npm release.
+  cpSync(join(aiRoot, "dist/providers/data"), dataDest, {
+    recursive: true, force: false,
+  });
+  writeFileSync(stampPath, desiredStamp + "\n");
 }
-
-// Upstream excludes generated catalog JSON from Git. Use the same pinned npm release.
-const aiRoot = dirname(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-ai"))));
-const aiPackage = JSON.parse(readFileSync(join(aiRoot, "package.json"), "utf8"));
-if (aiPackage.version !== lock.version) throw new Error("Installed pi-ai version differs from the source lock.");
-cpSync(join(aiRoot, "dist/providers/data"), join(checkout, "packages/ai/src/providers/data"), {
-  recursive: true, force: false,
-});
 console.log(`pi source ready: ${checkout}\nrevision: ${revision}\nLocal source changes are preserved.`);

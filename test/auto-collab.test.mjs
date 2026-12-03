@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
@@ -60,6 +60,8 @@ function teacherSuccess({ res, count }) {
   else stream(res, [{ content: 'QWEN_COMPLETED_AND_VERIFIED' }]);
 }
 
+describe('auto-collab', { concurrency: 4 }, () => {
+
 test('real pi automatically hands failed RWKV work to Qwen, keeps cwd/history/tools, records actual diff', { timeout: 30000 }, async t => {
   const f = await setup(t, args => args.role === 'rwkv' ? call(args.res, `bad${args.count}`, 'read', { path: `missing-${args.count}.txt` }) : teacherSuccess(args));
   const { stdout, stderr } = await f.print();
@@ -78,12 +80,13 @@ test('real pi automatically hands failed RWKV work to Qwen, keeps cwd/history/to
 
 test('successful RWKV and disabled collaboration never call Qwen', { timeout: 30000 }, async t => {
   const f = await setup(t, ({res}) => stream(res, [{ content: 'RWKV_DONE' }]));
-  for (const enabled of [true, false]) assert.match((await f.print(enabled)).stdout, /RWKV_DONE/);
+  const results = await Promise.all([true, false].map(enabled => f.print(enabled)));
+  for (const r of results) assert.match(r.stdout, /RWKV_DONE/);
   assert.equal(f.counts.teacher, 0);
 });
 
 test('native provider error and streaming textual repetition trigger takeover', { timeout: 60000 }, async t => {
-  for (const mode of ['provider-error', 'repetition', 'silence']) {
+  await Promise.all(['provider-error', 'repetition', 'silence'].map(async mode => {
     const f = await setup(t, args => {
       if (args.role === 'teacher') return teacherSuccess(args);
       if (mode === 'provider-error') { args.res.writeHead(400); args.res.end('{"error":{"message":"Invalid generated XML fixture"}}'); }
@@ -94,7 +97,7 @@ test('native provider error and streaming textual repetition trigger takeover', 
     const [{ record }] = await f.records();
     assert.equal(record.trigger.code, { 'provider-error': 'model_error', repetition: 'repeated_text', silence: 'generation_silence' }[mode]);
     assert.equal(f.counts.rwkv, 1);
-  }
+  }));
 });
 
 test('Qwen failure is bounded: no ping-pong and no false success record', { timeout: 30000 }, async t => {
@@ -223,4 +226,6 @@ test('default RWKV launch ignores teacher credentials and never hands off a prov
   assert.equal(f.counts.teacher, 0);
   assert.deepEqual(await f.records(), []);
   assert.deepEqual(f.requests[0].body.tools.map(tool => tool.function.name).sort(), ['bash', 'read', 'write']);
+});
+
 });

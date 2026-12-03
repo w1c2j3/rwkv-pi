@@ -32,16 +32,17 @@ function validate(value: unknown): Profile {
   const p = value as Profile;
   const fail = (why: string): never => { throw new Error(`Invalid connection profile: ${why}.`); };
   if (!p || typeof p !== "object") fail("not an object");
+  if (typeof p.url !== "string") fail("url is not an absolute URL");
   let url: URL | undefined;
   try { url = new URL(p.url); } catch { fail("url is not an absolute URL"); }
   if (!["http:", "https:"].includes(url!.protocol) || url!.username || url!.password || url!.search || url!.hash) fail("url must be plain http(s)");
-  if (typeof p.key !== "string" || !p.key) fail("key is missing");
+  if (typeof p.key !== "string" || !p.key.trim() || /[\r\n\0]/.test(p.key)) fail("key is missing or contains invalid characters");
   if (p.model !== undefined && (typeof p.model !== "string" || !p.model)) fail("model must be a non-empty string");
   if (p.adapter !== undefined && (typeof p.adapter?.id !== "string" || !p.adapter.id)) fail("adapter.id is missing");
   if (p.adapter?.scale !== undefined && !Number.isFinite(p.adapter.scale)) fail("adapter.scale must be finite");
   for (const k of ["contextWindow", "maxTokens"] as const)
     if (p[k] !== undefined && !(Number.isSafeInteger(p[k]) && p[k]! > 0)) fail(`${k} must be a positive integer`);
-  return { ...p, url: p.url.replace(/\/+$/, "") };
+  return { ...p, url: url!.toString().replace(/\/+$/, "") };
 }
 
 export function encodeToken(profile: Profile): string {
@@ -109,5 +110,12 @@ export async function verifyProfile(profile: Profile, fetcher: typeof fetch = fe
   }
   if (response.status === 401 || response.status === 403) throw new Error("The server rejected this token; ask for a new one.");
   if (!response.ok) throw new Error(`${profile.url}/models answered HTTP ${response.status}.`);
-  return ((await response.json() as { data?: { id?: string }[] }).data ?? []).map(m => m.id ?? "").filter(Boolean);
+  let body: unknown;
+  try { body = await response.json(); }
+  catch { throw new Error(`${profile.url}/models returned non-JSON response.`); }
+  const data = body && typeof body === "object" && "data" in body ? (body as { data?: unknown }).data : undefined;
+  if (data !== undefined && !Array.isArray(data)) throw new Error(`${profile.url}/models returned unexpected payload shape.`);
+  return ((data as Array<{ id?: unknown }> | undefined) ?? [])
+    .map(m => (m && typeof m === "object" && typeof m.id === "string" ? m.id : ""))
+    .filter(Boolean);
 }

@@ -188,6 +188,34 @@ test("installRwkvInspector mounts responsive HStack split-pane into TuiAltScreen
     tui.renderNow(true);
     assert.match(tui.getScreenLines().map(stripTerminalSequences).join("\n"), /运行参数与引擎配置/);
 
+    // Verify /rwkv-panel width actually updates HStack split proportions
+    const dividerCol = (lines) => {
+      const row = lines.find((l) => l.includes("│") && l.includes("LEFT PI CHAT AREA"));
+      return row ? row.indexOf("│") : -1;
+    };
+    const colBefore = dividerCol(tui.getScreenLines().map(stripTerminalSequences));
+    await commands.get("rwkv-panel").handler("width 60", fakeCtx);
+    tui.renderNow(true);
+    const colAfter = dividerCol(tui.getScreenLines().map(stripTerminalSequences));
+    assert.ok(colBefore > 0 && colAfter > 0 && colAfter < colBefore, `expected divider to shift left: before=${colBefore}, after=${colAfter}`);
+
+    // Verify recordBlockedTool updates running entry in place without leaving a stuck duplicate
+    store.onToolStart("c_block", "edit", { path: "a.py", edits: [null, "bad"] });
+    store.recordBlockedTool("c_block", "edit", { path: "a.py", edits: [null, "bad"] }, "loop guard");
+    store.onToolEnd("c_block", "edit", { content: [{ type: "text", text: "blocked" }] }, true, 1);
+    const blockEntries = store.tools.filter((e) => e.toolCallId === "c_block");
+    assert.equal(blockEntries.length, 1);
+    assert.equal(blockEntries[0].status, "blocked");
+    tui.renderNow(true); // malformed edit.edits must not crash render
+
+    // Verify syncSubagents caches getDiff calls for unchanged finished subagents
+    let diffCalls = 0;
+    const sub = { id: "s1", name: "worker", state: "completed", write: true, requests: 1, toolCalls: 1, toolErrors: 0, work: { inputTokens: 10, outputTokens: 5 }, startedAt: 1, finishedAt: 2, changes: [{ kind: "modified", path: "a.py" }], addedLines: 1, removedLines: 0, applied: false };
+    const getDiff = () => { diffCalls++; return "--- a/a.py\n+++ b/a.py\n"; };
+    store.syncSubagents([sub], { getDiff });
+    store.syncSubagents([sub], { getDiff });
+    assert.equal(diffCalls, 1);
+
     // Narrow terminal (80 cols): right pane auto-hides, left pi gets 100% width
     cols = 80;
     tui.renderNow(true);

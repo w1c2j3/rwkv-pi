@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import test from "node:test";
+import test, { describe } from "node:test";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRwkvProvider, readConfig } from "../dist/provider.js";
 
@@ -47,6 +47,8 @@ async function endpoint(t, handler, overrides = {}) {
   models.setProvider(provider);
   return { config, requests, models, model: provider.getModels()[0] };
 }
+
+describe("integration", { concurrency: 4 }, () => {
 
 test("streams RWKV reasoning and maps thinking off to Fake Think without overriding artifact sampling", async (t) => {
   const { requests, models, model } = await endpoint(t, (_req, res) => {
@@ -135,7 +137,7 @@ test("surfaces authentication failures instead of returning a successful empty a
 });
 
 test("real pi CLI stops repeated directory-read errors; disabling the guard permits another request", { timeout: 30000 }, async (t) => {
-  for (const limit of [3, 0]) {
+  await Promise.all([3, 0].map(async (limit) => {
     const cwd = await mkdtemp(join(tmpdir(), "rwkv-pi-loop-test-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     const { config, requests } = await endpoint(t, (_req, res, count) => {
@@ -155,7 +157,7 @@ test("real pi CLI stops repeated directory-read errors; disabling the guard perm
     });
     else assert.match((await execution).stdout, /STOPPED_BY_TEST_FIXTURE/);
     assert.equal(requests.length, limit ? 3 : 5);
-  }
+  }));
 });
 
 test("cancels a pending generation through pi's abort signal", { timeout: 5000 }, async (t) => {
@@ -167,4 +169,6 @@ test("cancels a pending generation through pi's abort signal", { timeout: 5000 }
   });
   const result = await models.completeSimple(model, prompt, { signal: controller.signal });
   assert.equal(result.stopReason, "aborted");
+});
+
 });

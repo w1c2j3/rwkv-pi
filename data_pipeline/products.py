@@ -80,7 +80,9 @@ def export_training(questions,entries,out):
         assert expected==q['questionSha256'],'Run used another question revision'
         assert run.get('teacherProfileId')==pk and run.get('questionSha256')==q['questionSha256'],'Collection profile identity missing or changed'
         assert run['model']=={'provider':ps['provider'],'id':ps['model']},'Teacher mismatch'
-        assert run['role']=='teacher' and run['status']=='passed' and run['checks'] and all(c['passed']for c in run['checks'])
+        is_sec_audit=bundle['task'].get('domain')=='security-audit-orchestration'
+        assert run['role']=='teacher' and run['status']=='passed' and all(c['passed']for c in run.get('checks',[]))
+        assert run.get('checks') or (is_sec_audit and run.get('auditVerification',{}).get('passed')),'Checks or passed audit verification required'
         generation=run.get('generation',{})
         for k,gk in [('thinking','thinkingLevel'),('contextWindow','contextWindow'),('maxTokens','maxTokens')]:
             if k in ps:assert generation.get(gk)==ps[k],'Generation profile mismatch: '+k
@@ -91,7 +93,7 @@ def export_training(questions,entries,out):
         if bundle.get('followups'):
             turns=run.get('conversation',{}).get('turns',[])
             assert run.get('conversation',{}).get('allTurnsCompleted') and [t['userPrompt']for t in turns]==[bundle['task']['prompt']]+[t['prompt']for t in bundle['followups']],'Follow-up mismatch'
-        if bundle['task'].get('domain')=='agent-orchestration':
+        if bundle['task'].get('domain') in ('agent-orchestration','security-audit-orchestration'):
             assert run.get('collectionMode')=='real-teacher-rwkv-delegation-v1' and run.get('delegationAcceptance',{}).get('passed'),'Real RWKV delegation required'
         assert review.get('verdict')=='pass' and review.get('reviewer') and review.get('notes')
         assert review.get('runSha256')==digest(raw) and review.get('questionSha256')==q['questionSha256'] and review.get('profileId')==pk,'Stale review'
@@ -111,17 +113,22 @@ def export_training(questions,entries,out):
         key=(pk,run['runId']);assert key not in identities,'Duplicate run';identities.add(key)
         prepared.append((pk,ps,q,run,raw,review,chosen,pm))
     assert prepared,'No reviewed training rows'
+    by_pk={}
+    for pk in sorted({x[0]for x in prepared}):
+        items=[x for x in prepared if x[0]==pk]
+        # Tokenizer and engine identity cannot silently change within one training file.
+        signatures={tuple(x[7][k]for k in ['engineRevision','vocabSha256','promptVersion','requiredTrainingCapability'])for x in items}
+        assert len(signatures)==1,'Incompatible packed dataset signatures within one teacher profile'
+        by_pk[pk]=items
     out=fresh(out);shutil.copytree(questions,out/'questions')
     result={'schemaVersion':1,'mode':'trajectories','state':'reviewed_training_export','questionSetId':qm['questionSetId'],'questionCount':len({x[2]['id']for x in prepared}),'trajectoryCount':len(prepared),'trainingRows':0,'teachers':[]}
-    for pk in sorted({x[0]for x in prepared}):
-        items=[x for x in prepared if x[0]==pk];folder=out/'teachers'/pk[:16];folder.mkdir(parents=True);(folder/'runs').mkdir();(folder/'reviews').mkdir()
-        # Tokenizer and engine identity cannot silently change within one training file.
-        signatures={tuple(x[7].get(k)for k in ['engineRevision','vocabSha256','promptVersion','requiredTrainingCapability'])for x in items};assert len(signatures)==1
+    for pk,items in by_pk.items():
+        folder=out/'teachers'/pk[:16];folder.mkdir(parents=True);(folder/'runs').mkdir();(folder/'reviews').mkdir()
         index=[]
         with (folder/'train.jsonl').open('wb')as stream:
             for _,ps,q,run,raw,review,chosen,pm in items:
                 (folder/'runs'/f"{run['runId']}.json").write_bytes(raw);write(folder/'reviews'/f"{run['runId']}.json",review)
-                for row,line in chosen:stream.write(line);index.append({**row,'questionId':q['id'],'questionSha256':q['questionSha256'],'profileId':pk,'sourceRunSha256':digest(raw)})
+                for row,line in chosen:stream.write(line if line.endswith(b'\n') else line+b'\n');index.append({**row,'questionId':q['id'],'questionSha256':q['questionSha256'],'profileId':pk,'sourceRunSha256':digest(raw)})
         teacher={'profileId':pk,'teacher':items[0][1],'questionCount':len({x[2]['id']for x in items}),'trajectoryCount':len(items),'trainingRows':len(index),'counts':{'train':len(index),'validation':0,'test':0},'engineRevision':items[0][7]['engineRevision'],'vocabSha256':items[0][7]['vocabSha256'],'promptVersion':items[0][7]['promptVersion'],'requiredTrainingCapability':items[0][7]['requiredTrainingCapability'],'toolFormat':'xml','sources':[{'runId':x[3]['runId'],'sha256':digest(x[4])}for x in items],'format':'rwkv-lightning-segments-eos-target-v2','protocol':'canonical XML+JSON','rows':index,'files':{'train.jsonl':digest((folder/'train.jsonl').read_bytes())}}
         teacher.update(schemaVersion=2,tokenizerProof=items[0][7].get('tokenizerProof'),maxTokens=max(r.get('tokens',0)for r in index),requiredCtx=max(r.get('tokens',0)for r in index),verification='Exact rows selected from reviewed native packs; teacher profiles remain separate')
         for split in ['validation','test']:

@@ -40,9 +40,9 @@ def detect_commands(files: dict[str, str]) -> list[str]:
     # No declared target: fall back to test files the project ships.
     py_tests = sorted(p for p in files if re.search(r"(^|/)tests?/test_[^/]+\.py$", p))
     if py_tests:
-        root = py_tests[0].split("/tests/")[0] if "/tests/" in py_tests[0] else ""
+        test_dir = posixpath.dirname(py_tests[0])
+        root, start = posixpath.split(test_dir)
         uses_pytest = any("import pytest" in files[p] for p in py_tests)
-        start = "tests" if posixpath.basename(posixpath.dirname(py_tests[0])) == "tests" else "test"
         cmd = "python3 -m pytest -q" if uses_pytest else f"python3 -m unittest discover -s {start} -v"
         commands.append(_cd(root, cmd))
     for path in sorted(p for p in files if re.search(r"(^|/)tests?/[^/]+\.sh$", p)):

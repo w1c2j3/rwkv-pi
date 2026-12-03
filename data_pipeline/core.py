@@ -37,7 +37,7 @@ def digest(raw):
 
 def safe_relative(name):
     path = Path(name)
-    return bool(name) and not path.is_absolute() and ".." not in path.parts and "\\" not in name
+    return bool(name) and bool(path.parts) and not path.is_absolute() and ".." not in path.parts and "\\" not in name
 
 
 def metadata(bundle):

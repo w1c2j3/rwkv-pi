@@ -1,29 +1,55 @@
 name: CI
 on: [push, pull_request]
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
+  python-and-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: inference/requirements.txt
+      - run: python3 -B scripts/check-code-only.py --refs HEAD
+      - run: python -m pip install -r inference/requirements.txt
+      - run: python -m unittest discover -s test -p test_xml_protocol.py -v
+      # data_pipeline.test_pipeline/test_products write only to the mounted F: data root by design; run them locally.
+      - run: python -B -m unittest discover -s rwkvdata/tests -t . -v
+
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         node: [22, 24]
+    env:
+      NODE_COMPILE_CACHE: ${{ github.workspace }}/.upstream/.node-compile-cache
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      - uses: actions/setup-python@v5
+      - uses: actions/cache@v4
         with:
-          python-version: '3.12'
-      - run: python -m pip install -r inference/requirements.txt
-      - run: python -m unittest discover -s test -p test_xml_protocol.py -v
-      # data_pipeline.test_pipeline/test_products write only to the mounted F: data root by design; run them locally.
-      - run: python -B -m unittest discover -s rwkvdata/tests -t . -v
-      - run: npm ci
-      - run: npm run check
+          path: .upstream/pi
+          key: pi-source-${{ hashFiles('pi-source.lock.json', 'patches/pi/*.patch') }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            dist
+            .upstream/.node-compile-cache
+          key: node-${{ matrix.node }}-build-${{ hashFiles('package-lock.json', 'tsconfig.json', 'src/**/*.ts') }}
+          restore-keys: |
+            node-${{ matrix.node }}-build-
+      - run: npm ci --prefer-offline --no-audit --no-fund
+      # `npm run build` runs full strict TypeScript type-checking and emits dist/ incrementally.
+      - run: npm run build
       # Several suites drive real Pi subprocesses from the patched source checkout.
       - run: npm run pi:setup
-      - run: npm test
-      - run: node --test data_pipeline/test_delegation.mjs
+      - run: node --test test/*.test.mjs data_pipeline/test_delegation.mjs
       - run: npm run test:source
         if: matrix.node == 22

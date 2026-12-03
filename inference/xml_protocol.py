@@ -6,10 +6,16 @@ per call. The plural array envelope and OpenAI function wrapper are accepted on
 input because the base model already generates them; the template emits singular.
 """
 import json
+import math
+import re
 from jsonschema import Draft202012Validator
 
 MAX_BYTES = 1024 * 1024
 MAX_CALLS = 16
+MAX_DEPTH = 100
+
+_LINE_RE = re.compile(r"[^\n]*\n|[^\n]+")
+_INCOMPLETE_ESC_RE = re.compile(r"u[0-9a-fA-F]{0,3}$")
 
 
 def unique_object(pairs):
@@ -25,7 +31,50 @@ def reject_constant(value):
     raise ValueError(f"Non-finite JSON constant: {value}")
 
 
-DECODER = json.JSONDecoder(object_pairs_hook=unique_object, parse_constant=reject_constant)
+def finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON float: {text}")
+    return value
+
+
+def check_depth(value, max_depth=MAX_DEPTH):
+    stack = [(value, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"JSON nesting exceeds {max_depth}")
+        if isinstance(cur, dict):
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+        elif isinstance(cur, list):
+            for v in cur:
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+
+
+def _is_incomplete_json(text, exc):
+    if exc.pos >= len(text):
+        return True
+    if "Unterminated string" in exc.msg:
+        return True
+    tail = text[exc.pos:]
+    if exc.msg == "Expecting value":
+        if tail == "-" or any(lit.startswith(tail) for lit in ("true", "false", "null")):
+            return True
+    if exc.pos > 0 and text[exc.pos - 1].isdigit() and tail in (".", "e", "E", "e+", "e-", "E+", "E-"):
+        return True
+    if "escape" in exc.msg.lower() and exc.pos > 0 and text[exc.pos - 1] == "\\" and _INCOMPLETE_ESC_RE.fullmatch(tail):
+        return True
+    return False
+
+
+DECODER = json.JSONDecoder(
+    object_pairs_hook=unique_object,
+    parse_constant=reject_constant,
+    parse_float=finite_float,
+)
 
 
 def call_start(text, *, partial=False):
@@ -35,9 +84,11 @@ def call_start(text, *, partial=False):
     inline prose or fenced examples remain text. In streams withhold a partial
     opening tag at the beginning of a line until it becomes unambiguous.
     """
-    offset, fence = 0, None
+    fence = None
     tags = ("<tool_call>", "<tool_calls>")
-    for line in text.splitlines(keepends=True):
+    for match in _LINE_RE.finditer(text):
+        line = match.group(0)
+        offset = match.start()
         stripped = line.lstrip(' \t')
         marker = next((m for m in ('```', '~~~') if stripped.startswith(m)), None)
         if marker:
@@ -45,12 +96,21 @@ def call_start(text, *, partial=False):
         elif fence is None and (stripped.startswith(tags) or (
                 partial and stripped and any(tag.startswith(stripped) for tag in tags))):
             return offset + len(line) - len(stripped)
-        offset += len(line)
     return None
 
 
 def strict_json(text):
-    return json.loads(text, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    try:
+        value = json.loads(
+            text,
+            object_pairs_hook=unique_object,
+            parse_constant=reject_constant,
+            parse_float=finite_float,
+        )
+    except RecursionError:
+        raise ValueError(f"JSON nesting exceeds {MAX_DEPTH}") from None
+    check_depth(value)
+    return value
 
 
 def normalize_call(value, tools, choice="auto"):
@@ -101,10 +161,13 @@ def parse_xml_calls(text, tools, choice="auto", *, partial=False):
             cursor += 1
         try:
             value, end = DECODER.raw_decode(text, cursor)
-        except json.JSONDecodeError:
-            if partial:
+        except RecursionError:
+            raise ValueError(f"JSON nesting exceeds {MAX_DEPTH}") from None
+        except json.JSONDecodeError as exc:
+            if partial and (cursor == len(text) or _is_incomplete_json(text, exc)):
                 return calls, start
             raise ValueError("Incomplete or invalid JSON payload") from None
+        check_depth(value)
         closing = "</tool_calls>" if opening == "<tool_calls>" else "</tool_call>"
         cursor = end
         while cursor < len(text) and text[cursor].isspace():

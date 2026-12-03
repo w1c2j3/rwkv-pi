@@ -201,7 +201,11 @@ def run(args) -> None:
 
     pending = remaining()
 
-    batch_no = len(list(jobs_dir.glob("batch-*")))
+    batch_no = max(
+        (int(p.name.split("-")[1]) for p in jobs_dir.glob("batch-*")
+         if len(p.name.split("-")) == 2 and p.name.split("-")[1].isdigit()),
+        default=0,
+    )
     durations = [r["seconds"] for r in map(json.loads, ledger.read_text().splitlines())
                  if r.get("event") == "end"] if ledger.exists() else []
     while pending:

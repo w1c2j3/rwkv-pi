@@ -19,6 +19,9 @@ test("connection tokens round-trip and reject damage", () => {
   assert.throws(() => decodeToken(token.slice(0, -6)), /damaged|Invalid/);
   assert.throws(() => encodeToken({ ...profile, url: "ftp://x/v1" }), /http/);
   assert.throws(() => encodeToken({ ...profile, key: "" }), /key/);
+  assert.throws(() => encodeToken({ ...profile, key: "   " }), /key/);
+  assert.throws(() => encodeToken({ ...profile, key: "abc\r\nX-Injected: 1" }), /key/);
+  assert.equal(decodeToken(encodeToken({ ...profile, url: "  http://10.0.0.2:8000/v1/  " })).url, "http://10.0.0.2:8000/v1");
   assert.throws(() => encodeToken({ ...profile, maxTokens: 0 }), /maxTokens/);
 });
 
@@ -55,6 +58,14 @@ test("verification distinguishes rejected tokens from unreachable servers", asyn
     assert.deepEqual(await verifyProfile({ url, key: "secret" }), ["rwkv7-g1l"]);
     await assert.rejects(verifyProfile({ url, key: "wrong" }), /rejected this token/);
     await assert.rejects(verifyProfile({ url: "http://127.0.0.1:9/v1", key: "secret" }), /Cannot reach/);
+    await assert.rejects(
+      verifyProfile({ url, key: "secret" }, async () => new Response("<html>not json</html>", { status: 200 })),
+      /non-JSON/,
+    );
+    await assert.rejects(
+      verifyProfile({ url, key: "secret" }, async () => new Response(JSON.stringify({ data: "bad" }), { status: 200 })),
+      /unexpected payload/,
+    );
   } finally { server.close(); }
 });
 

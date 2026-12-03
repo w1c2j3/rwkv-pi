@@ -99,8 +99,9 @@ export function parseSecurityAuditReport(markdown) {
     // split into individual findings under that severity.
     const firstNl = rawSection.indexOf('\n');
     const sectionBody = firstNl >= 0 ? rawSection.slice(firstNl + 1).trim() : '';
-    const subParts = sectionBody
-      ? sectionBody.split(SUBITEM_SPLIT_RE).map(s => s.trim()).filter(s => { FILE_LINE_RE.lastIndex = 0; return Boolean(s) && FILE_LINE_RE.test(s); })
+    const rawSubParts = sectionBody ? sectionBody.split(SUBITEM_SPLIT_RE) : [];
+    const subParts = rawSubParts.length >= 2
+      ? rawSubParts.map(s => s.trim()).filter(s => { FILE_LINE_RE.lastIndex = 0; return Boolean(s) && FILE_LINE_RE.test(s); })
       : [];
     FILE_LINE_RE.lastIndex = 0;
     if (subParts.length >= 2) {
@@ -108,9 +109,6 @@ export function parseSecurityAuditReport(markdown) {
         const subTitle = sp.split('\n')[0].replace(/^[#*\d.\s]+/, '').replace(/\*+$/, '').trim();
         pushFinding(cur.severity, subTitle || cur.title, sp);
       }
-    } else if (subParts.length === 1) {
-      const subTitle = subParts[0].split('\n')[0].replace(/^[#*\d.\s]+/, '').replace(/\*+$/, '').trim();
-      pushFinding(cur.severity, subTitle || cur.title, subParts[0]);
     } else {
       FILE_LINE_RE.lastIndex = 0;
       const hasAnyCitation = FILE_LINE_RE.test(rawSection);
@@ -160,6 +158,7 @@ export function verifySecurityAuditReport({workspaceDir, reportText, spec = {}})
     if (!f.hasRemediation) missingRemediation++;
     if (!f.hasMechanism) missingMechanism++;
     if (f.citations.length === 0) {
+      totalCitations++;
       invalidCitations.push({severity: f.severity, title: f.title, reason: 'no_file_line_citation'});
       continue;
     }
@@ -170,6 +169,7 @@ export function verifySecurityAuditReport({workspaceDir, reportText, spec = {}})
         invalidCitations.push({...c, reason: 'file_not_found'});
         continue;
       }
+      c.resolvedRel = loaded.rel;
       if (c.startLine < 1 || c.endLine > loaded.lines.length) {
         invalidCitations.push({...c, totalLines: loaded.lines.length, reason: 'line_out_of_bounds'});
         continue;
@@ -210,7 +210,7 @@ export function verifySecurityAuditReport({workspaceDir, reportText, spec = {}})
     const hit = findings.some(f => {
       if (SEVERITY_ORDER[f.severity] > maxRank) return false;
       const locMatch = f.citations.some(c => {
-        const norm = c.path.replace(/^\.\//, '');
+        const norm = (c.resolvedRel ?? c.path).replace(/^\.\//, '');
         return (norm === expPath || norm.endsWith('/' + expPath)) && c.endLine >= rMin - 5 && c.startLine <= rMax + 5;
       });
       if (!locMatch) return false;
@@ -234,7 +234,7 @@ export function verifySecurityAuditReport({workspaceDir, reportText, spec = {}})
     for (const f of findings) {
       if (SEVERITY_ORDER[f.severity] > 1) continue; // Only flag P0/P1 false positives on clean controls
       for (const c of f.citations) {
-        const norm = c.path.replace(/^\.\//, '');
+        const norm = (c.resolvedRel ?? c.path).replace(/^\.\//, '');
         if (cleanControls.has(norm)) {
           cleanFalsePositives.push({severity: f.severity, path: norm, line: c.startLine, title: f.title});
         }
