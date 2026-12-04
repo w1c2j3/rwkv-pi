@@ -312,11 +312,11 @@ test("End-to-end 2-rank NCCL DP Agentic Dr.GRPO + KL + Anchored Line-Edit v2 + D
     }
     if (toolResponses === 1) {
       if (rowIdx === 0) {
-        // Passing Anchored Batch Line-Edit v2 call on follow-up turn!
-        return '>Line 2 is hello; replace it with world.</think>\n<tool_call>{"name":"edit","arguments":{"path":"greet.txt","edits":[{"start_line":2,"end_line":2,"start_text":"hello","new_text":"world"}]}}</tool_call>\n\n<EOD>';
+        // Passing tolerant text edit call on follow-up turn!
+        return '>Line 2 is hello; replace it with world.</think>\n<tool_call>{"name":"edit","arguments":{"path":"greet.txt","edits":[{"oldText":"hello","newText":"world"}]}}</tool_call>\n\n<EOD>';
       }
       // Failing rollout writes the wrong word so reward variance > 0!
-      return '>Line 2 is hello; replace with wrong.</think>\n<tool_call>{"name":"edit","arguments":{"path":"greet.txt","edits":[{"start_line":2,"end_line":2,"start_text":"hello","new_text":"wrong"}]}}</tool_call>\n\n<EOD>';
+      return '>Line 2 is hello; replace with wrong.</think>\n<tool_call>{"name":"edit","arguments":{"path":"greet.txt","edits":[{"oldText":"hello","newText":"wrong"}]}}</tool_call>\n\n<EOD>';
     }
     return ">Edit verified; answer concisely.</think>\nUpdated `greet.txt` line 2.<EOD>";
   };
@@ -343,7 +343,6 @@ test("End-to-end 2-rank NCCL DP Agentic Dr.GRPO + KL + Anchored Line-Edit v2 + D
       klClip: 10.0,
       maxResampleAttempts: 4,
       sandbox: "none",
-      editMode: "line",
       maxToolResultChars: 4000,
       toolTimeoutMs: 15_000,
       minGenHeadroom: 128,

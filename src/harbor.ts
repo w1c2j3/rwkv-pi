@@ -15,9 +15,9 @@ import { repeatedIdenticalCall, repeatedTargetFailure, repeatedWorklistSpin } fr
 import { promptVersion } from "./prompt.js";
 import { runtimeProvenance } from "./provenance.js";
 import { createRwkvProvider } from "./provider.js";
+import { withResultBudget } from "./result-budget.js";
 import { object } from "./tasks.js";
 import { budgetRwkvRequest } from "./token-budget.js";
-import { createLineModeTools, type EditMode, LineViewTracker } from "./line-edit.js";
 import { MAX_LISTED_FILES, SKIPPED_DIRECTORIES, TOLERANT_TOOL_NAMES, withTolerance, type WorkspaceFs } from "./tolerant-tools.js";
 import { DEFAULT_PI_TOOLS, parseToolList, PI_TOOL_NAMES, type PiToolName } from "./tools.js";
 import { createWebToolsController } from "./web-tools.js";
@@ -1047,7 +1047,6 @@ export interface HarborTrialRecord {
   sessionId: string;
   model: string;
   promptVersion?: string;
-  editMode?: EditMode;
   historyMode: "full" | "epoch" | "worklist" | "working-set";
   thinkingLevel: "high" | "off";
   status: HarborTrialStatus;
@@ -1109,7 +1108,6 @@ export interface HarborBenchmarkOptions {
   tools?: readonly PiToolName[];
   enableWebTools?: boolean;
   webTools?: ToolDefinition[];
-  editMode?: EditMode;
   historyMode?: "full" | "epoch" | "worklist" | "working-set";
   thinkingLevel?: "high" | "off";
   maxRequests?: number;
@@ -1346,7 +1344,6 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
   const repetitions = Math.max(1, Math.trunc(options.repetitions ?? 1));
   const maxRequests = Math.max(1, Math.trunc(options.maxRequests ?? 48));
   const thinkingLevel = options.thinkingLevel ?? "high";
-  const effectiveEditMode: EditMode = options.editMode ?? baseConfig.editMode;
   const effectiveHistoryMode = options.historyMode ?? baseConfig.historyMode;
   const piTools = parseToolList(options.tools ?? DEFAULT_PI_TOOLS);
   const endpointsList = options.endpoints?.length ? [...options.endpoints] : [baseConfig.baseUrl];
@@ -1378,7 +1375,6 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
         try {
           const prev = JSON.parse(await readFile(existingPath, "utf8")) as HarborTrialRecord;
           const configMatches = prev.model === baseConfig.modelId
-            && prev.editMode === effectiveEditMode
             && prev.historyMode === effectiveHistoryMode
             && prev.thinkingLevel === thinkingLevel;
           if (prev && prev.schemaVersion === 1 && prev.status !== "infra_error" && configMatches) {
@@ -1422,7 +1418,6 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
       ...baseConfig,
       baseUrl: lease.endpoint,
       sessionId: lease.sessionId,
-      editMode: effectiveEditMode,
       historyMode: effectiveHistoryMode,
     };
     const provider = createRwkvProvider(trialConfig);
@@ -1517,19 +1512,13 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
       modelRuntime.registerNativeProvider(provider);
 
       const rawTools = sandbox.tools(piTools);
-      const lineTracker = effectiveEditMode === "line" ? new LineViewTracker() : undefined;
-      const baseTools = effectiveEditMode === "line"
-        ? createLineModeTools(rawTools, sandbox.cwd, sandbox.fs, {
-            tolerance: trialConfig.toolTolerance,
-            tracker: lineTracker,
-            lineReadLimit: trialConfig.lineReadLimit,
-            maxLineReadLimit: trialConfig.maxLineReadLimit,
-            maxLineReadChars: trialConfig.maxLineReadChars,
-            localRelocRadius: trialConfig.localRelocRadius,
-          })
-        : (trialConfig.toolTolerance
-            ? rawTools.map((t) => (TOLERANT_TOOL_NAMES.includes(t.name) ? withTolerance(t, sandbox.cwd, sandbox.fs) : t))
-            : rawTools);
+      const baseTools = (trialConfig.toolTolerance
+        ? rawTools.map((t) => (TOLERANT_TOOL_NAMES.includes(t.name) ? withTolerance(t, sandbox.cwd, sandbox.fs) : t))
+        : rawTools
+      ).map((t) => withResultBudget(t, {
+        budgetTokens: trialConfig.resultTokenBudget,
+        vocabPath: trialConfig.vocabPath,
+      }));
       let currentStepInstruction = "";
       const webCtrl = !options.webTools && options.enableWebTools
         ? createWebToolsController(process.env, {
@@ -1567,8 +1556,8 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
           const msgs = ctx.context.messages as readonly Message[];
           const { name, arguments: args } = ctx.toolCall;
           const reason = (worklistMode ? repeatedWorklistSpin(msgs, name) : undefined)
-            ?? (identicalCallLimit ? repeatedIdenticalCall(msgs, name, args, identicalCallLimit, lineTracker ? { isFileUnseen: (p) => !lineTracker.hasTrackedFile(p) } : undefined) : undefined)
-            ?? (targetFailureLimit ? repeatedTargetFailure(msgs, name, args, targetFailureLimit, effectiveEditMode) : undefined);
+            ?? (identicalCallLimit ? repeatedIdenticalCall(msgs, name, args, identicalCallLimit) : undefined)
+            ?? (targetFailureLimit ? repeatedTargetFailure(msgs, name, args, targetFailureLimit) : undefined);
           if (reason) return { block: true, reason };
           if (worklistState && !isWorklistTool(name)) worklistState.recordWorkspaceTool();
           return prevBefore?.(ctx, sig);
@@ -1589,9 +1578,6 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
         const preparedRequest = trialConfig.backend === "lightning"
           ? (await budgetRwkvRequest(request, trialConfig, stepBudgetController.signal)).request
           : request;
-        if (Array.isArray(preparedRequest.messages)) {
-          lineTracker?.syncWithActiveMessages(preparedRequest.messages as Record<string, any>[]);
-        }
         turnRequests++;
         requests++;
         return preparedRequest;
@@ -1825,7 +1811,6 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
         sessionId: lease.sessionId,
         model: trialConfig.modelId,
         ...(trialConfig.toolFormat === "xml" || trialConfig.toolFormat === "json" ? { promptVersion: promptVersion(trialConfig.toolFormat) } : {}),
-        editMode: effectiveEditMode,
         historyMode: effectiveHistoryMode,
         thinkingLevel,
         status,

@@ -61,8 +61,6 @@
 !/scripts/setup-pi-source.mjs
 !/scripts/smoke-harness.mjs
 !/scripts/tokenize-native.cpp
-!/src/anneal-cli.ts
-!/src/anneal-data.ts
 !/src/cli.ts
 !/src/collab-extension.ts
 !/src/collab-trace.ts
@@ -80,7 +78,6 @@
 !/src/harness-cli.ts
 !/src/harness.ts
 !/src/lightning.ts
-!/src/line-edit.ts
 !/src/local-tokenizer.ts
 !/src/login.ts
 !/src/loop-guard.ts
@@ -95,6 +92,7 @@
 !/src/prompt.ts
 !/src/provenance.ts
 !/src/provider.ts
+!/src/result-budget.ts
 !/src/rwkv-inspector.ts
 !/src/rwkv-subagent-command.ts
 !/src/sandbox.ts
@@ -133,7 +131,6 @@
 !/test/helpers/mock-server.mjs
 !/test/integration.test.mjs
 !/test/lightning.test.mjs
-!/test/line-edit.test.mjs
 !/test/loop-guard.test.mjs
 !/test/online-rl.test.mjs
 !/test/orchestrator-extension.test.mjs

@@ -225,7 +225,7 @@ export function withRwkvTransport(
         const failure = repeatedToolFailure(context.messages, repeatFailureLimit);
         // Throw inside pi-ai's stream error handling, before sending another request.
         if (failure) throw new Error(failure);
-        const thinkingHistory = effectiveConfig?.thinkingHistory ?? "strip-all";
+        const thinkingHistory = effectiveConfig?.thinkingHistory ?? "full";
         const sanitized = object(payload) ? sanitizeRwkvPayload(payload, thinkingHistory) : payload;
         const nextPayload = object(sanitized) && effectiveConfig
           ? foldHistoryRequest(sanitized, effectiveConfig)

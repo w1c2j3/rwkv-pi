@@ -25,7 +25,9 @@ test("rejects incorrect API URLs without echoing embedded credentials", () => {
 
 test("parses and validates RWKV sampling overrides and sticky session ID", () => {
   const base = readConfig({});
-  assert.equal(base.historyMode, "epoch");
+  assert.equal(base.historyMode, "full");
+  assert.equal(base.thinkingHistory, "full");
+  assert.equal(base.resultTokenBudget, 3000);
   assert.equal(base.epochBudgetTokens, 12000);
   assert.equal(base.sampling, undefined);
   assert.equal(base.sessionId, undefined);

@@ -103,7 +103,6 @@ export function buildDataset(runs: RunRecord[], includeSmoke = false, approvedQu
           runId: run.runId, step: index, role: run.role, model: run.model, provenance: run.provenance,
           isolation: run.isolation, responseAdapter: run.responseAdapter ?? "none", ...(run.inference ? { inference: run.inference } : {}),
           ...(run.generation ? { generation: run.generation } : {}),
-          ...(run.editMode ? { editMode: run.editMode } : {}),
           ...(run.historyMode ? { historyMode: run.historyMode } : {}),
           ...(step.response.diagnostics?.some(diagnostic => diagnostic.type === "rwkv_pi_tool_adapter")
             ? { adaptation: step.response.diagnostics.filter(diagnostic => diagnostic.type === "rwkv_pi_tool_adapter") } : {}),

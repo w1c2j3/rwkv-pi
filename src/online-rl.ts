@@ -17,8 +17,8 @@ import {
   createWriteToolDefinition,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { createLineModeTools, DEFAULT_LINE_READ_LIMIT, LineViewTracker, MAX_LINE_READ_LIMIT } from "./line-edit.js";
 import { repeatedIdenticalCall, repeatedTargetFailure } from "./loop-guard.js";
+import { withResultBudget } from "./result-budget.js";
 import { materializeEnvironment } from "./environment.js";
 import { renderPrompt, STOP_TEXTS } from "./prompt.js";
 import { WorkspaceSandbox } from "./sandbox.js";
@@ -89,8 +89,6 @@ export interface OnlineRlOptions {
   maxResampleAttempts: number;
   /** Isolation mode for tool execution and checks. */
   sandbox: "bubblewrap" | "none";
-  /** Edit mode (`line` = Anchored Batch Line-Edit v2; `text` = legacy). */
-  editMode: "line" | "text";
   /** Maximum characters kept per tool observation before middle-elision. */
   maxToolResultChars: number;
   /** Per-tool execution timeout in ms. */
@@ -228,7 +226,7 @@ export function loadTaskEntries(path: string): LoadedTaskEntry[] {
  * Builds the exact pi coding-agent system prompt aligned with Stage-2 Anchored Batch Line-Edit v2
  * (matching `datasets/stage2-anneal-v4-anchored-line-9k6-20261123`).
  */
-export function buildRlSystemPrompt(tools: readonly ToolDefinition[], cwd: string, editMode: "line" | "text", extra?: string): string {
+export function buildRlSystemPrompt(tools: readonly ToolDefinition[], cwd: string, extra?: string): string {
   const toolLines = tools.map((t) => {
     const snippet = typeof (t as { promptSnippet?: unknown }).promptSnippet === "string"
       ? (t as { promptSnippet: string }).promptSnippet.trim()
@@ -236,23 +234,13 @@ export function buildRlSystemPrompt(tools: readonly ToolDefinition[], cwd: strin
     const firstLine = snippet || (t.description ?? "").split("\n")[0]?.trim() || t.name;
     return `- ${t.name}: ${firstLine}`;
   });
-  const rules = editMode === "line"
-    ? [
-        `- Use read to inspect files with 1-based line numbers (default ${DEFAULT_LINE_READ_LIMIT} lines, max ${MAX_LINE_READ_LIMIT}) before calling edit.`,
-        "- Use write only for new files or complete rewrites.",
-        "- Always read the target lines with read first; batch multiple non-overlapping edits to the same file into one edits[] call against the original pre-edit line numbers.",
-        "- Include start_text (the exact original line at start_line without line-number prefix) for each edit, and write new_text without line-number prefixes.",
-        "- Be concise in your responses",
-        "- Show file paths clearly when working with files",
-        "- Match the language of your final answer to the user's request.",
-      ]
-    : [
-        "- Use read to examine files before editing.",
-        "- Use write only for new files or complete rewrites.",
-        "- Be concise in your responses",
-        "- Show file paths clearly when working with files",
-        "- Match the language of your final answer to the user's request.",
-      ];
+  const rules = [
+    "- Use read to examine files before editing.",
+    "- Use write only for new files or complete rewrites.",
+    "- Be concise in your responses",
+    "- Show file paths clearly when working with files",
+    "- Match the language of your final answer to the user's request.",
+  ];
   const parts = [
     "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.",
     `<tools>\n${toolLines.join("\n")}\n\nAdditional tools may be available.\n</tools>`,
@@ -579,13 +567,12 @@ async function createRolloutEnv(
     }
     const rawTools = sandbox?.tools(piTools) ?? hostTools(cwd, piTools);
     const wsFs = sandbox?.fs ?? hostFs;
-    const lineTracker = options.editMode === "line" ? new LineViewTracker() : undefined;
-    const customTools = options.editMode === "line"
-      ? createLineModeTools(rawTools, agentCwd, wsFs, { tolerance: true, tracker: lineTracker })
-      : rawTools.map((t) => (TOLERANT_TOOL_NAMES.includes(t.name) ? withTolerance(t, agentCwd, wsFs) : t));
+    const customTools = rawTools
+      .map((t) => (TOLERANT_TOOL_NAMES.includes(t.name) ? withTolerance(t, agentCwd, wsFs) : t))
+      .map((t) => withResultBudget(t));
     const toolsByName = new Map(customTools.map((t) => [t.name, t]));
     const openaiTools = toOpenAiTools(customTools);
-    const systemText = buildRlSystemPrompt(customTools, promptCwd, options.editMode, options.appendSystemPrompt);
+    const systemText = buildRlSystemPrompt(customTools, promptCwd, options.appendSystemPrompt);
     const initialPromptText = renderPrompt(
       [
         { role: "system", content: systemText },
@@ -709,7 +696,7 @@ async function executeParsedCall(
     ? repeatedIdenticalCall(env.guardMessages, call.name, parsedArgs, options.identicalCallLimit)
     : undefined)
     ?? (options.targetFailureLimit > 0
-      ? repeatedTargetFailure(env.guardMessages, call.name, parsedArgs, options.targetFailureLimit, options.editMode)
+      ? repeatedTargetFailure(env.guardMessages, call.name, parsedArgs, options.targetFailureLimit)
       : undefined);
   if (guardReason) {
     return { text: guardReason, isError: true, loopBlocked: true };

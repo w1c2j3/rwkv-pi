@@ -175,18 +175,14 @@ export async function runDaggerTask(input, options) {
     distHarness,
     {parseToolList},
     {hostFs, TOLERANT_TOOL_NAMES, withTolerance},
-    {createLineModeTools, LineViewTracker},
     {foldEpochRequest},
     {foldWorklistRequest},
-  ] = await Promise.all(['tasks', 'provenance', 'sandbox', 'harness', 'tools', 'tolerant-tools', 'line-edit', 'epoch', 'worklist'].map(load));
+  ] = await Promise.all(['tasks', 'provenance', 'sandbox', 'harness', 'tools', 'tolerant-tools', 'epoch', 'worklist'].map(load));
   const {withAnswerEvidence} = existsSync(answerEvidencePath)
     ? await import(pathToFileURL(answerEvidencePath).href)
     : {withAnswerEvidence: async (_t, _c, _r, fn) => fn()};
-  const effectiveEditMode = options.editMode ?? options.provider.rwkvPiEditMode ?? 'line';
-  const lineTracker = effectiveEditMode === 'line' ? new LineViewTracker() : undefined;
-  const wrapWorkspaceTools = (tools, dir, fsImpl) => effectiveEditMode === 'line'
-    ? createLineModeTools(tools, dir, fsImpl, {tolerance: true, tracker: lineTracker})
-    : tools.map(t => (TOLERANT_TOOL_NAMES.includes(t.name) ? withTolerance(t, dir, fsImpl) : t));
+  const wrapWorkspaceTools = (tools, dir, fsImpl) =>
+    tools.map(t => (TOLERANT_TOOL_NAMES.includes(t.name) ? withTolerance(t, dir, fsImpl) : t));
 
   const task = parseTask(input);
   const {runTask} = task.answerEvidence && existsSync(teacherHarnessPath)
@@ -232,7 +228,6 @@ export async function runDaggerTask(input, options) {
         sandbox: options.sandbox ?? 'bubblewrap',
         ...(studentSpillDir ? {spillHostDir: studentSpillDir} : {}),
         thinkingLevel: 'high',
-        editMode: effectiveEditMode,
         historyMode: effectiveHistoryMode,
         epoch: effectiveEpochConfig,
         ...(studentWebTools?.length ? {webTools: studentWebTools} : {}),
@@ -323,7 +318,6 @@ export async function runDaggerTask(input, options) {
       isolation: sandbox?.kind ?? 'none',
       workspacePath: agentCwd,
       responseAdapter: 'none',
-      editMode: effectiveEditMode,
       historyMode: effectiveHistoryMode,
       startedAt: new Date().toISOString(),
       finishedAt: '',
@@ -397,13 +391,6 @@ export async function runDaggerTask(input, options) {
     };
     rawTools = wrapWorkspaceTools(piTools.map(n => factories[n](cwd)), cwd, hostFs);
   }
-  if (lineTracker) {
-    const readText = async absPath => {
-      if (sandbox) return (await sandbox.fs.readFile(absPath)).toString('utf8');
-      return (await hostFs.readFile(absPath)).toString('utf8');
-    };
-    await lineTracker.seedFromMessages(messages, agentCwd, readText);
-  }
   const orderedPiTools = piTools.length ? parseToolList(piTools) : [];
   const sessionToolNames = [...orderedPiTools, ...extraWebTools.map(t => t.name)];
   const customTools = [...rawTools, ...extraWebTools];
@@ -443,9 +430,6 @@ export async function runDaggerTask(input, options) {
     if (!options.provider.rwkvPiTransportFolded) {
       if (effectiveHistoryMode === 'epoch') cleanReq = foldEpochRequest(cleanReq, effectiveEpochConfig).request;
       else if (effectiveHistoryMode === 'worklist') cleanReq = foldWorklistRequest(cleanReq).request;
-    }
-    if (Array.isArray(cleanReq.messages)) {
-      lineTracker?.syncWithActiveMessages(cleanReq.messages);
     }
     cleanReq = structuredClone({...cleanReq, tools: cleanReq.tools ?? []});
     record.steps.push({request: cleanReq, supervised: true, actor: 'teacher'});

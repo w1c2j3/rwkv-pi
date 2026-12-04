@@ -9,8 +9,16 @@ export function formatForPromptVersion(version: string): ToolFormat {
   throw new Error(`Unknown prompt version: ${version}`);
 }
 // Preserve the base model's turn boundaries, including tool-result handoff.
-export const STOP_TEXTS = ["<EOD>", "✿", "\nUser:", "\n### User"];
+export const STOP_TEXTS = ["<EOD>", "✿", "\nUser:", "\n### User", "\nSystem:", "\nTool:"];
 type Message = Record<string, any>;
+
+const BLANK_LINES_RE = /\n(?:[ \t\u3000]*\n)+/g;
+const TRAILING_SPACE_RE = /[ \t\u3000]+\n/g;
+
+/** RWKV-7 G1 turn blocks are separated strictly by `\n\n`; collapse internal blank lines so content never mimics a turn boundary. */
+export function collapseBlock(value: string): string {
+  return value.replace(/\r\n?/g, "\n").replace(BLANK_LINES_RE, "\n").replace(TRAILING_SPACE_RE, "\n").trim();
+}
 
 function text(content: unknown): string {
   if (content == null) return "";
@@ -21,7 +29,7 @@ function text(content: unknown): string {
 
 export function renderPrompt(messages: Message[], tools: unknown[] = [], thinking = false, generation = true, format: ToolFormat = "xml"): string {
   if (!messages.length) throw new Error("Empty conversation.");
-  const system = messages.filter(m => m.role === "system").map(m => text(m.content).trim()).join("\n\n");
+  const system = collapseBlock(messages.filter(m => m.role === "system").map(m => text(m.content).trim()).filter(Boolean).join("\n"));
   let output = "";
   if (system || tools.length) {
     output += `System: ${system}`;
@@ -32,14 +40,15 @@ export function renderPrompt(messages: Message[], tools: unknown[] = [], thinkin
   }
   for (const m of messages) {
     if (m.role === "system") continue;
-    if (m.role === "user") output += `User: ${text(m.content).trim()}\n\n`;
+    if (m.role === "user") output += `User: ${collapseBlock(text(m.content))}\n\n`;
     else if (m.role === "tool") output += format === "json"
       ? `User: ${JSON.stringify({ role: "tool", tool_call_id: m.tool_call_id, content: text(m.content) })}\n\n`
-      : `User: <tool_response>\n${text(m.content)}\n</tool_response>\n\n`;
+      : `User: <tool_response>\n${collapseBlock(text(m.content))}\n</tool_response>\n\n`;
     else if (m.role === "assistant") {
-      const reasoning = text(m.reasoning_content ?? m.reasoning);
-      if (/<\/?think>/.test(reasoning)) throw new Error("Ambiguous reasoning delimiters.");
-      const parts = [text(m.content).trim()].filter(Boolean);
+      const rawReasoning = text(m.reasoning_content ?? m.reasoning);
+      if (/<\/?think>/.test(rawReasoning)) throw new Error("Ambiguous reasoning delimiters.");
+      const reasoning = collapseBlock(rawReasoning);
+      const parts = [collapseBlock(text(m.content))].filter(Boolean);
       const jsonCalls: { type: "toolCall"; id: string; name: string; arguments: unknown }[] = [];
       for (const call of m.tool_calls ?? []) {
         const f = call.function ?? call;

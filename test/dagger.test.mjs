@@ -161,7 +161,7 @@ test("DAgger mode: skips teacher when RWKV student passes, and climbs out seamle
       if (idx === 2) return { deltas: [{ reasoning_content: "Read calc.py." }, toolCall("read", { path: "calc.py" }, "ls1")], finish: "tool_calls" };
       if (idx === 3) {
         return {
-          deltas: [{ reasoning_content: "Try broken syntax." }, toolCall("edit", { path: "calc.py", edits: [{ start_line: 2, end_line: 2, start_text: "    return a - b", new_text: "    return (" }] }, "ls2")],
+          deltas: [{ reasoning_content: "Try broken syntax." }, toolCall("edit", { path: "calc.py", edits: [{ oldText: "    return a - b", newText: "    return (" }] }, "ls2")],
           finish: "tool_calls",
         };
       }
@@ -171,8 +171,8 @@ test("DAgger mode: skips teacher when RWKV student passes, and climbs out seamle
       if (idx === 1) {
         return {
           deltas: [
-            { reasoning_content: "刚才第 2 行括号未闭合导致语法报错，重新按第 2 行锚点 return a - b 写入 return a + b。" },
-            toolCall("edit", { path: "calc.py", edits: [{ start_line: 2, end_line: 2, start_text: "    return a - b", new_text: "    return a + b" }] }, "lt1"),
+            { reasoning_content: "刚才括号未闭合导致语法报错，重新把 return a - b 改为 return a + b。" },
+            toolCall("edit", { path: "calc.py", edits: [{ oldText: "    return a - b", newText: "    return a + b" }] }, "lt1"),
           ],
           finish: "tool_calls",
         };
@@ -206,12 +206,11 @@ test("DAgger mode: skips teacher when RWKV student passes, and climbs out seamle
       });
       assert.equal(rLine.kind, "dagger_recovery");
       assert.equal(rLine.record.status, "passed", rLine.record.error);
-      assert.equal(rLine.record.editMode, "line");
       const lineDs = buildDataset([rLine.record]);
       assert.equal(lineDs.samples.length, 3);
       const lineSpans = packTrajectory(lineDs.samples, "xml");
       const lineTrained = lineSpans.flatMap((sp) => sp.segments.filter((s) => s.train).map((s) => s.text)).join("");
-      assert.match(lineTrained, /"start_line":2,"end_line":2,"start_text":"    return a - b","new_text":"    return a \+ b"/);
+      assert.match(lineTrained, /"oldText":"    return a - b","newText":"    return a \+ b"/);
     } finally {
       await lineStudentFail.close();
       await lineTeacher.close();

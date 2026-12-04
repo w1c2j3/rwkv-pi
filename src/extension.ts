@@ -7,9 +7,9 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { Message } from "@earendil-works/pi-ai";
 import { readConfig } from "./config.js";
-import { createLineModeTools, LineViewTracker } from "./line-edit.js";
 import { repeatedIdenticalCall, repeatedTargetFailure, repeatedWorklistSpin } from "./loop-guard.js";
 import { createRwkvProvider } from "./provider.js";
+import { withResultBudget } from "./result-budget.js";
 import { WORKSPACE_MOUNT, WorkspaceSandbox } from "./sandbox.js";
 import { hostFs, withTolerance } from "./tolerant-tools.js";
 import { PI_TOOL_NAMES } from "./tools.js";
@@ -41,7 +41,6 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
   const config = readConfig();
   const worklistMode = config.historyMode === "worklist";
   const worklistState = worklistMode ? new PiWorklistState() : undefined;
-  const lineTracker = config.editMode === "line" ? new LineViewTracker() : undefined;
   const sandboxMode = process.env.RWKV_SANDBOX?.trim().toLowerCase();
   const useBwrap = sandboxMode === "bwrap" || sandboxMode === "bubblewrap";
   const hostCwd = process.cwd();
@@ -82,28 +81,26 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
           break;
         }
       }
-      lineTracker?.syncWithActiveMessages(msgs);
       inspector.recordPayloadMessages(msgs);
     },
   }));
+
+  const budgetOpts = {
+    budgetTokens: config.resultTokenBudget,
+    vocabPath: config.vocabPath,
+    spillHostDir,
+    spillDisplayDir: spillHostDir ? "/tmp/dsh-spill" : undefined,
+  };
 
   if (sandbox) {
     const selectedPi = PI_TOOL_NAMES.filter(
       (name) => name === "read" || name === "write" || name === "edit" || name === "bash" || selectsTool(name),
     );
     const rawTools = sandbox.tools(selectedPi);
-    const wrapped = config.editMode === "line"
-      ? createLineModeTools(rawTools, sandbox.cwd, sandbox.fs, {
-          tolerance: config.toolTolerance,
-          tracker: lineTracker,
-          lineReadLimit: config.lineReadLimit,
-          maxLineReadLimit: config.maxLineReadLimit,
-          maxLineReadChars: config.maxLineReadChars,
-          localRelocRadius: config.localRelocRadius,
-        })
-      : config.toolTolerance
-        ? rawTools.map((def) => withTolerance(def, sandbox.cwd, sandbox.fs))
-        : rawTools;
+    const wrapped = (config.toolTolerance
+      ? rawTools.map((def) => withTolerance(def, sandbox.cwd, sandbox.fs))
+      : rawTools
+    ).map((def) => withResultBudget(def, budgetOpts));
     const mapHostPath = (p: unknown) => {
       if (typeof p !== "string") return p;
       if (p === hostCwd) return sandbox.cwd;
@@ -142,9 +139,9 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
           return (bashDef as any).execute(callId, { ...args, command: cmd }, signal, onUpdate, ctx);
         },
       } : bashDef;
-      pi.registerTool(wrappedBash as never);
+      pi.registerTool(withResultBudget(wrappedBash as any, budgetOpts) as never);
     }
-    // Same recall-tolerant or anchored line-coordinate execution as the harness. ls is registered only when
+    // Same recall-tolerant execution as the harness. ls is registered only when
     // selected so 4-tool sessions never gain an extra tool in the prompt.
     const definitions = [
       createReadToolDefinition(hostCwd),
@@ -152,21 +149,9 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
       createWriteToolDefinition(hostCwd),
       ...(selectsTool("ls") ? [createLsToolDefinition(hostCwd)] : []),
     ];
-    if (config.editMode === "line") {
-      for (const definition of createLineModeTools(definitions, hostCwd, hostFs, {
-        tolerance: config.toolTolerance,
-        tracker: lineTracker,
-        lineReadLimit: config.lineReadLimit,
-        maxLineReadLimit: config.maxLineReadLimit,
-        maxLineReadChars: config.maxLineReadChars,
-        localRelocRadius: config.localRelocRadius,
-      })) {
-        pi.registerTool(definition as never);
-      }
-    } else if (config.toolTolerance) {
-      for (const definition of definitions) {
-        pi.registerTool(withTolerance(definition, hostCwd, hostFs) as never);
-      }
+    for (const definition of definitions) {
+      const tol = config.toolTolerance ? withTolerance(definition, hostCwd, hostFs) : definition;
+      pi.registerTool(withResultBudget(tol, budgetOpts) as never);
     }
   }
   const wantSearch = selectsTool("web_search");
@@ -211,7 +196,6 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
   pi.on("session_start", (ev: any) => {
     if (ev?.reason && ev.reason !== "startup") {
       latestUserQuestion = "";
-      lineTracker?.clear();
       webCtrl?.resetTurn("");
     }
   });
@@ -238,10 +222,8 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
       const name = own?.name ?? event.toolName;
       const args = normalizeGuardArgs(own?.arguments ?? (event as any).input);
       const reason = (worklistMode ? repeatedWorklistSpin(messages, name) : undefined)
-        ?? (config.identicalCallLimit > 0
-          ? repeatedIdenticalCall(messages, name, args, config.identicalCallLimit, lineTracker ? { isFileUnseen: (p) => !lineTracker.hasTrackedFile(p) } : undefined)
-          : undefined)
-        ?? (config.targetFailureLimit > 0 ? repeatedTargetFailure(messages, name, args, config.targetFailureLimit, config.editMode) : undefined);
+        ?? (config.identicalCallLimit > 0 ? repeatedIdenticalCall(messages, name, args, config.identicalCallLimit) : undefined)
+        ?? (config.targetFailureLimit > 0 ? repeatedTargetFailure(messages, name, args, config.targetFailureLimit) : undefined);
       if (reason) {
         const actor = ctx.model?.provider && ctx.model.provider !== "rwkv" ? ctx.model.provider : "rwkv";
         inspector.recordBlockedTool(event.toolCallId, name, args, reason, actor);

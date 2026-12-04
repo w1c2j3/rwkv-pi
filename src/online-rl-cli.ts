@@ -58,7 +58,6 @@ Options:
   --kl-clip F                 Clip per-token log-ratio (default: 10.0)
   --max-resample N            Dynamic sampling retries per zero-variance group (default: 3)
   --sandbox bubblewrap|none   Workspace isolation mode (default: bubblewrap)
-  --edit-mode line|text       Tool edit protocol (default: line)
   --max-result-chars N        Max chars per tool output before elision (default: 6000)
   --tool-timeout-ms N         Per-tool timeout ms (default: 60000)
   --min-gen-headroom N        Min free context tokens required to continue (default: 512)
@@ -103,7 +102,6 @@ try {
       "kl-clip": { type: "string", default: "10.0" },
       "max-resample": { type: "string", default: "3" },
       sandbox: { type: "string", default: "bubblewrap" },
-      "edit-mode": { type: "string", default: "line" },
       "max-result-chars": { type: "string", default: "6000" },
       "tool-timeout-ms": { type: "string", default: "60000" },
       "min-gen-headroom": { type: "string", default: "512" },
@@ -128,8 +126,6 @@ try {
     if (lrSchedule !== "cosine" && lrSchedule !== "constant") throw new Error("--lr-schedule must be cosine or constant.");
     const sandbox = values.sandbox;
     if (sandbox !== "bubblewrap" && sandbox !== "none") throw new Error("--sandbox must be bubblewrap or none.");
-    const editMode = values["edit-mode"];
-    if (editMode !== "line" && editMode !== "text") throw new Error("--edit-mode must be line or text.");
 
     const dpWorldSize = intOpt(values["dp-world-size"], 1, "dp-world-size", 1);
     const urls = resolveClusterUrls(values.urls, values.url, dpWorldSize);
@@ -162,7 +158,6 @@ try {
       klClip: posFloat(values["kl-clip"], 10.0, "kl-clip"),
       maxResampleAttempts: intOpt(values["max-resample"], 3, "max-resample", 0),
       sandbox,
-      editMode,
       maxToolResultChars: intOpt(values["max-result-chars"], 6000, "max-result-chars", 1),
       toolTimeoutMs: intOpt(values["tool-timeout-ms"], 60000, "tool-timeout-ms", 1),
       minGenHeadroom: intOpt(values["min-gen-headroom"], 512, "min-gen-headroom", 0),

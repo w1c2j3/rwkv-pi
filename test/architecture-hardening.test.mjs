@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createModels } from "@earendil-works/pi-ai";
 import { readConfig } from "../dist/config.js";
 import { buildDataset } from "../dist/dataset.js";
@@ -20,9 +23,10 @@ import { packTrajectory } from "../pipeline/trajectory-packing.mjs";
 
 const readTool = [{ type: "function", function: { name: "read", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } }];
 
-test("RWKV_THINKING_HISTORY defaults to strip-all on Lightning and supports keep-last-1 and full", () => {
-  assert.equal(readConfig({}).thinkingHistory, "strip-all");
+test("RWKV_THINKING_HISTORY defaults to full and supports strip-all and keep-last-1", () => {
+  assert.equal(readConfig({}).thinkingHistory, "full");
   assert.equal(readConfig({ RWKV_BACKEND: "openai" }).thinkingHistory, "full");
+  assert.equal(readConfig({ RWKV_THINKING_HISTORY: "strip-all" }).thinkingHistory, "strip-all");
   assert.equal(readConfig({ RWKV_THINKING_HISTORY: "keep-last-1" }).thinkingHistory, "keep-last-1");
   assert.throws(() => readConfig({ RWKV_THINKING_HISTORY: "invalid" }), /RWKV_THINKING_HISTORY/);
 
@@ -307,4 +311,45 @@ test("packTrajectory respects thinkingLevel=off and rejects non-monotonic steps;
   assert.equal(res.samples.length, 0);
   assert.equal(res.rejected.length, 1);
   assert.match(res.rejected[0].reason, /Embedded <EOD>/);
+});
+
+test("result-budget bounds read and bash outputs cleanly; prompt collapses internal blank lines; guard ignores normal RWKV_ text", async () => {
+  const { capReadOutput, boundToolOutput, withResultBudget } = await import("../dist/result-budget.js");
+  const { renderPrompt } = await import("../dist/prompt.js");
+  const { isToolErrorObservation } = await import("../dist/loop-guard.js");
+
+  assert.equal(isToolErrorObservation("RWKV_PI_TOOL_ROUNDTRIP_OK"), false);
+  assert.equal(isToolErrorObservation("RWKV_TARGET_GUARD edit failed"), true);
+
+  const rendered = renderPrompt([
+    { role: "system", content: "Para 1.\n\nPara 2." },
+    { role: "user", content: "Line A\n\nLine B" },
+    { role: "assistant", reasoning_content: "Think 1\n\nThink 2", content: "Ans 1\n\nAns 2" },
+  ], [], true);
+  assert.ok(!rendered.includes("Para 1.\n\nPara 2."));
+  assert.ok(!rendered.includes("Line A\n\nLine B"));
+  assert.ok(!rendered.includes("Think 1\n\nThink 2"));
+  assert.ok(!rendered.includes("Ans 1\n\nAns 2"));
+
+  const longFile = Array.from({ length: 400 }, (_, i) => `line_${i + 1}: const value = ${i * 17};`).join("\n");
+  const capped = capReadOutput(longFile, 300, 10);
+  assert.ok(capped && capped.includes("Showing lines 10-") && capped.includes("offset="));
+
+  const spillDir = await mkdtemp(join(tmpdir(), "rwkv-budget-test-"));
+  try {
+    const bashDef = {
+      name: "bash",
+      label: "bash",
+      description: "run bash",
+      parameters: {},
+      execute: async () => ({ content: [{ type: "text", text: longFile }] }),
+    };
+    const wrapped = withResultBudget(bashDef, { budgetTokens: 300, spillHostDir: spillDir, spillDisplayDir: "/tmp/dsh-spill" });
+    const out = await wrapped.execute("c1", { command: "cat big.txt" });
+    const txt = out.content[0].text;
+    assert.match(txt, /Full output saved at: \/tmp\/dsh-spill\/bash-\d+\.txt/);
+    assert.ok(boundToolOutput("short text", 300) === "short text");
+  } finally {
+    await rm(spillDir, { recursive: true, force: true });
+  }
 });

@@ -366,11 +366,11 @@ test("runHarborBenchmark executes concurrent multi-step trials, enforces anti-le
   assert.equal(summary1.totals.meanReward, 1);
   assert.ok(seenHeaders.every((h) => typeof h === "string" && h.startsWith("harbor-")));
   assert.deepEqual(seenSampling[0], {
-    temperature: 0.5,
-    top_p: 0.7,
+    temperature: 0.3,
+    top_p: 0.5,
     top_k: 65536,
-    alpha_presence: 0.8,
-    alpha_frequency: 0.2,
+    alpha_presence: 0.5,
+    alpha_frequency: 0.1,
   });
 
   // Second run with resume=true: task-a (completed) must be skipped, task-b (infra_error) must be retried and pass!

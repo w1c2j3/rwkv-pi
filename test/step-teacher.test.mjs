@@ -80,6 +80,7 @@ test('real pi codec preserves system/tools, Chinese reasoning and tool-result co
   // Verify epochHardSlackTokens, worklist env forwarding, and whitespace STEP_CONTEXT_WINDOW.
   const stepCfg = readStepConfig({
     STEP_API_KEY: 'k', STEP_MODEL: 'step-5-preview', STEP_CONTEXT_WINDOW: '   ',
+    STEP_HISTORY_MODE: 'epoch',
     STEP_EPOCH_BUDGET_TOKENS: '10000', STEP_EPOCH_HARD_SLACK_TOKENS: '500',
   });
   assert.equal(stepCfg.contextWindow, 1000000);

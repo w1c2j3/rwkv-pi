@@ -745,7 +745,7 @@ class InspectorHeaderComponent implements Component {
         ? `epoch(${Math.round(cfg.epochBudgetTokens / 100) / 10}k${this.store.payload?.foldedLedger ? "·折" : ""})`
         : cfg.historyMode;
     const line1 = truncateToWidth(
-      ` ${t.bold(t.fg("accent", "◆ RWKV"))} ${statusDot} ${t.fg("text", this.store.activeModelLabel)} ${t.fg("dim", `(${cfg.editMode}/${histTag}/${this.store.sandboxMode})`)}`,
+      ` ${t.bold(t.fg("accent", "◆ RWKV"))} ${statusDot} ${t.fg("text", this.store.activeModelLabel)} ${t.fg("dim", `(text/${histTag}/${this.store.sandboxMode})`)}`,
       w,
     );
 
@@ -862,7 +862,7 @@ class InspectorBodyComponent implements Component {
     out.push(truncateToWidth(` ${t.bold(t.fg("accent", "⚙ 运行参数与引擎配置"))}`, width));
     const kv: Array<[string, string]> = [
       ["model / backend", `${cfg.modelId} (${cfg.backend})`],
-      ["edit / format", `${cfg.editMode} / ${cfg.toolFormat} (tolerance=${cfg.toolTolerance ? "on" : "off"})`],
+      ["edit / format", `text / ${cfg.toolFormat} (tolerance=${cfg.toolTolerance ? "on" : "off"})`],
       ["history", cfg.historyMode === "epoch" ? `epoch (budget=${cfg.epochBudgetTokens}, keep=${cfg.epochKeepRecentPairs}, maxRes=${cfg.epochMaxResultTokens})` : cfg.historyMode],
       ["guards", `identical=${cfg.identicalCallLimit}, targetFail=${cfg.targetFailureLimit}, repeatFail=${cfg.repeatFailureLimit}`],
       ["sandbox / ctx", `${this.store.sandboxMode} / ctx=${fmtTok(cfg.contextWindow)} maxOut=${fmtTok(cfg.maxTokens)}`],

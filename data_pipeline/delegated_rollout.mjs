@@ -33,8 +33,8 @@ const SECURITY_AUDIT_WORKFLOW = '本次采用【多 Agent 并发安全审计模�
 
 export async function runDelegatedTask(input, options) {
   const load = name => import(pathToFileURL(join(options.runtime, 'dist', name + '.js')).href);
-  const [{parseTask,taskPath},{digest,runtimeProvenance},{WorkspaceSandbox},{SubagentManager},{SubagentPlan},{foldEpochRequest},{foldWorklistRequest},{createLineModeTools,LineViewTracker},{TOLERANT_TOOL_NAMES,withTolerance}]
-    = await Promise.all(['tasks','provenance','sandbox','subagents','subagent-plan','epoch','worklist','line-edit','tolerant-tools'].map(load));
+  const [{parseTask,taskPath},{digest,runtimeProvenance},{WorkspaceSandbox},{SubagentManager},{SubagentPlan},{foldEpochRequest},{foldWorklistRequest},{TOLERANT_TOOL_NAMES,withTolerance}]
+    = await Promise.all(['tasks','provenance','sandbox','subagents','subagent-plan','epoch','worklist','tolerant-tools'].map(load));
   const task=parseTask(input);
   const mode=options.mode??(task.domain==='security-audit-orchestration'?'security-audit':'delegation');
   const isSecurityAudit=mode==='security-audit';
@@ -48,7 +48,6 @@ export async function runDelegatedTask(input, options) {
   if(model.provider!==options.teacherIdentity?.provider||model.id!==options.teacherIdentity?.id)throw Error('Configured teacher identity mismatch');
   const followups=(options.followups??[]).map(f=>typeof f==='string'?f:f?.prompt);
   if(followups.some(f=>typeof f!=='string'||!f.trim()))throw Error('Invalid follow-up prompt');
-  const effectiveEditMode=options.editMode??options.provider.rwkvPiEditMode??'line';
   const effectiveHistoryMode=options.historyMode??options.provider.rwkvPiHistoryMode??'full';
   const effectiveEpochConfig=options.epoch??options.provider.rwkvPiEpochConfig;
   const effectiveWorklistConfig=options.worklist??options.provider.rwkvPiWorklistConfig;
@@ -57,7 +56,6 @@ export async function runDelegatedTask(input, options) {
   const {id:_id,split:_split,...definition}=task;
   const record={schemaVersion:1,runId,task,taskSha256:digest(definition),role:'teacher',
     model:{provider:model.provider,id:model.id},provenance:runtimeProvenance(),isolation:sandbox.kind,workspacePath:agentCwd,responseAdapter:'none',
-    editMode:effectiveEditMode,
     ...(options.historyMode!==undefined||effectiveHistoryMode==='epoch'||effectiveHistoryMode==='worklist'?{historyMode:effectiveHistoryMode}:{}),
     startedAt:new Date().toISOString(),finishedAt:'',budget:{maxRequests:options.maxRequests,timeoutMs:options.timeoutMs},
     generation:{contextWindow:model.contextWindow,maxTokens:model.maxTokens,thinkingLevel:options.thinkingLevel},
@@ -101,11 +99,8 @@ export async function runDelegatedTask(input, options) {
   const controlTools=delegationTools({manager,plan,verify,mode,recordEvent:e=>{
     record.delegationEvents.push(e);event({type:'delegation',...e});checkpoint();
   }});
-  const lineTracker=effectiveEditMode==='line'?new LineViewTracker():undefined;
   const baseSandboxTools=sandbox.tools(isSecurityAudit?['read','bash','grep','find','ls']:['read','write','edit','bash','grep','find','ls']);
-  const rawWorkspaceTools=effectiveEditMode==='line'&&!isSecurityAudit
-    ?createLineModeTools(baseSandboxTools,agentCwd,sandbox.fs,{tolerance:true,tracker:lineTracker})
-    :baseSandboxTools.map(t=>TOLERANT_TOOL_NAMES.includes(t.name)?withTolerance(t,agentCwd,sandbox.fs):t);
+  const rawWorkspaceTools=baseSandboxTools.map(t=>TOLERANT_TOOL_NAMES.includes(t.name)?withTolerance(t,agentCwd,sandbox.fs):t);
   let preDelegationReads=0;
   const workspaceTools=rawWorkspaceTools.map(t=>{
     return {...t,async execute(callId,args,signal,onUpdate,ctx){
@@ -149,7 +144,6 @@ export async function runDelegatedTask(input, options) {
       if(effectiveHistoryMode==='epoch')request=foldEpochRequest(request,effectiveEpochConfig).request;
       else if(effectiveHistoryMode==='worklist')request=foldWorklistRequest(request,effectiveWorklistConfig).request;
     }
-    if(Array.isArray(request.messages))lineTracker?.syncWithActiveMessages(request.messages);
     request=structuredClone(request);
     if(!Array.isArray(request.messages)||!Array.isArray(request.tools))throw Error('Native Pi request capture unavailable');
     record.steps.push({request});event({type:'request',index:record.steps.length-1,request});checkpoint();return request;

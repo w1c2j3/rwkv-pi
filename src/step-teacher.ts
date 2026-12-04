@@ -48,7 +48,6 @@ export function readStepConfig(env: NodeJS.ProcessEnv = process.env): StepConfig
     RWKV_API_KEY: env.STEP_API_KEY, RWKV_API_KEY_FILE: env.STEP_API_KEY_FILE?.trim(),
     RWKV_CONTEXT_WINDOW: env.STEP_CONTEXT_WINDOW?.trim() || (model === "step-5-preview" ? "1000000" : "256000"),
     RWKV_MAX_TOKENS: env.STEP_MAX_TOKENS?.trim() || "16384",
-    RWKV_EDIT_MODE: env.STEP_EDIT_MODE ?? env.RWKV_EDIT_MODE,
     RWKV_HISTORY_MODE: env.STEP_HISTORY_MODE ?? env.RWKV_HISTORY_MODE,
     RWKV_THINKING_HISTORY: env.STEP_THINKING_HISTORY ?? "full",
     RWKV_EPOCH_BUDGET_TOKENS: env.STEP_EPOCH_BUDGET_TOKENS ?? env.RWKV_EPOCH_BUDGET_TOKENS,
@@ -86,7 +85,6 @@ export function createStepProvider(config: StepConfig = readStepConfig()): Provi
     id: "stepfun", models: [model], baseUrl: config.baseUrl, api: withStepHistoryFolding(openAICompletionsApi(), config),
     auth: { apiKey: { name: "StepFun official API key", resolve: async () => ({ auth: { apiKey: config.apiKey } }) } },
   }), {
-    rwkvPiEditMode: config.editMode,
     rwkvPiHistoryMode: config.historyMode,
     rwkvPiTransportFolded: config.historyMode !== "full",
     ...(config.historyMode === "epoch" ? {

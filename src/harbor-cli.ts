@@ -29,7 +29,6 @@ try {
       limit: { type: "string" },
       tools: { type: "string", default: "read,write,edit,bash" },
       web: { type: "boolean", default: false },
-      "edit-mode": { type: "string" },
       "history-mode": { type: "string" },
       thinking: { type: "string", default: "high" },
       "max-requests": { type: "string", default: "48" },
@@ -55,11 +54,7 @@ try {
   } else {
     if (!values.tasks || !values.out) throw new Error("--tasks and --out are required.");
     if (values.thinking !== "high" && values.thinking !== "off") throw new Error("--thinking must be high or off.");
-    const editRaw = values["edit-mode"] ?? (process.env.RWKV_EDIT_MODE?.trim() || "line");
-    if (editRaw !== "line" && editRaw !== "text") {
-      throw new Error("--edit-mode must be line or text.");
-    }
-    const historyRaw = values["history-mode"] ?? (process.env.RWKV_HISTORY_MODE?.trim() || "epoch");
+    const historyRaw = values["history-mode"] ?? (process.env.RWKV_HISTORY_MODE?.trim() || "full");
     if (historyRaw !== "full" && historyRaw !== "epoch" && historyRaw !== "worklist" && historyRaw !== "working-set") {
       throw new Error("--history-mode must be full, epoch, worklist, or working-set.");
     }
@@ -100,7 +95,6 @@ try {
       limit,
       tools: parseToolList(values.tools),
       enableWebTools: values.web,
-      editMode: editRaw,
       historyMode: historyRaw,
       thinkingLevel: values.thinking,
       maxRequests,

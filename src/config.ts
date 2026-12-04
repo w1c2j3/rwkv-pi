@@ -31,12 +31,12 @@ export interface RwkvConfig {
   targetFailureLimit: number;
   /** Recall-tolerant read/edit/write/ls execution (src/tolerant-tools.ts); prompts are unchanged. */
   toolTolerance: boolean;
-  /** line (default, Anchored Batch Line-Edit v2): 1-based numbered `read` (<=150 lines) + atomic anchored `edit(path, edits:[{start_line, end_line, start_text, new_text}])`; text: substring `edit(path, edits:[{oldText, newText}])`. */
-  editMode: "line" | "text";
-  /** epoch (default): zero-tool-intrusion deterministic State Ledger folding at 12k; full: complete conversation history; worklist: Stateful Work List folding (`todo_plan` + `todo_update`); working-set: structure-aware indexed retrieval + sandwich working set. */
+  /** full (default): complete conversation history; epoch: zero-tool-intrusion deterministic State Ledger folding at 12k; worklist: Stateful Work List folding (`todo_plan` + `todo_update`); working-set: structure-aware indexed retrieval + sandwich working set. */
   historyMode: "full" | "epoch" | "worklist" | "working-set";
-  /** How prior assistant `<think>` blocks are replayed (`RWKV_THINKING_HISTORY`, default `strip-all`): `strip-all` clears completed `<think>` to `<think></think>` (zero CoT bloat + prefix-cache stability); `keep-last-1` keeps only the most recent turn's `<think>`; `full` replays all `<think>` in active window. */
+  /** How prior assistant `<think>` blocks are replayed (`RWKV_THINKING_HISTORY`, default `full`): `full` keeps past `<think>` in history; `keep-last-1` keeps only the most recent turn's `<think>`; `strip-all` clears completed `<think>` to `<think></think>`. */
   thinkingHistory: ThinkingHistoryMode;
+  /** Exact RWKV token budget per tool result before head/tail truncation + spill (`RWKV_RESULT_TOKEN_BUDGET`, default 3000; 0 disables). */
+  resultTokenBudget?: number;
   epochBudgetTokens: number;
   epochHardSlackTokens?: number;
   epochBackboneMaxTokens?: number;
@@ -50,10 +50,6 @@ export interface RwkvConfig {
   workingSetToolBudgetTokens?: number;
   workingSetDocChars?: number;
   workingSetExternalizeTokens?: number;
-  lineReadLimit?: number;
-  maxLineReadLimit?: number;
-  maxLineReadChars?: number;
-  localRelocRadius?: number;
   sampling?: RwkvSamplingConfig;
   /** Sticky session affinity header (`X-RWKV-Session-Id`) for RWKV_Lightning_CUDA_router prefix caching. */
   sessionId?: string;
@@ -166,12 +162,11 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
   if (targetFailureLimit === 1) throw new Error("RWKV_TARGET_FAILURE_LIMIT must be 0 (disabled) or an integer >= 2.");
   const toleranceRaw = env.RWKV_TOOL_TOLERANCE?.trim() || "1";
   if (!["0", "1"].includes(toleranceRaw)) throw new Error("RWKV_TOOL_TOLERANCE must be 0 or 1.");
-  const editMode = env.RWKV_EDIT_MODE?.trim() || "line";
-  if (!["line", "text"].includes(editMode)) throw new Error("RWKV_EDIT_MODE must be line or text.");
-  const historyMode = env.RWKV_HISTORY_MODE?.trim() || "epoch";
+  const historyMode = env.RWKV_HISTORY_MODE?.trim() || "full";
   if (!["full", "epoch", "worklist", "working-set"].includes(historyMode)) throw new Error("RWKV_HISTORY_MODE must be full, epoch, worklist, or working-set.");
-  const thinkingHistory = env.RWKV_THINKING_HISTORY?.trim() || (backend === "lightning" ? "strip-all" : "full");
+  const thinkingHistory = env.RWKV_THINKING_HISTORY?.trim() || "full";
   if (!["strip-all", "keep-last-1", "full"].includes(thinkingHistory)) throw new Error("RWKV_THINKING_HISTORY must be strip-all, keep-last-1, or full.");
+  const resultTokenBudget = envInteger(env, "RWKV_RESULT_TOKEN_BUDGET", 3000, 0);
   const epochBudgetTokens = positiveInteger("RWKV_EPOCH_BUDGET_TOKENS", 12000);
   const epochHardSlackTokens = env.RWKV_EPOCH_HARD_SLACK_TOKENS?.trim() ? envInteger(env, "RWKV_EPOCH_HARD_SLACK_TOKENS", 2800, 0) : undefined;
   const epochBackboneMaxTokens = env.RWKV_EPOCH_BACKBONE_MAX_TOKENS?.trim() ? envInteger(env, "RWKV_EPOCH_BACKBONE_MAX_TOKENS", 4400, 0) : undefined;
@@ -185,10 +180,6 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
   const workingSetToolBudgetTokens = env.RWKV_WORKING_SET_TOOL_BUDGET_TOKENS?.trim() ? positiveInteger("RWKV_WORKING_SET_TOOL_BUDGET_TOKENS", 12000) : undefined;
   const workingSetDocChars = env.RWKV_WORKING_SET_DOC_CHARS?.trim() ? positiveInteger("RWKV_WORKING_SET_DOC_CHARS", 3200) : undefined;
   const workingSetExternalizeTokens = env.RWKV_WORKING_SET_EXTERNALIZE_TOKENS?.trim() ? positiveInteger("RWKV_WORKING_SET_EXTERNALIZE_TOKENS", 1200) : undefined;
-  const lineReadLimit = env.RWKV_LINE_READ_LIMIT?.trim() ? positiveInteger("RWKV_LINE_READ_LIMIT", 150) : undefined;
-  const maxLineReadLimit = env.RWKV_MAX_LINE_READ_LIMIT?.trim() ? positiveInteger("RWKV_MAX_LINE_READ_LIMIT", 200) : undefined;
-  const maxLineReadChars = env.RWKV_MAX_LINE_READ_CHARS?.trim() ? positiveInteger("RWKV_MAX_LINE_READ_CHARS", 6000) : undefined;
-  const localRelocRadius = env.RWKV_LOCAL_RELOC_RADIUS?.trim() ? positiveInteger("RWKV_LOCAL_RELOC_RADIUS", 15) : undefined;
   if (maxTokens >= contextWindow) {
     throw new Error("RWKV_MAX_TOKENS must be smaller than RWKV_CONTEXT_WINDOW to leave room for the prompt.");
   }
@@ -227,9 +218,9 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
     identicalCallLimit,
     targetFailureLimit,
     toolTolerance: toleranceRaw === "1",
-    editMode: editMode as RwkvConfig["editMode"],
     historyMode: historyMode as RwkvConfig["historyMode"],
     thinkingHistory: thinkingHistory as ThinkingHistoryMode,
+    resultTokenBudget,
     epochBudgetTokens,
     ...(epochHardSlackTokens !== undefined ? { epochHardSlackTokens } : {}),
     ...(epochBackboneMaxTokens !== undefined ? { epochBackboneMaxTokens } : {}),
@@ -243,10 +234,6 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
     ...(workingSetToolBudgetTokens !== undefined ? { workingSetToolBudgetTokens } : {}),
     ...(workingSetDocChars !== undefined ? { workingSetDocChars } : {}),
     ...(workingSetExternalizeTokens !== undefined ? { workingSetExternalizeTokens } : {}),
-    ...(lineReadLimit !== undefined ? { lineReadLimit } : {}),
-    ...(maxLineReadLimit !== undefined ? { maxLineReadLimit } : {}),
-    ...(maxLineReadChars !== undefined ? { maxLineReadChars } : {}),
-    ...(localRelocRadius !== undefined ? { localRelocRadius } : {}),
     ...(sampling ? { sampling } : {}),
     ...(sessionId ? { sessionId } : {}),
     localTokenizer: localTokRaw === "1",

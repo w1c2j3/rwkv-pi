@@ -42,7 +42,6 @@ export function readTeacherConfig(env: NodeJS.ProcessEnv = process.env): Teacher
     RWKV_BASE_URL: env.TEACHER_BASE_URL, RWKV_MODEL: env.TEACHER_MODEL,
     RWKV_API_KEY: env.TEACHER_API_KEY, RWKV_API_KEY_FILE: env.TEACHER_API_KEY_FILE?.trim(),
     RWKV_CONTEXT_WINDOW: env.TEACHER_CONTEXT_WINDOW, RWKV_MAX_TOKENS: env.TEACHER_MAX_TOKENS,
-    RWKV_EDIT_MODE: env.TEACHER_EDIT_MODE ?? env.RWKV_EDIT_MODE,
     RWKV_HISTORY_MODE: env.TEACHER_HISTORY_MODE ?? env.RWKV_HISTORY_MODE,
     RWKV_THINKING_HISTORY: env.TEACHER_THINKING_HISTORY ?? "full",
     RWKV_EPOCH_BUDGET_TOKENS: env.TEACHER_EPOCH_BUDGET_TOKENS ?? env.RWKV_EPOCH_BUDGET_TOKENS,
@@ -96,7 +95,6 @@ export function createTeacherProvider(config: TeacherConfig = readTeacherConfig(
     auth: { apiKey: { name: deepseek ? "DeepSeek API" : "Offline teacher", resolve: async () => ({ auth: { apiKey: config.apiKey, headers } }) } },
   }), {
     rwkvPiSessionId: sessionId,
-    rwkvPiEditMode: config.editMode,
     rwkvPiHistoryMode: config.historyMode,
     rwkvPiTransportFolded: config.historyMode !== "full",
     ...(config.historyMode === "epoch" ? {

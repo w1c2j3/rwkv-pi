@@ -49,18 +49,10 @@ export function createRwkvProvider(
   options?: CreateRwkvProviderOptions,
 ): Provider<"openai-completions"> & {
   rwkvPiToolFormat: RwkvConfig["toolFormat"]; rwkvPiRepeatFailureLimit: number; rwkvPiToolCallRecovery: boolean; rwkvPiIdenticalCallLimit: number;
-  rwkvPiTargetFailureLimit: number; rwkvPiToolTolerance: boolean; rwkvPiEditMode: RwkvConfig["editMode"]; rwkvPiHistoryMode: RwkvConfig["historyMode"]; rwkvPiTransportFolded: boolean;
-  rwkvPiLineConfig?: { lineReadLimit?: number; maxLineReadLimit?: number; maxLineReadChars?: number; localRelocRadius?: number };
+  rwkvPiTargetFailureLimit: number; rwkvPiToolTolerance: boolean; rwkvPiHistoryMode: RwkvConfig["historyMode"]; rwkvPiTransportFolded: boolean;
+  rwkvPiResultTokenBudget?: number;
 } {
   const api = withRwkvTransport(openAICompletionsApi(), config.repeatFailureLimit, config, options?.onPayloadMessages);
-  const lineConfig = (config.lineReadLimit !== undefined || config.maxLineReadLimit !== undefined || config.maxLineReadChars !== undefined || config.localRelocRadius !== undefined)
-    ? {
-        ...(config.lineReadLimit !== undefined ? { lineReadLimit: config.lineReadLimit } : {}),
-        ...(config.maxLineReadLimit !== undefined ? { maxLineReadLimit: config.maxLineReadLimit } : {}),
-        ...(config.maxLineReadChars !== undefined ? { maxLineReadChars: config.maxLineReadChars } : {}),
-        ...(config.localRelocRadius !== undefined ? { localRelocRadius: config.localRelocRadius } : {}),
-      }
-    : undefined;
   return Object.assign(createProvider({
     id: "rwkv",
     name: config.backend === "lightning" ? "RWKV / Lightning CUDA" : "RWKV / OpenAI compatibility",
@@ -82,6 +74,6 @@ export function createRwkvProvider(
   }), { rwkvPiToolFormat: config.toolFormat, rwkvPiRepeatFailureLimit: config.repeatFailureLimit,
     rwkvPiToolCallRecovery: config.backend === "lightning" && config.toolCallRecovery, rwkvPiIdenticalCallLimit: config.identicalCallLimit,
     rwkvPiTargetFailureLimit: config.targetFailureLimit, rwkvPiToolTolerance: config.toolTolerance,
-    rwkvPiEditMode: config.editMode, rwkvPiHistoryMode: config.historyMode, rwkvPiTransportFolded: true,
-    ...(lineConfig ? { rwkvPiLineConfig: lineConfig } : {}) });
+    rwkvPiHistoryMode: config.historyMode, rwkvPiTransportFolded: true,
+    ...(config.resultTokenBudget !== undefined ? { rwkvPiResultTokenBudget: config.resultTokenBudget } : {}) });
 }

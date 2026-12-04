@@ -16,9 +16,28 @@
  *        and pinned numbered `read`, while upgrading oversized non-numbered tool outputs cleanly.
  */
 import { foldEpochRequest } from "./epoch.js";
-import { isNumberedFileOutput, renderNumberedWindow } from "./line-edit.js";
 import { object } from "./tasks.js";
 import { estimateRwkvTokens } from "./worklist.js";
+
+function isNumberedFileOutput(text: string): boolean {
+  const firstLine = text.split("\n", 1)[0] ?? "";
+  return /^===\s+.+?\s+\((?:lines\s+\d+-\d+\s+of\s+\d+|empty file,\s+0 lines)\)\s+===$/.test(firstLine)
+    || /^\[File:\s+.+?\s+\(\d+\s+lines?\s+total\)\]$/.test(firstLine);
+}
+
+function renderNumberedWindow(
+  displayPath: string,
+  lines: readonly string[],
+  startLine: number,
+  endLine: number,
+): { text: string } {
+  const total = lines.length;
+  if (total === 0) return { text: `=== ${displayPath} (empty file, 0 lines) ===` };
+  const s = Math.max(1, Math.min(startLine, total));
+  const e = Math.max(s, Math.min(endLine, total));
+  const body = lines.slice(s - 1, e).map((l, idx) => `${s + idx}: ${l}`).join("\n");
+  return { text: `=== ${displayPath} (lines ${s}-${e} of ${total}) ===\n${body}` };
+}
 
 export const DEFAULT_WORKING_SET_BUDGET_TOKENS = 3000;
 export const DEFAULT_WORKING_SET_TOOL_BUDGET_TOKENS = 12000;
@@ -370,7 +389,7 @@ export class PagedDocumentStore {
     const blocks = merged.map((b) => {
       const doc = this.docs.get(b.docLabel)!;
       // Suppress `call read with offset=...` hints for virtual `doc://` / non-file outputs.
-      const rendered = renderNumberedWindow(b.docLabel, doc.lines, b.startLine, b.endLine, false).text;
+      const rendered = renderNumberedWindow(b.docLabel, doc.lines, b.startLine, b.endLine).text;
       return rendered.replace(/\n\(\d+ lines? below; call read with offset=\d+ to continue\)$/m, "");
     });
     return { text: blocks.join("\n\n"), blocks: blocks.length };

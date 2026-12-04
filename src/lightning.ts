@@ -328,15 +328,15 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
       model: config.modelId, contents: [prompt], stream: true, max_tokens: max,
       // A raw continuation must hand control back before a generated User turn.
       // This server includes matched text stops; the client removes that suffix.
-      stop: STOP_TEXTS, force_reasoning: false, chunk_size: 4, metrics: false,
-      // Stabilized tool-calling profile aligned with AGENT_FAST (`T=0.5, top_p=0.7`): avoids
-      // post-temperature `top_p=0.5` greedy collapse and cross-turn `<think>` cloning on RWKV-7.
+      stop: STOP_TEXTS, force_reasoning: false, chunk_size: 1, metrics: false,
+      // DSH/AGENT_FAST tool-calling profile (`T=0.3, top_p=0.5, presence=0.5, freq=0.1, decay=0.996`):
+      // sharper top_p truncation with moderate penalties preserves verbatim code/JSON accuracy on RWKV-7.
       // When thinking is disabled, drop heavy anti-`<think>`-loop penalties so structured code/JSON is clean.
-      temperature: hasTools ? 0.5 : thinking ? 0.96 : 1.0,
-      top_p: hasTools ? 0.7 : thinking ? 0.76 : 0.28,
+      temperature: hasTools ? 0.3 : thinking ? 0.96 : 1.0,
+      top_p: hasTools ? 0.5 : thinking ? 0.76 : 0.28,
       top_k: hasTools ? 65536 : 32,
-      alpha_presence: hasTools ? (thinking ? 0.8 : 0.1) : thinking ? 1 : 0,
-      alpha_frequency: hasTools ? (thinking ? 0.2 : 0) : thinking ? 0.1 : 0,
+      alpha_presence: hasTools ? (thinking ? 0.5 : 0.1) : thinking ? 1 : 0,
+      alpha_frequency: hasTools ? (thinking ? 0.1 : 0) : thinking ? 0.1 : 0,
       alpha_decay: hasTools ? 0.996 : thinking ? 0.988 : 0.996,
     };
     if (config.sampling) {
@@ -388,6 +388,11 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
         };
         const chunk = (delta: Record<string, unknown>, reason: string | null = null) => ({ id: requestId ?? "rwkv-continuation", object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: config.modelId, choices: [{ index: 0, delta, finish_reason: reason }] });
         try {
+          let emittedToolCalls = false;
+          const emitStreamDelta = (delta: Record<string, unknown>) => {
+            if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) emittedToolCalls = true;
+            send(chunk(delta));
+          };
           let outcome = await consumeLightningSseStream(
             activeReader,
             activeParser,
@@ -400,26 +405,33 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
               streamIdleTimeoutMs,
               prefillTimeoutMs,
             },
-            delta => send(chunk(delta)),
+            emitStreamDelta,
             id => { requestId = id; },
           );
           if (cancelled) return;
           let closedThink = "";
           let closedThinkTokens = 0;
+          let salvagedProseLoop = false;
           if (outcome.abortedForLoop && outcome.abortReason === "prose_loop") {
             await cancelNative();
             await activeReader.cancel().catch(() => {});
-            throw new Error("Lightning prose repetition loop aborted.");
+            if (emittedToolCalls) {
+              salvagedProseLoop = true;
+            } else {
+              throw new Error("Lightning prose repetition loop aborted.");
+            }
           }
-          if (outcome.abortedForLoop) {
+          if (!salvagedProseLoop && outcome.abortedForLoop) {
             await cancelNative();
             await activeReader.cancel().catch(() => {});
             activeReader.releaseLock();
             if (cancelled || init.signal?.aborted) throw new Error("Request aborted.");
+            // On a non-looping budget hit, close in-place to preserve 100% of Lightning's prefix cache;
+            // on a repetition loop, excise the repeated tail so continuation does not re-enter the loop.
             const trimmedThink = outcome.abortReason === "budget"
-              ? trimLongThinking(outcome.thinkBody ?? "")
+              ? (outcome.thinkBody ?? "").replace(/<\/?think>/gi, "").trimEnd()
               : trimRepeatedThinking(outcome.thinkBody ?? "");
-            // Emit ONLY the finalized trimmed thinking so pi-ai history, StallDetector, and Lightning's prefix cache stay byte-identical.
+            // Emit ONLY the finalized thinking so pi-ai history, StallDetector, and Lightning's prefix cache stay byte-identical.
             if (trimmedThink) send(chunk({ reasoning_content: trimmedThink }));
             closedThink = `>${trimmedThink}</think>\n`;
             closedThinkTokens = await countFast(closedThink, config, fetcher, init.signal);
@@ -466,20 +478,26 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
                 streamIdleTimeoutMs,
                 prefillTimeoutMs,
               },
-              delta => send(chunk(delta)),
+              emitStreamDelta,
               id => { requestId = id; },
             );
             if (cancelled) return;
             if (outcome.abortedForLoop && outcome.abortReason === "prose_loop") {
               await cancelNative();
               await activeReader.cancel().catch(() => {});
-              throw new Error("Lightning prose repetition loop aborted.");
+              if (emittedToolCalls) {
+                salvagedProseLoop = true;
+              } else {
+                throw new Error("Lightning prose repetition loop aborted.");
+              }
             }
-          } else if (!outcome.reasoningFlushed && outcome.bufferedReasoning) {
+          } else if (!salvagedProseLoop && !outcome.reasoningFlushed && outcome.bufferedReasoning) {
             send(chunk({ reasoning_content: outcome.bufferedReasoning }));
           }
           const generated = activeParser.raw;
-          const parsed = activeParser.finish(outcome.finish!, outcome.matchedStop);
+          const parsed = salvagedProseLoop
+            ? { deltas: [] as Record<string, unknown>[], reason: "tool_calls" as const }
+            : activeParser.finish(outcome.finish!, outcome.matchedStop);
           // Text-stop tokens were generated and consumed by the native model,
           // even though their display suffix is removed by the client parser.
           const tailTokens = generated ? await countFast(generated, config, fetcher, signal) : 0;

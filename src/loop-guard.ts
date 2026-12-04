@@ -14,7 +14,7 @@ export function canonical(value: unknown): string {
  * Covers Pi native validation errors, `line-edit.ts` / `tolerant-tools.ts` edit rejections, and non-zero exits.
  */
 export function isToolErrorObservation(trimmed: string): boolean {
-  return /^(?:Error:|RWKV_|Tool .* (?:not found|failed)|Validation failed for tool|Invalid arguments for tool|Could not (?:find|apply)|Your edits? in .* (?:was|were) NOT applied|Cannot (?:edit|insert)|No edit needed|ENOENT:|invalid |unknown )/i.test(trimmed)
+  return /^(?:Error:|RWKV_(?:LOOP|TARGET|WORKLIST)_GUARD\b|Tool .* (?:not found|failed)|Validation failed for tool|Invalid arguments for tool|Could not (?:find|apply)|Your edits? in .* (?:was|were) NOT applied|Cannot (?:edit|insert)|No edit needed|ENOENT:|invalid |unknown )/i.test(trimmed)
     || /Command exited with code [1-9]\d*/i.test(trimmed);
 }
 
@@ -139,7 +139,6 @@ export function repeatedTargetFailure(
   name: string,
   args: unknown,
   limit = 3,
-  editMode?: "line" | "text",
 ): string | undefined {
   const target = targetOf(args);
   if (limit === 0 || !target) return;
@@ -147,12 +146,6 @@ export function repeatedTargetFailure(
   for (const message of messages) if (message.role === "assistant") {
     for (const block of message.content) if (block.type === "toolCall") calls.set(block.id, block);
   }
-  const argObj = args as Record<string, any> | undefined;
-  const looksLineMode = editMode === "line"
-    || (editMode === undefined && (
-      typeof argObj?.start_line === "number"
-      || (Array.isArray(argObj?.edits) && typeof argObj.edits[0]?.start_line === "number")
-    ));
   let count = 0;
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index]!;
@@ -162,9 +155,7 @@ export function repeatedTargetFailure(
     if (!message.isError || call?.name !== name || targetOf(call.arguments) !== target) break;
     if (++count >= limit) {
       const next = name === "edit" || name === "write"
-        ? (looksLineMode
-            ? `请先用 read 重新读取 ${target}，核对当前的 1-based 行号与首行锚点（start_text）后再调用 edit。`
-            : `请先重新读取 ${target}，按文件原文逐字复制要替换的内容后再修改。`)
+        ? `请先重新读取 ${target}，按文件原文逐字复制要替换的内容后再修改。`
         : name === "web_fetch"
           ? "该 URL 无法访问（可能不存在或已被目标站点拦截），请改用搜索结果中的其他官方 URL 或结合已有证据作答。"
           : "请先用 ls 或 find 确认路径后再试。";

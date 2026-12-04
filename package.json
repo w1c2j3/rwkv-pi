@@ -43,7 +43,6 @@
     "harbor": "node scripts/run-pi-source.mjs dist/harbor-cli.js",
     "collab": "node scripts/run-pi-source.mjs dist/collaboration-cli.js",
     "dataset": "node dist/dataset-cli.js",
-    "anneal-convert": "node dist/anneal-cli.js",
     "online-rl": "node scripts/run-pi-source.mjs dist/online-rl-cli.js",
     "tokenize": "node pipeline/compile-lightning-dataset.mjs",
     "smoke": "node scripts/smoke-harness.mjs",

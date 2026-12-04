@@ -113,6 +113,7 @@ src/project-participation.ts
 src/prompt.ts
 src/provenance.ts
 src/provider.ts
+src/result-budget.ts
 src/rwkv-inspector.ts
 src/rwkv-subagent-command.ts
 src/sandbox.ts
