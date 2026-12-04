@@ -77,6 +77,19 @@ DECODER = json.JSONDecoder(
 )
 
 
+def _fence_run(stripped: str):
+    """Return (char, length, rest) if `stripped` starts with a >=3 CommonMark fence marker."""
+    if not stripped or stripped[0] not in ("`", "~"):
+        return None
+    ch = stripped[0]
+    n = 0
+    while n < len(stripped) and stripped[n] == ch:
+        n += 1
+    if n < 3:
+        return None
+    return ch, n, stripped[n:]
+
+
 def call_start(text, *, partial=False):
     """Find a call envelope at a line boundary, outside Markdown code fences.
 
@@ -84,17 +97,26 @@ def call_start(text, *, partial=False):
     inline prose or fenced examples remain text. In streams withhold a partial
     opening tag at the beginning of a line until it becomes unambiguous.
     """
-    fence = None
+    fence = None  # (char, length)
     tags = ("<tool_call>", "<tool_calls>")
     for match in _LINE_RE.finditer(text):
         line = match.group(0)
         offset = match.start()
-        stripped = line.lstrip(' \t')
-        marker = next((m for m in ('```', '~~~') if stripped.startswith(m)), None)
-        if marker:
-            fence = None if fence == marker else marker if fence is None else fence
-        elif fence is None and (stripped.startswith(tags) or (
-                partial and stripped and any(tag.startswith(stripped) for tag in tags))):
+        stripped = line.lstrip(" \t")
+        run = _fence_run(stripped)
+        if run is not None:
+            ch, length, rest = run
+            rest_clean = rest.rstrip("\r\n")
+            if fence is None:
+                # CommonMark: backtick fence info string cannot contain backticks (excludes inline ```foo```).
+                if not (ch == "`" and "`" in rest_clean):
+                    fence = (ch, length)
+            elif fence[0] == ch and length >= fence[1] and rest_clean.strip(" \t") == "":
+                fence = None
+        elif fence is None and (
+            stripped.startswith(tags)
+            or (partial and stripped and any(tag.startswith(stripped) for tag in tags))
+        ):
             return offset + len(line) - len(stripped)
     return None
 

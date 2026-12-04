@@ -920,6 +920,21 @@ export class LineViewTracker {
     );
   }
 
+  hasTrackedFile(rawPath: string): boolean {
+    const clean = rawPath.trim().replaceAll("\\", "/").replace(/^\/workspace\//, "").replace(/^\.\//, "");
+    if (!clean) return false;
+    for (const [canon, info] of this.files.entries()) {
+      const disp = info.displayPath.trim().replaceAll("\\", "/").replace(/^\/workspace\//, "").replace(/^\.\//, "");
+      const canonNorm = canon.trim().replaceAll("\\", "/").replace(/^\/workspace\//, "").replace(/^\.\//, "");
+      if (disp === clean || canonNorm === clean) return true;
+    }
+    return false;
+  }
+
+  clear(): void {
+    this.files.clear();
+  }
+
   checkEditAllowed(
     canonicalPath: string,
     displayPath: string,
@@ -933,9 +948,13 @@ export class LineViewTracker {
     const firstEdit = list[0];
     if (!firstEdit) return undefined;
 
-    // When EVERY hunk provides a non-trivial `start_text` that has already been uniquely verified
-    // against the current file on disk, allow the edit even if Epoch folded the earlier read window.
-    if (options?.allAnchorsVerified && list.every((e) => isNonTrivialAnchor(e.startText))) {
+    // When EVERY hunk provides verified non-trivial anchors (and for multi-line spans, BOTH start_text
+    // and end_text are non-trivial), allow the edit even if Epoch folded the earlier read window.
+    // Never bypass unread/stale-SHA protection on multi-line ranges whose `end_line` is unanchored.
+    const allBoundariesAnchored = list.every((e) =>
+      isNonTrivialAnchor(e.startText) && (e.endLine <= e.startLine || isNonTrivialAnchor(e.endText ?? "")),
+    );
+    if (options?.allAnchorsVerified && allBoundariesAnchored) {
       return undefined;
     }
 
@@ -987,7 +1006,7 @@ export class LineViewTracker {
       windows: { totalLines: number; lines: Set<number> }[];
     }
     const visibleByPath = new Map<string, VisibleEntry>();
-    const normPath = (raw: string) => raw.trim().replaceAll("\\", "/").replace(/^\.\//, "");
+    const normPath = (raw: string) => raw.trim().replaceAll("\\", "/").replace(/^\/workspace\//, "").replace(/^\.\//, "");
     const getEntry = (raw: string): VisibleEntry | undefined => {
       const clean = normPath(raw);
       if (!clean) return undefined;
@@ -1013,8 +1032,9 @@ export class LineViewTracker {
           if (fn?.name === "write" && typeof tc?.id === "string" && tc.id) {
             try {
               const args = typeof fn.arguments === "string" ? JSON.parse(fn.arguments) : fn.arguments;
-              if (typeof args?.path === "string" && args.path.trim()) {
-                writePathByCallId.set(tc.id, args.path.trim());
+              const rawWritePath = args?.path ?? args?.file_path ?? args?.filepath ?? args?.filePath;
+              if (typeof rawWritePath === "string" && rawWritePath.trim()) {
+                writePathByCallId.set(tc.id, rawWritePath.trim());
               }
             } catch { /* ignore */ }
           }
@@ -1282,13 +1302,14 @@ async function resolveExistingFile(
   cwd: string,
   fs: WorkspaceFs,
   tolerance: boolean,
+  allowBasenameOnlyRedirect = true,
 ): Promise<{ absPath: string; displayPath: string; note?: string }> {
   const direct = resolveIn(cwd, rawPath);
   if (await fs.exists(direct)) {
     return { absPath: direct, displayPath: toDisplayPath(cwd, direct) };
   }
   if (tolerance) {
-    const repair = await repairPath(rawPath, cwd, fs, "file");
+    const repair = await repairPath(rawPath, cwd, fs, "file", { allowBasenameOnlyRedirect });
     if (repair.path) {
       const repairedAbs = resolveIn(cwd, repair.path);
       return {
@@ -1365,7 +1386,7 @@ export function createLineModeTools(
           if (IMAGE_EXTENSIONS.has(ext)) {
             return fallbackExec(id, { path: normalizeWorkspaceAlias(cwd, rawPath) }, signal, onUpdate, ctx);
           }
-          const { absPath, displayPath, note } = await resolveExistingFile(rawPath, cwd, fs, tolerance);
+          const { absPath, displayPath, note } = await resolveExistingFile(rawPath, cwd, fs, tolerance, true);
           const buf = await fs.readFile(absPath);
           const text = buf.toString("utf8");
           const fileSha = sha256(text);
@@ -1436,7 +1457,7 @@ export function createLineModeTools(
             throw new Error("WorkspaceFs.writeFile is required for line-mode edit.");
           }
 
-          const { absPath, displayPath, note } = await resolveExistingFile(rawPath, cwd, fs, tolerance);
+          const { absPath, displayPath, note } = await resolveExistingFile(rawPath, cwd, fs, tolerance, false);
           const beforeRaw = (await fs.readFile(absPath)).toString("utf8");
           const beforeSha = sha256(beforeRaw);
           const { lines: beforeLines } = splitFileLines(beforeRaw);

@@ -45,6 +45,16 @@ def collect_plan(root, profile_paths):
                         env['RWKV_ADAPTER_SCALE'] = str(student['adapterScale'])
                     if student.get('historyMode'):
                         env['RWKV_HISTORY_MODE'] = str(student['historyMode'])
+                    if student.get('thinkingHistory'):
+                        env['RWKV_THINKING_HISTORY'] = str(student['thinkingHistory'])
+                    for cfg_key, env_key in (
+                        ('epochBudgetTokens', 'RWKV_EPOCH_BUDGET_TOKENS'),
+                        ('epochHardSlackTokens', 'RWKV_EPOCH_HARD_SLACK_TOKENS'),
+                        ('epochKeepRecentPairs', 'RWKV_EPOCH_KEEP_RECENT_PAIRS'),
+                        ('epochMaxResultTokens', 'RWKV_EPOCH_MAX_RESULT_TOKENS'),
+                    ):
+                        if student.get(cfg_key) is not None:
+                            env[env_key] = str(student[cfg_key])
                 env['PATH'] = str(Path(ex['node']).parent) + ':' + env.get('PATH', '')
                 with Path(budget['ownerLock']).open('a+') as lock:
                     # Existing production owns this same lock. Fail visibly instead of

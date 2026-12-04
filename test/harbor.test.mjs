@@ -264,6 +264,7 @@ test("runHarborBenchmark executes concurrent multi-step trials, enforces anti-le
   const seenHeaders = [];
   const seenSampling = [];
   const server = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(404); res.end(); return; }
     let raw = "";
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw);

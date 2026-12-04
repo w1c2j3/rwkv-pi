@@ -8,6 +8,7 @@ export function toolCall(name, args, id = "call_smoke") {
 export async function mockServer(respond) {
   const requests = [];
   const server = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(404); res.end(); return; }
     let raw = "";
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw);

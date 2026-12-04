@@ -224,7 +224,10 @@ def evaluate(trial_dir: str | Path) -> Report:
         reward = step_dirs[-1] / "verifier" / "reward.json"
         if reward.is_file():
             reward_data = json.loads(reward.read_text())
-            report.final_tests_pass = reward_data.get("tests_pass", reward_data.get("reward"))
+            if "tests_pass" in reward_data and "bundle_checks" in reward_data:
+                report.final_tests_pass = min(reward_data["tests_pass"], reward_data["bundle_checks"])
+            else:
+                report.final_tests_pass = reward_data.get("tests_pass", reward_data.get("reward"))
 
     # Imported DSH tasks (dsh_import) are short skill tasks graded by their own judge: no length/repair floor.
     short_task = trial_dir.name.startswith(DSH_PREFIX)

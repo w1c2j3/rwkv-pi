@@ -120,6 +120,7 @@
 !/templates/LICENSE
 !/templates/rwkv-xml-v1.jinja
 !/templates/rwkv-xml-v1.lock.json
+!/test/architecture-hardening.test.mjs
 !/test/auto-collab.test.mjs
 !/test/collaboration.test.mjs
 !/test/config.test.mjs

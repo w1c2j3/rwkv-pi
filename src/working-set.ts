@@ -88,9 +88,16 @@ function messageText(content: unknown): string {
   return "";
 }
 
+const COMMON_ASCII_STOPWORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has", "had",
+  "not", "but", "you", "your", "can", "will", "into", "out", "all", "one", "two", "use", "using",
+  "return", "const", "let", "var", "function", "import", "export", "class", "true", "false", "null",
+]);
+
 function estimateMessageTokens(msg: OpenAIMessage, count: (s: string) => number): number {
   let text = messageText(msg.content);
-  if (typeof msg.reasoning_content === "string") text += "\n" + msg.reasoning_content;
+  const reasoning = messageText(msg.reasoning_content ?? msg.reasoning);
+  if (reasoning) text += "\n" + reasoning;
   if (Array.isArray(msg.tool_calls)) text += "\n" + JSON.stringify(msg.tool_calls);
   return count(text) + 12;
 }
@@ -236,7 +243,10 @@ export class PagedDocumentStore {
 
   private scoreQuery(query: string): { idx: number; score: number }[] {
     const qtoks = new Set(tokenizeForSearch(query));
-    const exactTerms = [...query.matchAll(/[A-Za-z0-9_./-]{3,}|[甲乙丙丁戊己庚辛]\d{3}|《[^》]{2,18}》/g)].map((m) => m[0]);
+    // Only boost rare exact entities (codes/identifiers/quoted titles), never common ASCII stopwords like "the"/"for"/"return".
+    const exactTerms = [...query.matchAll(/[A-Za-z0-9_./-]{3,}|《[^》]{2,18}》/g)]
+      .map((m) => m[0])
+      .filter((t) => !COMMON_ASCII_STOPWORDS.has(t.toLowerCase()) && (/[_\d./《-]/.test(t) || t.length >= 6));
     const n = this.pages.length;
     const out: { idx: number; score: number }[] = [];
     for (let idx = 0; idx < n; idx++) {
@@ -359,7 +369,9 @@ export class PagedDocumentStore {
 
     const blocks = merged.map((b) => {
       const doc = this.docs.get(b.docLabel)!;
-      return renderNumberedWindow(b.docLabel, doc.lines, b.startLine, b.endLine, false).text;
+      // Suppress `call read with offset=...` hints for virtual `doc://` / non-file outputs.
+      const rendered = renderNumberedWindow(b.docLabel, doc.lines, b.startLine, b.endLine, false).text;
+      return rendered.replace(/\n\(\d+ lines? below; call read with offset=\d+ to continue\)$/m, "");
     });
     return { text: blocks.join("\n\n"), blocks: blocks.length };
   }
@@ -464,9 +476,12 @@ export function foldWorkingSetRequest(
   const hasActiveToolCalls = conv.slice(lastUserIdx + 1).some(
     (m) => m.role === "tool" || (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0),
   );
+  // Route Branch A by tool capability (`rawTools.length > 0 || hasActiveToolCalls`) so Step 0 of a coding turn
+  // never enters Branch B and destroys Step 1's prefix cache.
+  const isToolSession = rawTools.length > 0 || hasActiveToolCalls;
 
   // Branch A: Active coding / tool-calling turn.
-  if (hasActiveToolCalls) {
+  if (isToolSession) {
     let indexedDocs = 0;
     let retrievedBlocks = 0;
     const cleanedPrior: OpenAIMessage[] = [];
@@ -477,7 +492,8 @@ export function foldWorkingSetRequest(
       const slice = conv.slice(from, to);
       const uMsg = slice.find((m) => m.role === "user");
       const uText = uMsg ? messageText(uMsg.content) : "";
-      if (count(uText) > externalizeTokens) {
+      const priorHasTools = slice.some((m) => m.role === "tool" || (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0));
+      if (!priorHasTools && count(uText) > externalizeTokens) {
         indexedDocs++;
         const turnStore = new PagedDocumentStore();
         const docLabel = `doc://turn-${t + 1}.md`;
@@ -494,19 +510,27 @@ export function foldWorkingSetRequest(
     }
 
     const activeRaw = conv.slice(lastUserIdx);
+    // Build strictly causal symbol context: message `i` is slimmed ONLY using symbols from messages strictly `< i`,
+    // so earlier slimmed tool outputs remain 100% immutable across future steps (preserving Lightning prefix cache).
     const seenSymbols: string[] = [];
-    for (const m of activeRaw) {
+    const seenSymbolSet = new Set<string>();
+    const activeSlice = activeRaw.map((m) => {
+      const toolQuery = seenSymbols.length > 0 ? `${query} ${seenSymbols.join(" ")}` : query;
+      const out = m.role === "tool" ? smartSlimToolMessage(m, toolQuery, maxResultTokens, count) : m;
       if (m.role === "tool") {
         const t = messageText(m.content);
         if (t.length <= 2400 && !isNumberedFileOutput(t)) {
           for (const sym of t.matchAll(/\b[A-Za-z_][A-Za-z0-9_]{3,}\b/g)) {
-            if (seenSymbols.length < 16) seenSymbols.push(sym[0]);
+            if (seenSymbols.length >= 16) break;
+            if (!COMMON_ASCII_STOPWORDS.has(sym[0].toLowerCase()) && !seenSymbolSet.has(sym[0])) {
+              seenSymbolSet.add(sym[0]);
+              seenSymbols.push(sym[0]);
+            }
           }
         }
       }
-    }
-    const toolQuery = seenSymbols.length > 0 ? `${query} ${seenSymbols.join(" ")}` : query;
-    const activeSlice = activeRaw.map((m) => smartSlimToolMessage(m, toolQuery, maxResultTokens, count));
+      return out;
+    });
     const preparedReq = { ...request, messages: [...systemMsgs, ...cleanedPrior, ...activeSlice] };
     const ep = foldEpochRequest(preparedReq, {
       budgetTokens: toolBudgetTokens,

@@ -81,10 +81,23 @@ LOGS.mkdir(parents=True, exist_ok=True)
 spec = json.loads(Path(sys.argv[1]).read_text())
 results = []
 for check in spec["checks"]:
+    if check.get("kind") == "file_equals":
+        p = Path("/app") / check["path"]
+        try:
+            actual = p.read_text(encoding="utf-8", errors="replace")
+            ok = actual == check["expected"]
+            tail = "matched" if ok else f"mismatch: got {actual[:200]!r}"
+        except OSError as exc:
+            ok, tail = False, str(exc)
+        results.append({"group": check["group"], "name": check["name"], "passed": ok, "output": tail})
+        continue
     try:
         r = subprocess.run(check["argv"], cwd="/app", capture_output=True, text=True,
                            errors="replace", timeout=check["timeoutSec"])
-        ok, tail = r.returncode == 0, (r.stdout + r.stderr)[-4000:]
+        ok = r.returncode == 0
+        if ok and check.get("expectedStdout") is not None:
+            ok = r.stdout == check["expectedStdout"]
+        tail = (r.stdout + r.stderr)[-4000:]
     except subprocess.TimeoutExpired:
         ok, tail = False, "timeout"
     except OSError as exc:
@@ -94,7 +107,10 @@ rewards = {}
 for group in sorted({c["group"] for c in results}):
     members = [c for c in results if c["group"] == group]
     rewards[group] = sum(c["passed"] for c in members) / len(members)
-rewards["reward"] = rewards.get("tests_pass", rewards.get("bundle_checks", 0.0))
+if "tests_pass" in rewards and "bundle_checks" in rewards:
+    rewards["reward"] = min(rewards["tests_pass"], rewards["bundle_checks"])
+else:
+    rewards["reward"] = rewards.get("tests_pass", rewards.get("bundle_checks", 0.0))
 fault = Path(spec.get("faultRecord") or "/nonexistent")
 if fault.is_file():  # debugging turn: planted-fault outcome and test-file integrity
     record = json.loads(fault.read_text())
@@ -160,8 +176,16 @@ def _task_toml(bundle: Bundle, step_names: list[str], commands: list[str], sourc
 
 
 def _checks(bundle: Bundle, commands: list[str] | None, fault_record: str | None = None) -> dict:
-    checks = [{"group": "bundle_checks", "name": f"bundle-{i}", "argv": list(c.argv),
-               "timeoutSec": c.timeout_sec} for i, c in enumerate(bundle.checks)]
+    checks = []
+    for i, c in enumerate(bundle.checks):
+        if c.kind == "file_equals":
+            checks.append({"group": "bundle_checks", "name": f"bundle-{i}", "kind": "file_equals",
+                           "path": c.path, "expected": c.expected, "timeoutSec": c.timeout_sec})
+        else:
+            entry = {"group": "bundle_checks", "name": f"bundle-{i}", "argv": list(c.argv), "timeoutSec": c.timeout_sec}
+            if c.expected_stdout is not None:
+                entry["expectedStdout"] = c.expected_stdout
+            checks.append(entry)
     for cmd in commands or []:
         checks.append({"group": "tests_pass", "name": cmd, "argv": ["bash", "-lc", cmd],
                        "timeoutSec": 300})

@@ -1,19 +1,60 @@
+import { randomUUID } from "node:crypto";
 import { Agent, fetch as undiciFetch } from "undici";
 import type { ProviderStreams } from "@earendil-works/pi-ai";
-import { REPEAT_GUARD_PREFIX, repeatedToolFailure, TARGET_GUARD_PREFIX, WORKLIST_SPIN_PREFIX } from "./loop-guard.js";
-import type { RwkvConfig } from "./config.js";
+import { isToolErrorObservation, REPEAT_GUARD_PREFIX, repeatedToolFailure, TARGET_GUARD_PREFIX, WORKLIST_SPIN_PREFIX } from "./loop-guard.js";
+import type { RwkvConfig, ThinkingHistoryMode } from "./config.js";
 import { foldEpochRequest } from "./epoch.js";
 import { lightningFetch } from "./lightning.js";
+import { countTokensLocal } from "./local-tokenizer.js";
 import { object } from "./tasks.js";
-import { foldWorklistRequest } from "./worklist.js";
+import { estimateRwkvTokens, foldWorklistRequest } from "./worklist.js";
 import { foldWorkingSetRequest } from "./working-set.js";
 
-function isToolErrorObservation(trimmed: string): boolean {
-  return /^(?:Error:|RWKV_|Tool .* (?:not found|failed)|Validation failed for tool|Invalid arguments for tool|Could not find the edit|Your edit in .* was NOT applied|No edit needed|ENOENT:|invalid |unknown )/i.test(trimmed)
-    || /Command exited with code [1-9]\d*/i.test(trimmed);
+export { isToolErrorObservation };
+
+function clearAssistantReasoning(msg: Record<string, any>): Record<string, any> {
+  const hasR1 = typeof msg.reasoning_content === "string" && msg.reasoning_content.length > 0;
+  const hasR2 = typeof msg.reasoning === "string" && msg.reasoning.length > 0;
+  if (!hasR1 && !hasR2 && msg.reasoning === undefined) return msg;
+  const copy: Record<string, any> = { ...msg };
+  delete copy.reasoning;
+  if (Array.isArray(copy.tool_calls) && copy.tool_calls.length > 0) {
+    copy.reasoning_content = "";
+  } else if (copy.reasoning_content !== undefined) {
+    delete copy.reasoning_content;
+  }
+  return copy;
 }
 
-function sanitizeRwkvPayload(payload: Record<string, unknown>): Record<string, unknown> {
+export function applyThinkingHistoryPolicy(
+  messages: readonly Record<string, any>[],
+  policy: ThinkingHistoryMode,
+): { messages: Record<string, any>[]; mutated: boolean } {
+  if (policy === "full") return { messages: messages as Record<string, any>[], mutated: false };
+  let lastAssistantIdx = -1;
+  if (policy === "keep-last-1") {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]?.role === "assistant") {
+        lastAssistantIdx = i;
+        break;
+      }
+    }
+  }
+  let mutated = false;
+  const out = messages.map((msg, idx) => {
+    if (msg?.role !== "assistant") return msg;
+    if (policy === "keep-last-1" && idx === lastAssistantIdx) return msg;
+    const cleared = clearAssistantReasoning(msg);
+    if (cleared !== msg) mutated = true;
+    return cleared;
+  });
+  return { messages: out, mutated };
+}
+
+export function sanitizeRwkvPayload(
+  payload: Record<string, unknown>,
+  thinkingHistory: ThinkingHistoryMode = "full",
+): Record<string, unknown> {
   const raw = Array.isArray(payload.messages) ? (payload.messages as Record<string, any>[]) : undefined;
   if (!raw || raw.length < 2) return payload;
   const declaredNames = Array.isArray(payload.tools)
@@ -39,11 +80,11 @@ function sanitizeRwkvPayload(payload: Record<string, unknown>): Record<string, u
     if (msg?.role === "assistant") {
       const r1 = typeof msg.reasoning_content === "string" ? msg.reasoning_content : undefined;
       const r2 = typeof msg.reasoning === "string" ? msg.reasoning : undefined;
-      if ((r1 && /<\/?think>/.test(r1)) || (r2 && /<\/?think>/.test(r2))) {
+      if ((r1 && /<\/?think>/i.test(r1)) || (r2 && /<\/?think>/i.test(r2))) {
         mutated = true;
         const cleaned: Record<string, any> = { ...msg };
-        if (r1 !== undefined) cleaned.reasoning_content = r1.replace(/<\/?think>/g, "");
-        if (r2 !== undefined) cleaned.reasoning = r2.replace(/<\/?think>/g, "");
+        if (r1 !== undefined) cleaned.reasoning_content = r1.replace(/<\/?think>/gi, "");
+        if (r2 !== undefined) cleaned.reasoning = r2.replace(/<\/?think>/gi, "");
         return cleaned;
       }
       return msg;
@@ -85,16 +126,79 @@ function sanitizeRwkvPayload(payload: Record<string, unknown>): Record<string, u
     }
     return msg;
   });
-  if (clearAssistantIndices.size === 0) return mutated ? { ...payload, messages: withHints } : payload;
-  const next = withHints.map((msg, idx) => {
+
+  const policyApplied = applyThinkingHistoryPolicy(withHints, thinkingHistory);
+  if (policyApplied.mutated) mutated = true;
+  const afterPolicy = policyApplied.messages;
+
+  if (clearAssistantIndices.size === 0) return mutated ? { ...payload, messages: afterPolicy } : payload;
+  const next = afterPolicy.map((msg, idx) => {
     if (!clearAssistantIndices.has(idx)) return msg;
-    if (!msg.reasoning_content && !msg.reasoning) return msg;
-    mutated = true;
-    const copy: Record<string, any> = { ...msg, reasoning_content: "" };
-    delete copy.reasoning;
-    return copy;
+    const cleared = clearAssistantReasoning(msg);
+    if (cleared !== msg) mutated = true;
+    return cleared;
   });
   return mutated ? { ...payload, messages: next } : payload;
+}
+
+export interface HistoryFoldConfig {
+  readonly historyMode: RwkvConfig["historyMode"];
+  readonly epochBudgetTokens: number;
+  readonly epochHardSlackTokens?: number;
+  readonly epochBackboneMaxTokens?: number;
+  readonly epochKeepRecentPairs: number;
+  readonly epochMaxResultTokens: number;
+  readonly epochPinnedReadTokens?: number;
+  readonly worklistBudgetTokens: number;
+  readonly worklistKeepRecentPairs: number;
+  readonly worklistFoldTriggerTokens: number;
+  readonly workingSetBudgetTokens?: number;
+  readonly workingSetToolBudgetTokens?: number;
+  readonly workingSetDocChars?: number;
+  readonly workingSetExternalizeTokens?: number;
+  readonly localTokenizer?: boolean;
+  readonly vocabPath?: string;
+}
+
+/** Shared history folding dispatcher wired with exact local token counting when available. */
+export function foldHistoryRequest(
+  payload: Record<string, unknown>,
+  config: HistoryFoldConfig,
+): Record<string, unknown> {
+  const countTokens = config.localTokenizer !== false
+    ? (text: string) => countTokensLocal(text, config.vocabPath) ?? estimateRwkvTokens(text)
+    : undefined;
+  if (config.historyMode === "epoch") {
+    return foldEpochRequest(payload, {
+      budgetTokens: config.epochBudgetTokens,
+      ...(config.epochHardSlackTokens !== undefined ? { hardCapTokens: config.epochBudgetTokens + config.epochHardSlackTokens } : {}),
+      ...(config.epochBackboneMaxTokens !== undefined ? { backboneMaxTokens: config.epochBackboneMaxTokens } : {}),
+      keepRecentPairs: config.epochKeepRecentPairs,
+      maxResultTokens: config.epochMaxResultTokens,
+      ...(config.epochPinnedReadTokens !== undefined ? { maxPinnedReadTokens: config.epochPinnedReadTokens } : {}),
+      ...(countTokens ? { countTokens } : {}),
+    }).request;
+  }
+  if (config.historyMode === "worklist") {
+    return foldWorklistRequest(payload, {
+      budgetTokens: config.worklistBudgetTokens,
+      keepRecentPairs: config.worklistKeepRecentPairs,
+      foldTriggerTokens: config.worklistFoldTriggerTokens,
+      ...(countTokens ? { countTokens } : {}),
+    }).request;
+  }
+  if (config.historyMode === "working-set") {
+    return foldWorkingSetRequest(payload, {
+      budgetTokens: config.workingSetBudgetTokens,
+      ...(config.workingSetToolBudgetTokens !== undefined ? { toolBudgetTokens: config.workingSetToolBudgetTokens } : {}),
+      docChars: config.workingSetDocChars,
+      ...(config.workingSetExternalizeTokens !== undefined ? { externalizeTokens: config.workingSetExternalizeTokens } : {}),
+      keepRecentPairs: config.epochKeepRecentPairs,
+      maxResultTokens: config.epochMaxResultTokens,
+      ...(countTokens ? { countTokens } : {}),
+    }).request;
+  }
+  return payload;
 }
 
 // A long prefill may emit no SSE content. AbortSignal still cancels immediately.
@@ -110,47 +214,28 @@ export function withRwkvTransport(
   config?: RwkvConfig,
   onPayloadMessages?: (messages: readonly Record<string, any>[]) => void,
 ): ProviderStreams {
-  const wrap = (method: "stream" | "streamSimple"): ProviderStreams["stream"] => (model, context, options) =>
-    api[method](model, context, {
+  const fallbackSessionId = randomUUID();
+  const wrap = (method: "stream" | "streamSimple"): ProviderStreams["stream"] => (model, context, options) => {
+    const effectiveSessionId = config?.sessionId ?? options?.sessionId ?? fallbackSessionId;
+    const effectiveConfig = config ? { ...config, sessionId: effectiveSessionId } : undefined;
+    return api[method](model, context, {
       ...options, timeoutMs: options?.timeoutMs ?? timeoutMs,
-      fetch: config?.backend === "lightning" ? lightningFetch(config, options?.fetch ?? rwkvFetch) : options?.fetch ?? rwkvFetch,
+      fetch: effectiveConfig?.backend === "lightning" ? lightningFetch(effectiveConfig, options?.fetch ?? rwkvFetch) : options?.fetch ?? rwkvFetch,
       onPayload: async (payload, requestModel) => {
         const failure = repeatedToolFailure(context.messages, repeatFailureLimit);
         // Throw inside pi-ai's stream error handling, before sending another request.
         if (failure) throw new Error(failure);
-        const sanitized = object(payload) ? sanitizeRwkvPayload(payload) : payload;
-        const nextPayload = !object(sanitized)
-          ? sanitized
-          : config?.historyMode === "epoch"
-            ? foldEpochRequest(sanitized, {
-                budgetTokens: config.epochBudgetTokens,
-                ...(config.epochHardSlackTokens !== undefined ? { hardCapTokens: config.epochBudgetTokens + config.epochHardSlackTokens } : {}),
-                ...(config.epochBackboneMaxTokens !== undefined ? { backboneMaxTokens: config.epochBackboneMaxTokens } : {}),
-                keepRecentPairs: config.epochKeepRecentPairs,
-                maxResultTokens: config.epochMaxResultTokens,
-                ...(config.epochPinnedReadTokens !== undefined ? { maxPinnedReadTokens: config.epochPinnedReadTokens } : {}),
-              }).request
-            : config?.historyMode === "worklist"
-              ? foldWorklistRequest(sanitized, {
-                  budgetTokens: config.worklistBudgetTokens,
-                  keepRecentPairs: config.worklistKeepRecentPairs,
-                  foldTriggerTokens: config.worklistFoldTriggerTokens,
-                }).request
-              : config?.historyMode === "working-set"
-                ? foldWorkingSetRequest(sanitized, {
-                    budgetTokens: config.workingSetBudgetTokens,
-                    ...(config.workingSetToolBudgetTokens !== undefined ? { toolBudgetTokens: config.workingSetToolBudgetTokens } : {}),
-                    docChars: config.workingSetDocChars,
-                    ...(config.workingSetExternalizeTokens !== undefined ? { externalizeTokens: config.workingSetExternalizeTokens } : {}),
-                    keepRecentPairs: config.epochKeepRecentPairs,
-                    maxResultTokens: config.epochMaxResultTokens,
-                  }).request
-                : sanitized;
+        const thinkingHistory = effectiveConfig?.thinkingHistory ?? "strip-all";
+        const sanitized = object(payload) ? sanitizeRwkvPayload(payload, thinkingHistory) : payload;
+        const nextPayload = object(sanitized) && effectiveConfig
+          ? foldHistoryRequest(sanitized, effectiveConfig)
+          : sanitized;
         if (object(nextPayload) && Array.isArray(nextPayload.messages)) {
           onPayloadMessages?.(nextPayload.messages as Record<string, any>[]);
         }
         return options?.onPayload ? options.onPayload(nextPayload, requestModel) : nextPayload;
       },
     });
+  };
   return { ...api, stream: wrap("stream"), streamSimple: wrap("streamSimple") };
 }

@@ -44,8 +44,11 @@ export async function registerSubagentTools(pi: ExtensionAPI, parent: "rwkv" | "
   const reviewed = new Map<string, string>();
   let pendingContinue = false;
   pi.on("input", async (event) => {
-    // Native automatic continuation is extension input, not a fresh user task.
-    if (event.source !== "extension") { plan.reset(); reviewed.clear(); pendingContinue = false; }
+    // Native automatic continuation is extension input, not a fresh user task: never append suffixes or wipe plans.
+    if (event.source === "extension") return { action: "continue" };
+    const hasPendingSubagents = manager?.list().some((a) => !a.finishedAt || (a.write && a.state === "completed" && !a.applied && (a.changes?.length ?? 0) > 0)) ?? false;
+    if (!hasPendingSubagents) { plan.reset(); reviewed.clear(); }
+    pendingContinue = false;
     if (!teacher) return { action: "continue" };
     return { action: "transform", text: `${paid ? withDeepSeekChinese(event.text) : event.text}\n\n${PLAN_SUFFIX}`, images: event.images };
   });

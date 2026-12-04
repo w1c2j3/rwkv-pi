@@ -29,6 +29,7 @@ function sendStream(res, deltas, finishReason = "stop") {
 async function endpoint(t, handler, overrides = {}) {
   const requests = [];
   const server = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(404); res.end(); return; }
     let body = "";
     for await (const chunk of req) body += chunk;
     requests.push({ url: req.url, headers: req.headers, body: JSON.parse(body) });

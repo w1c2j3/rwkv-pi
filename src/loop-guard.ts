@@ -9,37 +9,102 @@ export function canonical(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-/** Stop unchanged failed single-tool turns, not repeated words or successful polling.
+/**
+ * Unified tool error observation classifier shared across `transport.ts`, `epoch.ts`, and `worklist.ts`.
+ * Covers Pi native validation errors, `line-edit.ts` / `tolerant-tools.ts` edit rejections, and non-zero exits.
+ */
+export function isToolErrorObservation(trimmed: string): boolean {
+  return /^(?:Error:|RWKV_|Tool .* (?:not found|failed)|Validation failed for tool|Invalid arguments for tool|Could not (?:find|apply)|Your edits? in .* (?:was|were) NOT applied|Cannot (?:edit|insert)|No edit needed|ENOENT:|invalid |unknown )/i.test(trimmed)
+    || /Command exited with code [1-9]\d*/i.test(trimmed);
+}
+
+/** Extract a contiguous `(assistant, toolResult[])` batch ending at `endIndex`, returning the next cursor before the assistant. */
+function readToolBatchBackwards(
+  messages: readonly Message[],
+  endIndex: number,
+): { assistant: Extract<Message, { role: "assistant" }>; results: Extract<Message, { role: "toolResult" }>[]; prevIndex: number } | undefined {
+  if (endIndex < 1 || messages[endIndex]?.role !== "toolResult") return undefined;
+  const results: Extract<Message, { role: "toolResult" }>[] = [];
+  let cur = endIndex;
+  while (cur >= 0 && messages[cur]?.role === "toolResult") {
+    results.unshift(messages[cur] as Extract<Message, { role: "toolResult" }>);
+    cur--;
+  }
+  const assistant = messages[cur];
+  if (assistant?.role !== "assistant") return undefined;
+  return { assistant, results, prevIndex: cur - 1 };
+}
+
+/** Stop unchanged failed turns (single-call or multi-tool batches) and repeated TARGET_GUARD blocks.
  * Read native messages before OpenAI serialization drops toolResult.isError.
- * A user message, different operation/result, success, or multi-tool batch breaks the streak.
  */
 export function repeatedToolFailure(messages: readonly Message[], limit = 3): string | undefined {
   if (limit === 0) return;
   let callFingerprint: string | undefined;
   let resultFingerprint: string | undefined;
+  let targetGuardKey: string | undefined;
+  let targetGuardCount = 0;
+  let sameCallCount = 0;
   let toolName = "";
-  for (let count = 0, index = messages.length - 1; count < limit; count++, index -= 2) {
-    const result = messages[index];
-    const assistant = messages[index - 1];
-    if (result?.role !== "toolResult" || !result.isError || assistant?.role !== "assistant"
-      || assistant.stopReason !== "toolUse") return;
-    const calls = assistant.content.filter(block => block.type === "toolCall");
-    const call = calls[0];
-    if (calls.length !== 1 || !call || call.id !== result.toolCallId || call.name !== result.toolName) return;
-    const curCall = canonical([call.name, call.arguments]);
-    if (callFingerprint !== undefined && curCall !== callFingerprint) return;
-    callFingerprint = curCall;
-    const blockedByRepeatGuard = result.content.some(
-      part => part.type === "text" && part.text.startsWith(REPEAT_GUARD_PREFIX),
-    );
-    if (!blockedByRepeatGuard) {
-      const curRes = canonical(result.content);
-      if (resultFingerprint !== undefined && curRes !== resultFingerprint) return;
-      resultFingerprint = curRes;
+  let cursor = messages.length - 1;
+
+  for (let step = 0; step < limit; step++) {
+    const batch = readToolBatchBackwards(messages, cursor);
+    if (!batch || batch.assistant.stopReason !== "toolUse") break;
+    cursor = batch.prevIndex;
+    const calls = batch.assistant.content.filter(block => block.type === "toolCall");
+    if (!calls.length || calls.length !== batch.results.length) break;
+    if (!batch.results.every(r => r.isError)) break;
+    const callById = new Map(calls.map(c => [c.id, c]));
+    if (!batch.results.every(r => { const c = callById.get(r.toolCallId); return Boolean(c && c.name === r.toolName); })) break;
+
+    const allTargetGuard = batch.results.every(r => r.content.some(p => p.type === "text" && p.text.startsWith(TARGET_GUARD_PREFIX)));
+    if (allTargetGuard && calls.length === 1) {
+      const t = targetOf(calls[0]!.arguments);
+      const key = `${calls[0]!.name}\0${t ?? ""}`;
+      if (targetGuardKey === undefined || targetGuardKey === key) {
+        targetGuardKey = key;
+        targetGuardCount++;
+        toolName = calls[0]!.name;
+      } else {
+        targetGuardCount = 0;
+      }
+    } else {
+      targetGuardCount = 0;
     }
-    toolName = call.name;
+
+    const curCall = canonical(calls.map(c => [c.name, c.arguments]));
+    const allBlockedByGuard = batch.results.every(r =>
+      r.content.some(part => part.type === "text" && (part.text.startsWith(REPEAT_GUARD_PREFIX) || part.text.startsWith(TARGET_GUARD_PREFIX))),
+    );
+    if (callFingerprint === undefined || curCall === callFingerprint) {
+      let resMatches = true;
+      if (!allBlockedByGuard) {
+        const curRes = canonical(batch.results.map(r => r.content));
+        if (resultFingerprint !== undefined && curRes !== resultFingerprint) resMatches = false;
+        else resultFingerprint = curRes;
+      }
+      if (resMatches) {
+        callFingerprint = curCall;
+        sameCallCount++;
+        toolName = calls.map(c => c.name).join("+");
+      } else {
+        sameCallCount = 0;
+      }
+    } else {
+      sameCallCount = 0;
+    }
+
+    if (sameCallCount === 0 && targetGuardCount === 0) break;
   }
-  return `RWKV_TOOL_LOOP: ${toolName} 连续 ${limit} 次以相同参数返回相同错误，已停止本轮。请根据错误更换操作或补充指令后继续。`;
+
+  if (sameCallCount >= limit) {
+    return `RWKV_TOOL_LOOP: ${toolName} 连续 ${limit} 次以相同参数返回相同错误，已停止本轮。请根据错误更换操作或补充指令后继续。`;
+  }
+  if (targetGuardCount >= limit) {
+    return `RWKV_TOOL_LOOP: ${toolName} 对同一目标连续 ${limit} 次触发目标失败拦截仍未修正，已停止本轮。请先重新读取目标文件或更换策略后继续。`;
+  }
+  return;
 }
 
 /** Block a tool call identical (name + arguments) to the immediately preceding `limit` single-call
@@ -53,10 +118,13 @@ export const WORKLIST_SPIN_PREFIX = "RWKV_WORKLIST_SPIN:";
 const WORKLIST_NAMES = new Set(["todo_plan", "todo_update"]);
 
 const targetOf = (args: unknown): string | undefined => {
-  const obj = args as { path?: unknown; url?: unknown } | undefined;
-  const path = obj?.path;
-  if (typeof path === "string" && path.trim()) return path.trim().replace(/^\.\//, "");
-  const url = obj?.url;
+  const obj = args as Record<string, unknown> | undefined;
+  if (!obj || typeof obj !== "object") return undefined;
+  const rawPath = obj.path ?? obj.file_path ?? obj.filepath ?? obj.filePath ?? obj.filename ?? obj.file;
+  if (typeof rawPath === "string" && rawPath.trim()) {
+    return rawPath.trim().replaceAll("\\", "/").replace(/^\/workspace\//, "").replace(/^\.\//, "");
+  }
+  const url = obj.url;
   if (typeof url === "string" && url.trim()) return url.trim();
   return undefined;
 };
@@ -106,34 +174,62 @@ export function repeatedTargetFailure(
   return;
 }
 
-export function repeatedIdenticalCall(messages: readonly Message[], name: string, args: unknown, limit = 2): string | undefined {
+export function repeatedIdenticalCall(
+  messages: readonly Message[],
+  name: string,
+  args: unknown,
+  limit = 2,
+  options?: { isFileUnseen?: (path: string) => boolean },
+): string | undefined {
   if (limit === 0) return;
+  // Never deadlock when Epoch/Worklist folded a file out of active context and the model legitimately re-reads it.
+  if ((name === "read" || name === "read_file") && options?.isFileUnseen) {
+    const readTarget = targetOf(args);
+    if (readTarget && options.isFileUnseen(readTarget)) return;
+  }
   const target = canonical([name, args]);
   let index = messages.length - 1;
   // The current assistant turn (containing this call) may already be in the context.
   if (messages[index]?.role === "assistant") index--;
 
-  // Collect recent unblocked single-tool turns from newest to oldest, stopping at any user message or multi-tool batch.
+  // Collect recent unblocked tool turns from newest to oldest, supporting both single-tool and multi-tool batches.
   const recent: { callKey: string; resultKey: string; isError: boolean }[] = [];
   let prevWasRepeatGuardBlock = false;
-  for (let cur = index; cur >= 1 && recent.length < limit * 2; cur -= 2) {
-    const toolResult = messages[cur];
-    const assistant = messages[cur - 1];
-    if (toolResult?.role !== "toolResult" || assistant?.role !== "assistant") break;
-    const calls = assistant.content.filter(block => block.type === "toolCall");
-    const call = calls[0];
-    if (calls.length !== 1 || !call || call.id !== toolResult.toolCallId) break;
+  let cur = index;
+  while (cur >= 1 && recent.length < limit * 2) {
+    const batch = readToolBatchBackwards(messages, cur);
+    if (!batch) break;
+    cur = batch.prevIndex;
+    const calls = batch.assistant.content.filter(block => block.type === "toolCall");
+    if (!calls.length || calls.length !== batch.results.length) break;
     // An earlier block by this guard is neutral: it carries no new observation.
-    const blocked = toolResult.isError && toolResult.content.some(part => part.type === "text" && part.text.startsWith(REPEAT_GUARD_PREFIX));
+    const blocked = batch.results.every(
+      r => r.isError && r.content.some(part => part.type === "text" && part.text.startsWith(REPEAT_GUARD_PREFIX)),
+    );
     if (blocked) {
       if (recent.length === 0) prevWasRepeatGuardBlock = true;
       continue;
     }
-    recent.push({
-      callKey: canonical([call.name, call.arguments]),
-      resultKey: canonical([toolResult.isError, toolResult.content]),
-      isError: Boolean(toolResult.isError),
-    });
+    if (calls.length === 1) {
+      const call = calls[0]!;
+      const toolResult = batch.results[0]!;
+      if (call.id !== toolResult.toolCallId) break;
+      recent.push({
+        callKey: canonical([call.name, call.arguments]),
+        resultKey: canonical([toolResult.isError, toolResult.content]),
+        isError: Boolean(toolResult.isError),
+      });
+    } else {
+      // Multi-tool batch: match if this exact call + result appeared identically in the batch.
+      const matchingCall = calls.find(c => canonical([c.name, c.arguments]) === target);
+      const matchingRes = matchingCall ? batch.results.find(r => r.toolCallId === matchingCall.id) : undefined;
+      if (!matchingCall || !matchingRes) break;
+      recent.push({
+        callKey: canonical([matchingCall.name, matchingCall.arguments]),
+        resultKey: canonical([matchingRes.isError, matchingRes.content]),
+        isError: Boolean(matchingRes.isError),
+      });
+    }
   }
 
   // 1. Consecutive identical calls (`A -> A -> [A]`): intercepts both repeated identical successes and

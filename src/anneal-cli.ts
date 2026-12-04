@@ -307,16 +307,8 @@ async function runCompiledDatasetMode(opts: {
       (a.orderKey[0] - b.orderKey[0])
       || (a.orderKey[1] - b.orderKey[1])
       || (a.orderKey[2] - b.orderKey[2]));
+    // Populate `trajectoryHistory` strictly causally (span k only sees states from spans 0..k-1) to prevent future-span leakage.
     const trajectoryHistory: TrajectoryHistory = new Map();
-    if (items.length > 1) {
-      for (const item of items) {
-        convertPackedSpanRow(item.row, {
-          rejectBlindEdits: false,
-          augmentRecovery: "none",
-          trajectoryHistory,
-        });
-      }
-    }
     for (const item of items) {
       const preCheckHasEdit = item.rawLine.includes('\\"name\\":\\"edit\\"') || item.rawLine.includes('"name":"edit"');
       let augmentMode: "none" | "unread_first" | "anchor_mismatch" | "boundary_dup" | "noop_recovery" = "none";
@@ -563,16 +555,8 @@ async function runShardPoolOrJsonlMode(opts: {
       (a.orderKey[0] - b.orderKey[0])
       || (a.orderKey[1] - b.orderKey[1])
       || (a.orderKey[2] - b.orderKey[2]));
+    // Populate `trajectoryHistory` strictly causally (span k only sees states from spans 0..k-1) to prevent future-span leakage.
     const trajectoryHistory: TrajectoryHistory = new Map();
-    if (items.length > 1) {
-      for (const item of items) {
-        convertPackedSpanRow(item.row, {
-          rejectBlindEdits: false,
-          augmentRecovery: "none",
-          trajectoryHistory,
-        });
-      }
-    }
     for (const item of items) {
       const preCheckHasEdit = item.rawLine.includes('\\"name\\":\\"edit\\"') || item.rawLine.includes('"name":"edit"');
       let augmentMode: "none" | "unread_first" | "anchor_mismatch" | "boundary_dup" | "noop_recovery" = "none";

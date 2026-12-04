@@ -70,8 +70,8 @@ export interface Subagent {
   recentTools?: SubagentToolTrace[];
 }
 
-// Version-control internals and interpreter caches are never reported or applied as changes.
-const IGNORED_DIRS = new Set([".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"]);
+// Version-control internals, dependencies, and interpreter caches are never reported or applied as changes.
+const IGNORED_DIRS = new Set([".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"]);
 const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 
 /** Regular files and symlinks under root, excluding .git internals, with content hashes. */
@@ -96,7 +96,7 @@ function textOf(message: any): string {
 }
 
 /** The pi command the rwkv-pi CLI uses, in non-interactive JSON mode. */
-function piCommand(task: string): { command: string; args: string[]; source?: string } {
+function piCommand(task: string, write: boolean): { command: string; args: string[]; source?: string } {
   const config = readConfig();
   const defaultSource = fileURLToPath(new URL("../.upstream/pi", import.meta.url));
   const source = process.env.RWKV_PI_SOURCE !== undefined
@@ -109,11 +109,13 @@ function piCommand(task: string): { command: string; args: string[]; source?: st
   const preload = source ? ["--import", pathToFileURL(join(source, "packages/coding-agent/src/experimental/source-resolver.ts")).href] : [];
   const extension = fileURLToPath(new URL("./extension.js", import.meta.url));
   const webTools = process.env.RWKV_WEB_API_KEY?.trim() ? ["web_search", "web_fetch"] : [];
+  const baseTools = write ? [...SUBAGENT_TOOLS] : SUBAGENT_TOOLS.filter((t) => t !== "write" && t !== "edit");
+  const worklistTools = config.historyMode === "worklist" ? ["todo_plan", "todo_update"] : [];
   return {
     command: process.execPath,
     ...(source ? { source } : {}),
     args: [...preload, piCli, "--no-extensions", "--extension", extension, "--provider", "rwkv", "--model", config.modelId, "--thinking", "high",
-      "--tools", [...SUBAGENT_TOOLS, ...webTools].join(","), "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-mcp",
+      "--tools", [...baseTools, ...webTools, ...worklistTools].join(","), "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-mcp",
       "--mode", "json", "-p", "--no-session", task],
   };
 }
@@ -211,7 +213,16 @@ export class SubagentManager {
     let mount: string[] = ["--ro-bind", this.cwd, this.inner];
     if (agent.write) {
       const fork = join(agent.dir, "workspace");
-      cpSync(this.cwd, fork, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+      cpSync(this.cwd, fork, {
+        recursive: true,
+        preserveTimestamps: true,
+        verbatimSymlinks: true,
+        filter: (src) => {
+          const rel = relative(this.cwd, src);
+          if (!rel) return true;
+          return !rel.split("/").some((part) => part === "node_modules" || part === ".venv" || part === "venv");
+        },
+      });
       this.bases.set(agent.id, manifest(fork));
       mount = ["--bind", fork, this.inner];
     }
@@ -223,7 +234,7 @@ export class SubagentManager {
         task = task.replace(/(?<![\w.-])\/workspace(?=\/|$|[\s"'`),;:])/g, this.inner);
       }
     }
-    const { command, args, source } = piCommand(task);
+    const { command, args, source } = piCommand(task, agent.write);
     // Child subagent is already isolated inside SubagentManager's bwrap; disable nested bwrap and /rwkv-subagent recursion,
     // and assign each concurrent child its own sticky X-RWKV-Session-Id prefix-cache slot.
     const env: NodeJS.ProcessEnv = {
@@ -237,9 +248,13 @@ export class SubagentManager {
     for (const key of Object.keys(env)) {
       if (key.startsWith("TEACHER_") || key.startsWith("DEEPSEEK_") || key.startsWith("STEP_") || key === "RWKV_SUBAGENT_AUTO") delete env[key];
     }
-    // A read-only host mount still permits reading files: mask the paid main-agent key as well.
-    const mainKey = process.env.TEACHER_API_KEY_FILE;
-    const hiddenKeys = mainKey && existsSync(mainKey) ? ["--ro-bind", "/dev/null", resolve(mainKey)] : [];
+    // A read-only host mount still permits reading files: mask known paid main-agent key files.
+    const keyCandidates = [
+      process.env.TEACHER_API_KEY_FILE,
+      join(homedir(), ".config", "rwkv-pi", "deepseek.key"),
+      join(homedir(), ".config", "rwkv-pi-paid-pilot", "deepseek.key"),
+    ].filter((p): p is string => Boolean(p && existsSync(p)));
+    const hiddenKeys = [...new Set(keyCandidates.map((p) => resolve(p)))].flatMap((p) => ["--ro-bind", "/dev/null", p]);
     const sandboxed = this.limits.sandbox === "bwrap";
     const rootMounts = this.limits.runtimePaths
       ? ["--tmpfs", "/", ...["/usr", "/bin", "/lib", "/lib64", "/etc", ...this.limits.runtimePaths]
@@ -432,13 +447,32 @@ export class SubagentManager {
     const agent = this.list([id])[0]!;
     if (!agent.write) throw new Error(`${id} is read-only; nothing to apply.`);
     if (!agent.finishedAt) throw new Error(`${id} is still ${agent.state}; wait for it first.`);
+    if (agent.state !== "completed") throw new Error(`${id} finished with state "${agent.state}"; refusing to apply incomplete changes.`);
     const base = this.bases.get(id)!;
     const fork = join(agent.dir, "workspace");
+    const rootAbs = resolve(this.cwd);
     const wanted = files?.length ? new Set(files) : undefined;
-    const applied: FileChange[] = [], conflicts: string[] = [];
-    for (const change of agent.changes ?? []) {
-      if (wanted && !wanted.has(change.path)) continue;
-      const target = join(this.cwd, change.path);
+    const selected = (agent.changes ?? []).filter((c) => !wanted || wanted.has(c.path));
+
+    // Pre-flight ALL conflict checks and symlink-escape validations BEFORE mutating the workspace.
+    const ready: FileChange[] = [];
+    const conflicts: string[] = [];
+    for (const change of selected) {
+      const target = resolve(rootAbs, change.path);
+      if (target !== rootAbs && !target.startsWith(rootAbs + "/")) {
+        throw new Error(`Refusing to apply path outside workspace: ${change.path}`);
+      }
+      if (change.kind !== "deleted") {
+        const src = join(fork, change.path);
+        const srcStat = lstatSync(src);
+        if (srcStat.isSymbolicLink()) {
+          const linkTarget = readlinkSync(src);
+          const resolvedLink = resolve(dirname(target), linkTarget);
+          if (resolvedLink !== rootAbs && !resolvedLink.startsWith(rootAbs + "/")) {
+            throw new Error(`Refusing to apply symlink escaping workspace: ${change.path} -> ${linkTarget}`);
+          }
+        }
+      }
       let current: string | undefined;
       try {
         const st = lstatSync(target);
@@ -446,9 +480,27 @@ export class SubagentManager {
       } catch (e: any) {
         if (e?.code !== "ENOENT") throw e;
       }
-      if (current !== base.get(change.path)) { conflicts.push(change.path); continue; }
-      if (change.kind === "deleted") unlinkSync(target);
-      else { mkdirSync(dirname(target), { recursive: true }); rmSync(target, { force: true }); cpSync(join(fork, change.path), target, { preserveTimestamps: true, verbatimSymlinks: true }); }
+      if (current !== base.get(change.path)) {
+        conflicts.push(change.path);
+        continue;
+      }
+      ready.push(change);
+    }
+
+    // Apply deletions deepest-first before additions/modifications so dir-to-file replacements never hit EISDIR.
+    const deletions = ready.filter((c) => c.kind === "deleted").sort((a, b) => b.path.split("/").length - a.path.split("/").length);
+    const writes = ready.filter((c) => c.kind !== "deleted");
+    const applied: FileChange[] = [];
+    for (const change of deletions) {
+      const target = join(this.cwd, change.path);
+      rmSync(target, { recursive: true, force: true });
+      applied.push(change);
+    }
+    for (const change of writes) {
+      const target = join(this.cwd, change.path);
+      mkdirSync(dirname(target), { recursive: true });
+      rmSync(target, { recursive: true, force: true });
+      cpSync(join(fork, change.path), target, { preserveTimestamps: true, verbatimSymlinks: true });
       applied.push(change);
     }
     agent.appliedFiles = [...new Set([...(agent.appliedFiles ?? []), ...applied.map(c => c.path)])];

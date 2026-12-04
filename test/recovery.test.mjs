@@ -42,6 +42,7 @@ test("recover mode hands invalid but enveloped calls to pi verbatim; strict mode
 async function endpoint(t, answers, env = {}) {
   const requests = [];
   const server = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(404); res.end(); return; }
     let raw = ""; for await (const part of req) raw += part;
     if (req.url === "/v1/tokens/count") { res.setHeader("content-type", "application/json"); res.end('{"tokens":100}'); return; }
     if (req.url === "/v1/server/stop") { res.end("{}"); return; }
@@ -114,6 +115,7 @@ test("continued identical repeats end the run through the repeated-failure guard
 test("sanitizeRwkvPayload clears failed-turn reasoning to stop cross-turn cloning while keeping successful reasoning", async t => {
   const seen = [];
   const server = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(404); res.end(); return; }
     let raw = ""; for await (const part of req) raw += part;
     if (req.url === "/v1/tokens/count") { res.setHeader("content-type", "application/json"); res.end('{"tokens":100}'); return; }
     if (req.url === "/v1/server/stop") { res.end("{}"); return; }
@@ -132,7 +134,7 @@ test("sanitizeRwkvPayload clears failed-turn reasoning to stop cross-turn clonin
   });
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
-  const config = readConfig({ RWKV_BASE_URL: `http://127.0.0.1:${server.address().port}/v1` });
+  const config = readConfig({ RWKV_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, RWKV_THINKING_HISTORY: "full" });
   const outputDir = await mkdtemp(join(tmpdir(), "rwkv-anticlone-test-")); t.after(() => rm(outputDir, { recursive: true, force: true }));
   const { record } = await runTask({
     schemaVersion: 1, id: "anticlone-fixture", family: "anticlone-fixture", split: "smoke", source: "mock protocol fixture only",
@@ -153,6 +155,7 @@ test("lightningFetch breaks out of streaming <think> repetition loops via server
   const loopSentence = "Wait, I need to check the configuration file carefully before calling any tool now. ";
   const loopedBody = "Initial check looks simple. " + loopSentence.repeat(12);
   const server = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(404); res.end(); return; }
     let raw = ""; for await (const part of req) raw += part;
     const body = JSON.parse(raw);
     if (req.url === "/v1/tokens/count") { res.setHeader("content-type", "application/json"); res.end('{"tokens":100}'); return; }
@@ -175,7 +178,7 @@ test("lightningFetch breaks out of streaming <think> repetition loops via server
   });
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
-  const config = readConfig({ RWKV_BASE_URL: `http://127.0.0.1:${server.address().port}/v1` });
+  const config = readConfig({ RWKV_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, RWKV_THINKING_HISTORY: "full" });
   const outputDir = await mkdtemp(join(tmpdir(), "rwkv-thinkloop-test-")); t.after(() => rm(outputDir, { recursive: true, force: true }));
   const { record } = await runTask({
     schemaVersion: 1, id: "thinkloop-fixture", family: "thinkloop-fixture", split: "smoke", source: "mock protocol fixture only",

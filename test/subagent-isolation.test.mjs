@@ -37,6 +37,7 @@ test("an isolated child sees its own project at an unseen path, not sibling proj
   const outside=join(root,"sibling.txt");
   await writeFile(outside,"outside-marker\n");await writeFile(join(cwd,"input.txt"),"INSIDE\n");
   const server=createServer(async(req,res)=>{
+    if(req.method!=="POST"){res.writeHead(404);res.end();return;}
     let raw="";for await(const c of req)raw+=c;
     if(req.url.endsWith("/tokens/count")){res.end('{"tokens":100}');return;}
     if(req.url.endsWith("/server/stop")){res.end('{}');return;}

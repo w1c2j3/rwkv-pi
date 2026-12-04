@@ -13,6 +13,10 @@ from pathlib import Path
 class Check:
     argv: tuple[str, ...]
     timeout_sec: float
+    kind: str = "command"
+    expected_stdout: str | None = None
+    path: str | None = None
+    expected: str | None = None
 
 
 @dataclass(frozen=True)
@@ -88,10 +92,29 @@ def load(path: str | Path) -> Bundle:
         parts = Path(name).parts
         if not name or not parts or name.startswith(("/", "\\")) or "\\" in name or "\x00" in name or ".." in parts or ":" in name:
             raise ValueError(f"{path}: unsafe workspace path {name!r}")
-    checks = tuple(
-        Check(tuple(c["argv"]), c.get("timeoutMs", 60000) / 1000)
-        for c in task["checks"] if c.get("type") == "command"
-    )
+    parsed_checks: list[Check] = []
+    for c in task["checks"]:
+        ctype = c.get("type")
+        if ctype == "command":
+            parsed_checks.append(
+                Check(
+                    tuple(c["argv"]),
+                    c.get("timeoutMs", 60000) / 1000,
+                    kind="command",
+                    expected_stdout=c.get("expectedStdout"),
+                )
+            )
+        elif ctype == "file_equals":
+            parsed_checks.append(
+                Check(
+                    (),
+                    c.get("timeoutMs", 15000) / 1000,
+                    kind="file_equals",
+                    path=str(c["path"]),
+                    expected=str(c["expected"]),
+                )
+            )
+    checks = tuple(parsed_checks)
     return Bundle(
         id=task_id,
         family=task["family"],

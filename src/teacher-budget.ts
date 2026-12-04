@@ -18,7 +18,8 @@ export async function budgetedTeacher(original: Provider<"openai-completions">) 
   const budget = new PaidTrialBudget({ path, budgetCny: allocation.allocatedMicroCny / 1e6,
     arms: { "deepseek-flash": { provider: "deepseek", baseUrl: "https://api.deepseek.com", input: 2, output: 8 } },
     caps: { deepseek: 1 }, timeoutMs: 180000 });
-  const fetcher = budget.forArm("deepseek-flash", process.env.TEACHER_SESSION_ID || "interactive");
+  const sessionKey = (original as { rwkvPiSessionId?: string }).rwkvPiSessionId || process.env.TEACHER_SESSION_ID || "interactive";
+  const fetcher = budget.forArm("deepseek-flash", sessionKey);
   let requests = 0;
   const maxRequests = envInteger(process.env, "TEACHER_SESSION_MAX_REQUESTS", 64, 1);
   const countedFetch: typeof fetch = async (input, init) => {

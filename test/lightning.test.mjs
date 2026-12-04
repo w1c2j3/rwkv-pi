@@ -73,6 +73,7 @@ test("arbitrary chunk boundaries preserve reasoning and withhold incomplete call
 async function endpoint(t, answers) {
   const requests = [], stops = [], paths = [], headers = [];
   const server = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(404); res.end(); return; }
     let raw = ""; for await (const part of req) raw += part;
     const body = JSON.parse(raw);
     if (req.url === "/v1/tokens/count") { res.setHeader("content-type", "application/json"); res.end('{"tokens":100}'); return; }
@@ -296,6 +297,7 @@ test("in-memory local Lightning tokenizer matches C++ tokenize-native byte-for-b
 
   let remoteCountHits = 0;
   const server = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(404); res.end(); return; }
     for await (const _ of req) { /* drain */ }
     if (req.url === "/v1/tokens/count") {
       remoteCountHits++;
@@ -325,6 +327,7 @@ test("transient HTTP 502/503 on /v1/tokens/count and /v1/batch/completions retri
   let countAttempts = 0;
   let compAttempts = 0;
   const server = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(404); res.end(); return; }
     for await (const _ of req) { /* drain */ }
     if (req.url === "/v1/tokens/count") {
       countAttempts++;
@@ -358,6 +361,7 @@ test("non-repeating runaway thinking exceeding RWKV_MAX_THINKING_TOKENS cancels,
   const requests = [];
   const stops = [];
   const server = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(404); res.end(); return; }
     let raw = ""; for await (const part of req) raw += part;
     const body = JSON.parse(raw);
     if (req.url === "/v1/tokens/count") { res.setHeader("content-type", "application/json"); res.end('{"tokens":100}'); return; }

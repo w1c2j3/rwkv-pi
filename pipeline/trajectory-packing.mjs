@@ -11,11 +11,20 @@ export function normalizeReasoning(message) {
   return m;
 }
 export function packTrajectory(samples,format='xml') {
-  const spans=[];let span;
+  const spans=[];let span;let prevRunId;let prevStep=-Infinity;
   for(const sample of samples){
+    if(sample.runId!==undefined){
+      if(prevRunId!==undefined&&sample.runId!==prevRunId)throw Error('Mixed runId in packTrajectory');
+      prevRunId=sample.runId;
+    }
+    if(typeof sample.step==='number'){
+      if(sample.step<=prevStep)throw Error('Non-monotonic step order in packTrajectory');
+      prevStep=sample.step;
+    }
+    const thinking=sample.generation?.thinkingLevel!=='off';
     const messages=sample.messages.map(normalizeReasoning);
-    const prefix=renderPrompt(messages.slice(0,-1),sample.tools,true,true,format);
-    const full=renderPrompt(messages,sample.tools,true,false,format);
+    const prefix=renderPrompt(messages.slice(0,-1),sample.tools,thinking,true,format);
+    const full=renderPrompt(messages,sample.tools,thinking,false,format);
     if(!full.startsWith(prefix)||full.length===prefix.length)throw Error('Invalid continuation');
     if(!span||!prefix.startsWith(span.text)){
       span={segments:[],text:'',decisions:[],resetReason:span?'request_history_changed':'trajectory_start'};spans.push(span);

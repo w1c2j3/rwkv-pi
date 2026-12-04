@@ -23,6 +23,7 @@ const seenSessionIds = new Set();
 
 async function lightning(t) {
   const server = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(404); res.end(); return; }
     let raw = ""; for await (const part of req) raw += part;
     if (req.url.endsWith("/tokens/count")) { res.setHeader("content-type", "application/json"); res.end('{"tokens":100}'); return; }
     if (req.url.endsWith("/server/stop")) { res.end("{}"); return; }

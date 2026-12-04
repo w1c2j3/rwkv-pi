@@ -207,7 +207,7 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
       const messages = context.context.messages as readonly Message[];
       const { name, arguments: args } = context.toolCall;
       const reason = (worklistMode ? repeatedWorklistSpin(messages, name) : undefined)
-        ?? (identicalCallLimit ? repeatedIdenticalCall(messages, name, args, identicalCallLimit) : undefined)
+        ?? (identicalCallLimit ? repeatedIdenticalCall(messages, name, args, identicalCallLimit, lineTracker ? { isFileUnseen: (p) => !lineTracker.hasTrackedFile(p) } : undefined) : undefined)
         ?? (targetFailureLimit ? repeatedTargetFailure(messages, name, args, targetFailureLimit, effectiveEditMode) : undefined);
       if (reason) return { block: true, reason };
       if (worklistState && !isWorklistTool(name)) worklistState.recordWorkspaceTool();
@@ -231,8 +231,9 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
     }
     let request: Record<string, unknown> = initial;
     // Apply identical Epoch / Worklist compaction for non-RWKV providers (e.g. Teacher data collection),
-    // so captured teacher requests in `run.json` match RWKV student inference byte-for-byte.
-    if (!rwkv.rwkvPiTransportFolded) {
+    // or whenever the caller passed explicit `options.historyMode` / `options.epoch` / `options.worklist` overrides.
+    const hasExplicitFoldOverride = options.historyMode !== undefined || options.epoch !== undefined || options.worklist !== undefined;
+    if (!rwkv.rwkvPiTransportFolded || hasExplicitFoldOverride) {
       if (effectiveHistoryMode === "epoch") {
         request = foldEpochRequest(request, effectiveEpochConfig).request;
       } else if (effectiveHistoryMode === "worklist") {
@@ -242,7 +243,7 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
       }
     }
     let tokenBudget: TokenBudget | undefined;
-    if (options.contextBudget) {
+    if (options.contextBudget && options.contextBudget.backend === "lightning") {
       const prepared = await budgetRwkvRequest(request, options.contextBudget, budgetController.signal);
       request = prepared.request;
       tokenBudget = prepared.budget;

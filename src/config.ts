@@ -2,6 +2,8 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
+export type ThinkingHistoryMode = "strip-all" | "keep-last-1" | "full";
+
 export interface RwkvSamplingConfig {
   temperature?: number;
   topP?: number;
@@ -33,6 +35,8 @@ export interface RwkvConfig {
   editMode: "line" | "text";
   /** epoch (default): zero-tool-intrusion deterministic State Ledger folding at 12k; full: complete conversation history; worklist: Stateful Work List folding (`todo_plan` + `todo_update`); working-set: structure-aware indexed retrieval + sandwich working set. */
   historyMode: "full" | "epoch" | "worklist" | "working-set";
+  /** How prior assistant `<think>` blocks are replayed (`RWKV_THINKING_HISTORY`, default `strip-all`): `strip-all` clears completed `<think>` to `<think></think>` (zero CoT bloat + prefix-cache stability); `keep-last-1` keeps only the most recent turn's `<think>`; `full` replays all `<think>` in active window. */
+  thinkingHistory: ThinkingHistoryMode;
   epochBudgetTokens: number;
   epochHardSlackTokens?: number;
   epochBackboneMaxTokens?: number;
@@ -61,6 +65,8 @@ export interface RwkvConfig {
   maxThinkingTokens?: number;
   /** Max silence between SSE chunks on an open Lightning stream in ms (`RWKV_STREAM_IDLE_TIMEOUT_MS`, default 180000; 0 disables). */
   streamIdleTimeoutMs?: number;
+  /** Optional max wait before the first SSE chunk (prefill) in ms (`RWKV_PREFILL_TIMEOUT_MS`; defaults to `streamIdleTimeoutMs`). */
+  prefillTimeoutMs?: number;
   adapterId?: string;
   adapterVersion?: string;
   adapterScale?: number;
@@ -164,6 +170,8 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
   if (!["line", "text"].includes(editMode)) throw new Error("RWKV_EDIT_MODE must be line or text.");
   const historyMode = env.RWKV_HISTORY_MODE?.trim() || "epoch";
   if (!["full", "epoch", "worklist", "working-set"].includes(historyMode)) throw new Error("RWKV_HISTORY_MODE must be full, epoch, worklist, or working-set.");
+  const thinkingHistory = env.RWKV_THINKING_HISTORY?.trim() || (backend === "lightning" ? "strip-all" : "full");
+  if (!["strip-all", "keep-last-1", "full"].includes(thinkingHistory)) throw new Error("RWKV_THINKING_HISTORY must be strip-all, keep-last-1, or full.");
   const epochBudgetTokens = positiveInteger("RWKV_EPOCH_BUDGET_TOKENS", 12000);
   const epochHardSlackTokens = env.RWKV_EPOCH_HARD_SLACK_TOKENS?.trim() ? envInteger(env, "RWKV_EPOCH_HARD_SLACK_TOKENS", 2800, 0) : undefined;
   const epochBackboneMaxTokens = env.RWKV_EPOCH_BACKBONE_MAX_TOKENS?.trim() ? envInteger(env, "RWKV_EPOCH_BACKBONE_MAX_TOKENS", 4400, 0) : undefined;
@@ -192,6 +200,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
   const vocabPath = env.RWKV_VOCAB_PATH?.trim() || undefined;
   const maxThinkingTokens = envInteger(env, "RWKV_MAX_THINKING_TOKENS", 4096, 0);
   const streamIdleTimeoutMs = envInteger(env, "RWKV_STREAM_IDLE_TIMEOUT_MS", 180_000, 0);
+  const prefillTimeoutMs = env.RWKV_PREFILL_TIMEOUT_MS?.trim() ? envInteger(env, "RWKV_PREFILL_TIMEOUT_MS", 180_000, 0) : undefined;
   const adapterId = env.RWKV_ADAPTER_ID?.trim() || undefined;
   const adapterVersion = env.RWKV_ADAPTER_VERSION?.trim() || undefined;
   const adapterScale = env.RWKV_ADAPTER_SCALE?.trim() ? Number(env.RWKV_ADAPTER_SCALE) : undefined;
@@ -220,6 +229,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
     toolTolerance: toleranceRaw === "1",
     editMode: editMode as RwkvConfig["editMode"],
     historyMode: historyMode as RwkvConfig["historyMode"],
+    thinkingHistory: thinkingHistory as ThinkingHistoryMode,
     epochBudgetTokens,
     ...(epochHardSlackTokens !== undefined ? { epochHardSlackTokens } : {}),
     ...(epochBackboneMaxTokens !== undefined ? { epochBackboneMaxTokens } : {}),
@@ -243,6 +253,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
     ...(vocabPath ? { vocabPath } : {}),
     maxThinkingTokens,
     streamIdleTimeoutMs,
+    ...(prefillTimeoutMs !== undefined ? { prefillTimeoutMs } : {}),
     ...(adapterId ? { adapterId } : {}),
     ...(adapterVersion ? { adapterVersion } : {}),
     ...(adapterScale !== undefined ? { adapterScale } : {}),

@@ -119,7 +119,8 @@ export default async function collaborationExtension(pi: ExtensionAPI): Promise<
     const text = prose(event.message), thinking = prose(event.message, true);
     if (text.length + thinking.length - lastProseCheck < 256) return;
     lastProseCheck = text.length + thinking.length;
-    const reason = repeatedProse(text) ?? repeatedProse(thinking);
+    // During RWKV phase, `lightning.ts` owns in-stream `<think>` loop/budget self-healing; only abort on visible prose loops here.
+    const reason = repeatedProse(text) ?? (phase === "teacher" ? repeatedProse(thinking) : undefined);
     if (reason) stop(reason, ctx);
   });
   pi.on("message_end", (event, ctx) => {
@@ -154,6 +155,7 @@ export default async function collaborationExtension(pi: ExtensionAPI): Promise<
       try {
         trace?.takeover(reason, teacherModel.id);
         if (!await pi.setModel(teacherModel)) throw new Error(`${teacherLabel} authentication is not configured`);
+        pi.setThinkingLevel(originalThinking === "off" ? "high" : originalThinking);
         phase = "teacher"; detector = new StallDetector(limits, limits.teacherTurns);
         // Native agent_settled defers the new run until the old one has fully unwound.
         pi.sendMessage({ customType: HANDOFF, display: true,
@@ -173,7 +175,19 @@ export default async function collaborationExtension(pi: ExtensionAPI): Promise<
     description: `自动 RWKV→${teacherLabel} 接管：on | off | status | report`,
     handler: async (args, ctx) => {
       switch (args.trim() || "status") {
-        case "off": enabled = false; monitoring = false; pending = undefined; clearTimer(); ctx.ui.notify("自动接管已关闭；当前运行的工具仍由 pi 管理。", "info"); break;
+        case "off":
+          enabled = false;
+          monitoring = false;
+          pending = undefined;
+          clearTimer();
+          if (phase === "teacher") {
+            cancelled = true;
+            ctx.abort();
+            await restore();
+            phase = "idle";
+          }
+          ctx.ui.notify("自动接管已关闭；当前运行的工具仍由 pi 管理。", "info");
+          break;
         case "on": enabled = true; ctx.ui.notify("自动接管已开启，从下一条用户任务开始生效。", "info"); break;
         case "report": if (lastReport) pi.sendMessage({ customType: REPORT, content: lastReport, display: true }); else ctx.ui.notify(`尚无 ${teacherLabel} 接管报告。`, "info"); break;
         default: ctx.ui.notify(`自动接管：${enabled ? "开启" : "关闭"}；当前：${phase === "teacher" ? teacherLabel : phase}；连续错误阈值 ${limits.consecutiveErrors}；轮数预算 RWKV ${limits.rwkvTurns} / ${teacherLabel} ${limits.teacherTurns}。`, "info");

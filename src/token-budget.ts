@@ -1,6 +1,6 @@
 import type { RwkvConfig } from "./config.js";
 import { promptForRequest } from "./prompt.js";
-import { countFast } from "./lightning.js";
+import { countFast, depositPendingPromptCount } from "./lightning.js";
 import { rwkvFetch } from "./transport.js";
 
 export interface TokenBudget {
@@ -23,7 +23,9 @@ export async function budgetRwkvRequest(
   // RWKV prompts are measured only with the Lightning-native tokenizer, on the exact rendered continuation text.
   if (config.backend !== "lightning") throw new Error("RWKV token budgets use the Lightning-native tokenizer; set RWKV_BACKEND=lightning.");
   signal.throwIfAborted();
-  const inputTokens = await countFast(promptForRequest(request, config.toolFormat === "json" ? "json" : "xml").prompt, config, fetcher, signal);
+  const renderedPrompt = promptForRequest(request, config.toolFormat === "json" ? "json" : "xml").prompt;
+  const inputTokens = await countFast(renderedPrompt, config, fetcher, signal);
+  depositPendingPromptCount(config, renderedPrompt, inputTokens);
   const outputTokens = Math.min(desired, config.maxTokens, config.contextWindow - inputTokens);
   if (outputTokens < 1) throw new Error("RWKV context exhausted; input truncation is disabled.");
   return { request: { ...request, max_tokens: outputTokens }, budget: { inputTokens, outputTokens, contextWindow: config.contextWindow, requestedOutputTokens: desired } };

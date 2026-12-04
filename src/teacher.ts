@@ -1,9 +1,24 @@
 // Teacher as a pi provider; Qwen remains the default, DeepSeek is explicit opt-in.
 // Automatic handoff is owned by the collaboration extension, never the RWKV transport.
 import { randomUUID } from "node:crypto";
-import { createProvider, type Model, type Provider } from "@earendil-works/pi-ai";
+import { createProvider, type Model, type Provider, type ProviderStreams } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { readConfig, type RwkvConfig } from "./config.js";
+import { object } from "./tasks.js";
+import { foldHistoryRequest } from "./transport.js";
+
+function withTeacherHistoryFolding(api: ProviderStreams, config: RwkvConfig): ProviderStreams {
+  if (config.historyMode === "full") return api;
+  const wrap = (method: "stream" | "streamSimple"): ProviderStreams["stream"] => (model, context, options) =>
+    api[method](model, context, {
+      ...options,
+      onPayload: async (payload, requestModel) => {
+        const nextPayload = object(payload) ? foldHistoryRequest(payload, config) : payload;
+        return options?.onPayload ? options.onPayload(nextPayload, requestModel) : nextPayload;
+      },
+    });
+  return { ...api, stream: wrap("stream"), streamSimple: wrap("streamSimple") };
+}
 
 export interface TeacherConfig extends RwkvConfig {
   kind?: "qwen" | "deepseek";
@@ -29,13 +44,20 @@ export function readTeacherConfig(env: NodeJS.ProcessEnv = process.env): Teacher
     RWKV_CONTEXT_WINDOW: env.TEACHER_CONTEXT_WINDOW, RWKV_MAX_TOKENS: env.TEACHER_MAX_TOKENS,
     RWKV_EDIT_MODE: env.TEACHER_EDIT_MODE ?? env.RWKV_EDIT_MODE,
     RWKV_HISTORY_MODE: env.TEACHER_HISTORY_MODE ?? env.RWKV_HISTORY_MODE,
+    RWKV_THINKING_HISTORY: env.TEACHER_THINKING_HISTORY ?? "full",
     RWKV_EPOCH_BUDGET_TOKENS: env.TEACHER_EPOCH_BUDGET_TOKENS ?? env.RWKV_EPOCH_BUDGET_TOKENS,
     RWKV_EPOCH_HARD_SLACK_TOKENS: env.TEACHER_EPOCH_HARD_SLACK_TOKENS ?? env.RWKV_EPOCH_HARD_SLACK_TOKENS,
+    RWKV_EPOCH_BACKBONE_MAX_TOKENS: env.TEACHER_EPOCH_BACKBONE_MAX_TOKENS ?? env.RWKV_EPOCH_BACKBONE_MAX_TOKENS,
     RWKV_EPOCH_KEEP_RECENT_PAIRS: env.TEACHER_EPOCH_KEEP_RECENT_PAIRS ?? env.RWKV_EPOCH_KEEP_RECENT_PAIRS,
     RWKV_EPOCH_MAX_RESULT_TOKENS: env.TEACHER_EPOCH_MAX_RESULT_TOKENS ?? env.RWKV_EPOCH_MAX_RESULT_TOKENS,
+    RWKV_EPOCH_PINNED_READ_TOKENS: env.TEACHER_EPOCH_PINNED_READ_TOKENS ?? env.RWKV_EPOCH_PINNED_READ_TOKENS,
     RWKV_WORKLIST_BUDGET_TOKENS: env.TEACHER_WORKLIST_BUDGET_TOKENS ?? env.RWKV_WORKLIST_BUDGET_TOKENS,
     RWKV_WORKLIST_KEEP_RECENT_PAIRS: env.TEACHER_WORKLIST_KEEP_RECENT_PAIRS ?? env.RWKV_WORKLIST_KEEP_RECENT_PAIRS,
     RWKV_WORKLIST_FOLD_TRIGGER_TOKENS: env.TEACHER_WORKLIST_FOLD_TRIGGER_TOKENS ?? env.RWKV_WORKLIST_FOLD_TRIGGER_TOKENS,
+    RWKV_WORKING_SET_BUDGET_TOKENS: env.TEACHER_WORKING_SET_BUDGET_TOKENS ?? env.RWKV_WORKING_SET_BUDGET_TOKENS,
+    RWKV_WORKING_SET_TOOL_BUDGET_TOKENS: env.TEACHER_WORKING_SET_TOOL_BUDGET_TOKENS ?? env.RWKV_WORKING_SET_TOOL_BUDGET_TOKENS,
+    RWKV_WORKING_SET_DOC_CHARS: env.TEACHER_WORKING_SET_DOC_CHARS ?? env.RWKV_WORKING_SET_DOC_CHARS,
+    RWKV_WORKING_SET_EXTERNALIZE_TOKENS: env.TEACHER_WORKING_SET_EXTERNALIZE_TOKENS ?? env.RWKV_WORKING_SET_EXTERNALIZE_TOKENS,
   });
   const sessionId = env.TEACHER_SESSION_ID?.trim() || randomUUID();
   if (/[\r\n\0]/.test(sessionId)) throw new Error("TEACHER_SESSION_ID must not contain control characters.");
@@ -70,12 +92,13 @@ export function createTeacherProvider(config: TeacherConfig = readTeacherConfig(
       ...(deepseek ? { requiresReasoningContentOnAssistantMessages: true } : {}) },
   };
   return Object.assign(createProvider({
-    id: "teacher", models: [model], baseUrl: config.baseUrl, api: openAICompletionsApi(),
+    id: "teacher", models: [model], baseUrl: config.baseUrl, api: withTeacherHistoryFolding(openAICompletionsApi(), config),
     auth: { apiKey: { name: deepseek ? "DeepSeek API" : "Offline teacher", resolve: async () => ({ auth: { apiKey: config.apiKey, headers } }) } },
   }), {
     rwkvPiSessionId: sessionId,
     rwkvPiEditMode: config.editMode,
     rwkvPiHistoryMode: config.historyMode,
+    rwkvPiTransportFolded: config.historyMode !== "full",
     ...(config.historyMode === "epoch" ? {
       rwkvPiEpochConfig: {
         budgetTokens: config.epochBudgetTokens,

@@ -1,7 +1,22 @@
 // Official Step endpoints only. This opt-in provider does not change the local Qwen teacher.
-import { createProvider, type Model, type Provider } from "@earendil-works/pi-ai";
+import { createProvider, type Model, type Provider, type ProviderStreams } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { readConfig, type RwkvConfig } from "./config.js";
+import { object } from "./tasks.js";
+import { foldHistoryRequest } from "./transport.js";
+
+function withStepHistoryFolding(api: ProviderStreams, config: RwkvConfig): ProviderStreams {
+  if (config.historyMode === "full") return api;
+  const wrap = (method: "stream" | "streamSimple"): ProviderStreams["stream"] => (model, context, options) =>
+    api[method](model, context, {
+      ...options,
+      onPayload: async (payload, requestModel) => {
+        const nextPayload = object(payload) ? foldHistoryRequest(payload, config) : payload;
+        return options?.onPayload ? options.onPayload(nextPayload, requestModel) : nextPayload;
+      },
+    });
+  return { ...api, stream: wrap("stream"), streamSimple: wrap("streamSimple") };
+}
 
 export const CHINESE_REASONING_SUFFIX = "语言要求：请使用中文进行推理、分析工具结果并给出最终答复；代码、命令、路径、字段名及必要的原文保持原样。依据实际工具观察推进任务，完成后说明结果和验证情况。";
 export const STEP_PROMPT_VERSION = "pi-native-user-zh-reasoning-v1";
@@ -33,14 +48,22 @@ export function readStepConfig(env: NodeJS.ProcessEnv = process.env): StepConfig
     RWKV_API_KEY: env.STEP_API_KEY, RWKV_API_KEY_FILE: env.STEP_API_KEY_FILE?.trim(),
     RWKV_CONTEXT_WINDOW: env.STEP_CONTEXT_WINDOW?.trim() || (model === "step-5-preview" ? "1000000" : "256000"),
     RWKV_MAX_TOKENS: env.STEP_MAX_TOKENS?.trim() || "16384",
+    RWKV_EDIT_MODE: env.STEP_EDIT_MODE ?? env.RWKV_EDIT_MODE,
     RWKV_HISTORY_MODE: env.STEP_HISTORY_MODE ?? env.RWKV_HISTORY_MODE,
+    RWKV_THINKING_HISTORY: env.STEP_THINKING_HISTORY ?? "full",
     RWKV_EPOCH_BUDGET_TOKENS: env.STEP_EPOCH_BUDGET_TOKENS ?? env.RWKV_EPOCH_BUDGET_TOKENS,
     RWKV_EPOCH_HARD_SLACK_TOKENS: env.STEP_EPOCH_HARD_SLACK_TOKENS ?? env.RWKV_EPOCH_HARD_SLACK_TOKENS,
+    RWKV_EPOCH_BACKBONE_MAX_TOKENS: env.STEP_EPOCH_BACKBONE_MAX_TOKENS ?? env.RWKV_EPOCH_BACKBONE_MAX_TOKENS,
     RWKV_EPOCH_KEEP_RECENT_PAIRS: env.STEP_EPOCH_KEEP_RECENT_PAIRS ?? env.RWKV_EPOCH_KEEP_RECENT_PAIRS,
     RWKV_EPOCH_MAX_RESULT_TOKENS: env.STEP_EPOCH_MAX_RESULT_TOKENS ?? env.RWKV_EPOCH_MAX_RESULT_TOKENS,
+    RWKV_EPOCH_PINNED_READ_TOKENS: env.STEP_EPOCH_PINNED_READ_TOKENS ?? env.RWKV_EPOCH_PINNED_READ_TOKENS,
     RWKV_WORKLIST_BUDGET_TOKENS: env.STEP_WORKLIST_BUDGET_TOKENS ?? env.RWKV_WORKLIST_BUDGET_TOKENS,
     RWKV_WORKLIST_KEEP_RECENT_PAIRS: env.STEP_WORKLIST_KEEP_RECENT_PAIRS ?? env.RWKV_WORKLIST_KEEP_RECENT_PAIRS,
     RWKV_WORKLIST_FOLD_TRIGGER_TOKENS: env.STEP_WORKLIST_FOLD_TRIGGER_TOKENS ?? env.RWKV_WORKLIST_FOLD_TRIGGER_TOKENS,
+    RWKV_WORKING_SET_BUDGET_TOKENS: env.STEP_WORKING_SET_BUDGET_TOKENS ?? env.RWKV_WORKING_SET_BUDGET_TOKENS,
+    RWKV_WORKING_SET_TOOL_BUDGET_TOKENS: env.STEP_WORKING_SET_TOOL_BUDGET_TOKENS ?? env.RWKV_WORKING_SET_TOOL_BUDGET_TOKENS,
+    RWKV_WORKING_SET_DOC_CHARS: env.STEP_WORKING_SET_DOC_CHARS ?? env.RWKV_WORKING_SET_DOC_CHARS,
+    RWKV_WORKING_SET_EXTERNALIZE_TOKENS: env.STEP_WORKING_SET_EXTERNALIZE_TOKENS ?? env.RWKV_WORKING_SET_EXTERNALIZE_TOKENS,
   });
   if (!config.apiKey) throw new Error("The Step API key file is empty.");
   const contextLimit = model === "step-5-preview" ? 1000000 : 256000;
@@ -60,10 +83,12 @@ export function createStepProvider(config: StepConfig = readStepConfig()): Provi
       supportsStrictMode: false, maxTokensField: "max_tokens" },
   };
   return Object.assign(createProvider({
-    id: "stepfun", models: [model], baseUrl: config.baseUrl, api: openAICompletionsApi(),
+    id: "stepfun", models: [model], baseUrl: config.baseUrl, api: withStepHistoryFolding(openAICompletionsApi(), config),
     auth: { apiKey: { name: "StepFun official API key", resolve: async () => ({ auth: { apiKey: config.apiKey } }) } },
   }), {
+    rwkvPiEditMode: config.editMode,
     rwkvPiHistoryMode: config.historyMode,
+    rwkvPiTransportFolded: config.historyMode !== "full",
     ...(config.historyMode === "epoch" ? {
       rwkvPiEpochConfig: {
         budgetTokens: config.epochBudgetTokens,

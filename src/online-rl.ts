@@ -1,3 +1,4 @@
+import { Ajv2020 } from "ajv/dist/2020.js";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
@@ -639,6 +640,37 @@ function extractToolText(result: unknown): string {
   return JSON.stringify(result ?? "");
 }
 
+const rlAjv = new Ajv2020({ strict: false, allErrors: false, coerceTypes: false });
+const rlValidatorCache = new WeakMap<object, ReturnType<Ajv2020["compile"]>>();
+
+function validateRlToolArgs(tool: { parameters?: unknown }, parsedArgs: Record<string, unknown>): string | undefined {
+  const schema = tool.parameters;
+  if (!schema || typeof schema !== "object") return undefined;
+  let validator = rlValidatorCache.get(schema);
+  if (!validator) {
+    try {
+      validator = rlAjv.compile(schema);
+      rlValidatorCache.set(schema, validator);
+    } catch {
+      return undefined;
+    }
+  }
+  if (validator(parsedArgs)) return undefined;
+  const err = validator.errors?.[0];
+  return err ? `${err.instancePath || "/"} ${err.message ?? "schema validation failed"}`.trim() : "schema validation failed";
+}
+
+function resolveMatchedStopText(matchedStop: unknown, text: string): string | undefined {
+  if (typeof matchedStop === "string" && STOP_TEXTS.includes(matchedStop)) return matchedStop;
+  if (matchedStop === 0 && text.endsWith("<EOD>")) return "<EOD>";
+  if (matchedStop !== undefined && matchedStop !== null) {
+    for (const stop of STOP_TEXTS) {
+      if (text.endsWith(stop)) return stop;
+    }
+  }
+  return undefined;
+}
+
 async function executeParsedCall(
   env: ActiveRolloutEnv,
   call: ParsedToolCall,
@@ -661,6 +693,14 @@ async function executeParsedCall(
   } catch (error) {
     return {
       text: `Error: Invalid arguments for ${call.name}: ${error instanceof Error ? error.message : String(error)}`,
+      isError: true,
+      loopBlocked: false,
+    };
+  }
+  const schemaErr = validateRlToolArgs(tool, parsedArgs);
+  if (schemaErr) {
+    return {
+      text: `Validation failed for tool "${call.name}": ${schemaErr}`,
       isError: true,
       loopBlocked: false,
     };
@@ -820,9 +860,7 @@ export async function rolloutTaskGroup(
           let parsedDeltas: Record<string, unknown>[];
           try {
             const pushDeltas = parser.push(item.text);
-            const matchedStop = typeof item.matched_stop === "string" && STOP_TEXTS.includes(item.matched_stop)
-              ? item.matched_stop
-              : undefined;
+            const matchedStop = resolveMatchedStopText(item.matched_stop, item.text);
             const fin = parser.finish(item.finish_reason, matchedStop);
             parsedDeltas = [...pushDeltas, ...fin.deltas];
           } catch (error) {
@@ -1187,8 +1225,18 @@ export async function buildTrainingBatch(
     return out;
   });
 
+  let balancedByRank = samplesByRank;
+  if (cluster.dpWorldSize > 1 && samplesByRank.some((shard) => shard.length === 0)) {
+    // Rebalance episodes round-robin across all DP ranks so no rank receives an empty shard (prevents NCCL deadlock).
+    const allSamples = samplesByRank.flat();
+    balancedByRank = Array.from({ length: cluster.dpWorldSize }, () => [] as TrainSample[]);
+    for (let i = 0; i < allSamples.length; i++) {
+      balancedByRank[i % cluster.dpWorldSize]!.push(allSamples[i]!);
+    }
+  }
+
   return {
-    samplesByRank,
+    samplesByRank: balancedByRank,
     globalTrainedTokens,
     expectedRolloutLoss: -weightedLogprobSum / globalTrainedTokens,
     meanKl: klCount > 0 ? klSum / klCount : 0,
@@ -1350,16 +1398,16 @@ export async function runOnlineRl(cluster: OnlineRlCluster, options: OnlineRlOpt
     const rolloutSeconds = (performance.now() - rolloutStart) / 1000;
 
     const flatGroups = groupsByRank.flat();
-    if (!flatGroups.length) {
+    const totalTrainableEpisodes = flatGroups.reduce((s, g) => s + g.episodes.length, 0);
+    if (!flatGroups.length || (cluster.dpWorldSize > 1 && totalTrainableEpisodes < cluster.dpWorldSize)) {
       consecutiveSkips++;
-      console.warn(`[online-rl] iter=${attemptIter} (completed=${updatesCompleted}/${options.steps}): all ${cluster.dpWorldSize * options.tasksPerRank} slots had zero reward variance after resampling; skipping optimizer step.`);
+      console.warn(`[online-rl] iter=${attemptIter} (completed=${updatesCompleted}/${options.steps}): insufficient informative episodes (${totalTrainableEpisodes} across ${cluster.dpWorldSize} ranks) after resampling; skipping optimizer step.`);
       if (consecutiveSkips >= maxConsecutiveSkips) {
-        console.warn(`[online-rl] aborting after ${consecutiveSkips} consecutive zero-variance batches.`);
+        console.warn(`[online-rl] aborting after ${consecutiveSkips} consecutive skipped batches.`);
         break;
       }
       continue;
     }
-    consecutiveSkips = 0;
 
     const prepared = await buildTrainingBatch(cluster, groupsByRank, options);
     const nextOptStep = cluster.step + 1;
@@ -1378,6 +1426,7 @@ export async function runOnlineRl(cluster: OnlineRlCluster, options: OnlineRlOpt
     let update = updatesCompleted;
 
     if (trainRes.updated) {
+      consecutiveSkips = 0;
       updatesCompleted++;
       update = updatesCompleted;
       const pubStart = performance.now();
@@ -1389,6 +1438,13 @@ export async function runOnlineRl(cluster: OnlineRlCluster, options: OnlineRlOpt
       checkpoint = pub.checkpoint;
       if (directory) lastDirectory = directory;
       if (checkpoint) lastCheckpoint = checkpoint;
+    } else {
+      consecutiveSkips++;
+      console.warn(`[online-rl] iter=${attemptIter}: trainStep returned updated=false (${consecutiveSkips}/${maxConsecutiveSkips}).`);
+      if (consecutiveSkips >= maxConsecutiveSkips) {
+        console.warn(`[online-rl] aborting after ${consecutiveSkips} consecutive non-updating steps.`);
+        break;
+      }
     }
 
     const allEps = flatGroups.flatMap((g) => g.episodes);

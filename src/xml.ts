@@ -1,37 +1,87 @@
-import { Ajv } from "ajv";
+import { Ajv2020 } from "ajv/dist/2020.js";
 import { parseTree, getNodeValue, type Node, type ParseError } from "jsonc-parser";
 import { randomUUID } from "node:crypto";
 import { STOP_TEXTS, type ToolFormat } from "./prompt.js";
 
-const ajv = new Ajv({ strict: false, allErrors: false });
+const ajv = new Ajv2020({ strict: false, allErrors: false });
 const stopLookbehind = Math.max(...STOP_TEXTS.map(stop => stop.length));
 function strictJson(source: string): unknown {
   const errors: ParseError[] = [];
   const tree = parseTree(source, errors, { allowTrailingComma: false, disallowComments: true });
   if (!tree || errors.length) throw new Error("Invalid JSON in XML tool call.");
   function visit(node: Node, depth: number): void {
-    if (depth > 100) throw new Error("Tool arguments exceed nesting limit.");
+    const isContainer = node.type === "object" || node.type === "array";
+    if (isContainer && depth > 100) throw new Error("Tool arguments exceed nesting limit.");
     if (node.type === "object") {
       const keys = node.children?.map(p => p.children?.[0]?.value) ?? [];
       if (new Set(keys).size !== keys.length) throw new Error("Duplicate JSON key.");
     }
     if (node.type === "number" && !Number.isFinite(node.value)) throw new Error("Non-finite JSON number.");
-    for (const child of node.children ?? []) visit(child, depth + 1);
+    const childDepth = isContainer ? depth + 1 : depth;
+    for (const child of node.children ?? []) visit(child, childDepth);
   }
   visit(tree, 0);
   return getNodeValue(tree);
 }
 
+interface FenceState {
+  readonly ch: "`" | "~";
+  readonly len: number;
+}
+
+function updateFenceState(fence: FenceState | undefined, cleanLine: string): { fence: FenceState | undefined; isFenceLine: boolean } {
+  const first = cleanLine[0];
+  if (first !== "`" && first !== "~") return { fence, isFenceLine: false };
+  let n = 0;
+  while (n < cleanLine.length && cleanLine[n] === first) n++;
+  if (n < 3) return { fence, isFenceLine: false };
+  const rest = cleanLine.slice(n).replace(/\r?\n$/, "");
+  if (!fence) {
+    // CommonMark: backtick fence info string cannot contain backticks (prevents inline ```foo``` from opening a fence).
+    if (first === "`" && rest.includes("`")) return { fence: undefined, isFenceLine: false };
+    return { fence: { ch: first, len: n }, isFenceLine: true };
+  }
+  if (fence.ch === first && n >= fence.len && rest.trim() === "") {
+    return { fence: undefined, isFenceLine: true };
+  }
+  return { fence, isFenceLine: false };
+}
+
 export function callStart(text: string, partial = false): number | undefined {
-  let offset = 0, fence: string | undefined;
+  let offset = 0;
+  let fence: FenceState | undefined;
   for (const line of text.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
     const clean = line.replace(/^[ \t]*/, "");
-    const marker = ["```", "~~~"].find(m => clean.startsWith(m));
-    if (marker) fence = fence === marker ? undefined : fence ?? marker;
-    else if (!fence && ["<tool_call>", "<tool_calls>"].some(tag => clean.startsWith(tag) || (partial && tag.startsWith(clean) && clean.length))) return offset + line.length - clean.length;
+    const next = updateFenceState(fence, clean);
+    fence = next.fence;
+    if (next.isFenceLine) {
+      offset += line.length;
+      continue;
+    }
+    if (!fence && ["<tool_call>", "<tool_calls>"].some(tag => clean.startsWith(tag) || (partial && tag.startsWith(clean) && clean.length))) {
+      return offset + line.length - clean.length;
+    }
     offset += line.length;
   }
   return undefined;
+}
+
+/** Locate `closing` tag outside JSON double-quoted string literals so embedded `</tool_call>` inside code args never truncates recovery. */
+function findUnquotedClosingTag(source: string, closing: string, fromIndex = 0): number {
+  let quoted = false;
+  let escape = false;
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i]!;
+    if (quoted) {
+      if (escape) escape = false;
+      else if (c === "\\") escape = true;
+      else if (c === '"') quoted = false;
+      continue;
+    }
+    if (i >= fromIndex && source.startsWith(closing, i)) return i;
+    if (c === '"') quoted = true;
+  }
+  return -1;
 }
 
 /** Parse complete frames only. JSON string contents may themselves contain closing tags.
@@ -74,7 +124,10 @@ export function parseCalls(source: string, tools: any[], choice: any = "auto", r
       if (quoted) { if (escape) escape = false; else if (c === "\\") escape = true; else if (c === '"') quoted = false; }
       else if (c === '"') quoted = true;
       else if (c === "{" || c === "[") depth++;
-      else if (c === "}" || c === "]") { if (--depth === 0) { end = i + 1; break; } }
+      else if (c === "}" || c === "]") {
+        if (depth === 0) break;
+        if (--depth === 0) { end = i + 1; break; }
+      }
     }
     if (end < 0 && !recover) throw new Error("Incomplete XML JSON payload.");
     let value: any;
@@ -84,16 +137,25 @@ export function parseCalls(source: string, tools: any[], choice: any = "auto", r
     else if (value !== undefined && recover && !after) tail = ""; // closing tag missing at the end of the turn
     else {
       if (!recover) throw new Error("Missing XML closing tag.");
-      // Broken JSON or extra braces: the frame runs to the next closing tag (or the end of the turn)
-      // and its argument text is handed to pi verbatim.
-      const close = tail.indexOf(closing, Math.max(end, 0));
+      // Broken JSON or extra braces: scan for the closing tag outside quoted strings so embedded tags survive.
+      const close = findUnquotedClosingTag(tail, closing, Math.max(end, 0));
       const frame = (close < 0 ? tail : tail.slice(0, close)).trim();
       tail = close < 0 ? "" : tail.slice(close + closing.length).trim();
       const head = /^\{\s*"name"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"arguments"\s*:\s*/.exec(frame);
-      if (!head) throw new Error("Invalid JSON in XML tool call.");
-      let raw = frame.slice(head[0].length).trim();
-      if (raw.endsWith("}")) raw = raw.slice(0, -1).trimEnd(); // the envelope object's own brace
-      push(resolveRecoverName(JSON.parse(`"${head[1]}"`)), raw);
+      if (head) {
+        let raw = frame.slice(head[0].length).trim();
+        if (raw.endsWith("}")) raw = raw.slice(0, -1).trimEnd();
+        let name = head[1]!;
+        try { name = JSON.parse(`"${head[1]}"`); } catch { /* keep literal */ }
+        push(resolveRecoverName(name), raw);
+        continue;
+      }
+      // Also recover reversed key order: {"arguments": ..., "name": "..."}
+      const rev = /^\{\s*"arguments"\s*:\s*([\s\S]*?),\s*"name"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}$/.exec(frame);
+      if (!rev) throw new Error("Invalid JSON in XML tool call.");
+      let name = rev[2]!;
+      try { name = JSON.parse(`"${rev[2]}"`); } catch { /* keep literal */ }
+      push(resolveRecoverName(name), rev[1]!.trim());
       continue;
     }
     const batch = opening === "<tool_calls>" ? value : [value];
@@ -140,13 +202,28 @@ export function parseJsonCalls(source: string, tools: any[], choice: any = "auto
   });
 }
 
+function looksLikeJsonToolCallLine(clean: string): boolean {
+  if (clean.startsWith("{")) return true;
+  if (clean.startsWith("[")) {
+    // Exclude ordinary Markdown links `[text](url)`, reference defs `[1]: ...`, checklists `[ ]`, and prose tags `[NOTE] ...`.
+    if (/^\[(?:[^\]"{}]*)\](?:\(|:|\s|$)/.test(clean)) return false;
+    return clean.length === 1 || /^\[\s*(?:\{|$)/.test(clean);
+  }
+  return false;
+}
+
 export function jsonCallStart(text: string): number | undefined {
-  let offset = 0, fence: string | undefined;
+  let offset = 0;
+  let fence: FenceState | undefined;
   for (const line of text.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
     const clean = line.replace(/^[ \t]*/, "");
-    const marker = ["```", "~~~"].find(m => clean.startsWith(m));
-    if (marker) fence = fence === marker ? undefined : fence ?? marker;
-    else if (!fence && (clean.startsWith("{") || clean.startsWith("["))) return offset + line.length - clean.length;
+    const next = updateFenceState(fence, clean);
+    fence = next.fence;
+    if (next.isFenceLine) {
+      offset += line.length;
+      continue;
+    }
+    if (!fence && looksLikeJsonToolCallLine(clean)) return offset + line.length - clean.length;
     offset += line.length;
   }
   return undefined;
@@ -159,28 +236,75 @@ export class ContinuationParser {
   private thinkEnd = -1;
   private reasonSent = 0;
   private textSent = 0;
+  private lastChunkLen = 0;
+  // Incremental O(N) callStart scanner state over completed lines of `text`.
+  private scanLineOffset = 0;
+  private scanFence: FenceState | undefined;
+  private cachedCallStart: number | undefined;
   constructor(private thinking: boolean, private tools: any[], private choice: any = "auto", private format: ToolFormat = "xml", private recover = false) {}
   get inThinking(): boolean { return this.thinking && this.thinkEnd < 0; }
-  private callStart(text: string) { return this.format === "json" ? jsonCallStart(text) : callStart(text, true); }
+  private callStart(text: string, allowIncremental = true): number | undefined {
+    if (!allowIncremental) {
+      return this.format === "json" ? jsonCallStart(text) : callStart(text, true);
+    }
+    if (this.cachedCallStart !== undefined) return this.cachedCallStart;
+    // Advance permanently over newline-terminated lines, then peek the trailing partial line without mutating cursor.
+    while (this.scanLineOffset < text.length) {
+      const nl = text.indexOf("\n", this.scanLineOffset);
+      const isComplete = nl >= 0;
+      const lineEnd = isComplete ? nl + 1 : text.length;
+      const line = text.slice(this.scanLineOffset, lineEnd);
+      const clean = line.replace(/^[ \t]*/, "");
+      const next = updateFenceState(this.scanFence, clean);
+      if (!next.isFenceLine && !next.fence) {
+        const matched = this.format === "json"
+          ? looksLikeJsonToolCallLine(clean)
+          : ["<tool_call>", "<tool_calls>"].some(tag => clean.startsWith(tag) || (tag.startsWith(clean) && clean.length > 0));
+        if (matched) {
+          const pos = this.scanLineOffset + line.length - clean.length;
+          if (isComplete || (this.format === "xml" && (clean.startsWith("<tool_call>") || clean.startsWith("<tool_calls>")))) {
+            this.cachedCallStart = pos;
+          }
+          return pos;
+        }
+      }
+      if (!isComplete) break;
+      this.scanFence = next.fence;
+      this.scanLineOffset = lineEnd;
+    }
+    return undefined;
+  }
   private split() {
     if (!this.thinking) return { reasoning: "", text: this.raw, open: false };
     const prefixLen = 6; // "<think".length
     if (this.thinkStart < 0) {
-      const idx = this.raw.indexOf(">");
-      if (idx >= 0) this.thinkStart = prefixLen + idx;
+      if (this.raw.startsWith("</think>")) {
+        // Empty-thinking shorthand where the stream immediately closes `</think>` without a leading `>`.
+        this.thinkStart = prefixLen - 1;
+        this.thinkEnd = prefixLen;
+      } else {
+        const idx = this.raw.indexOf(">");
+        // Guard against malformed `<think foo</think>` where the first `>` belongs to a later `</think>`.
+        if (idx >= 0 && !(idx >= 7 && this.raw.slice(idx - 7, idx + 1) === "</think>")) {
+          this.thinkStart = prefixLen + idx;
+        }
+      }
     }
-    if (this.thinkEnd < 0) {
-      // Search near the newly appended tail (with 8-char overlap for "</think>") to keep push() O(N).
-      const searchFrom = Math.max(0, this.raw.length - 8 - this.lastChunkLen);
+    if (this.thinkStart >= 0 && this.thinkEnd < 0) {
+      // Search near the newly appended tail (with 8-char overlap for "</think>") to keep push() O(N),
+      // strictly after `thinkStart` so `end > start` is guaranteed.
+      const minRawIdx = this.thinkStart - prefixLen + 1;
+      const searchFrom = Math.max(minRawIdx, this.raw.length - 8 - this.lastChunkLen);
       const rawIdx = this.raw.indexOf("</think>", searchFrom);
-      if (rawIdx >= 0) this.thinkEnd = prefixLen + rawIdx;
+      if (rawIdx >= minRawIdx) this.thinkEnd = prefixLen + rawIdx;
     }
     const start = this.thinkStart;
     const end = this.thinkEnd;
     const fullLen = prefixLen + this.raw.length;
     if (start < 0) return { reasoning: "", text: "", open: true };
     if (end < 0) {
-      const safeEnd = Math.max(start + 1, fullLen - 8) - prefixLen;
+      const hold = Math.max(8, stopLookbehind);
+      const safeEnd = Math.max(start + 1, fullLen - hold) - prefixLen;
       return { reasoning: this.raw.slice(start + 1 - prefixLen, safeEnd), text: "", open: true };
     }
     return {
@@ -189,7 +313,6 @@ export class ContinuationParser {
       open: false,
     };
   }
-  private lastChunkLen = 0;
   push(chunk: string): Record<string, unknown>[] {
     this.raw += chunk;
     this.lastChunkLen = chunk.length;
@@ -213,16 +336,33 @@ export class ContinuationParser {
       if (this.thinkEnd >= 0 && this.thinkEnd - 6 + 8 > this.raw.length) this.thinkEnd = -1;
     }
     this.lastChunkLen = this.raw.length;
-    const { text, open } = this.split();
-    const start = this.callStart(text);
+    const { reasoning, text, open } = this.split();
+    const start = this.callStart(text, false);
     if (open && reason !== "length") throw new Error("Unclosed reasoning block.");
     if (start !== undefined && reason !== "stop") throw new Error("Truncated tool call; execution refused.");
-    const calls = start === undefined ? [] : (this.format === "json" ? parseJsonCalls(text.slice(start), this.tools, this.choice) : parseCalls(text.slice(start), this.tools, this.choice, this.recover));
+    let calls: any[] = [];
+    if (start !== undefined) {
+      if (this.format === "json") {
+        const candidate = text.slice(start);
+        try {
+          calls = parseJsonCalls(candidate, this.tools, this.choice);
+        } catch (err) {
+          const looksIntentional = /"type"\s*:\s*"toolCall"|"arguments"\s*:/.test(candidate);
+          if (looksIntentional || !this.recover) throw err;
+          calls = [];
+        }
+      } else {
+        calls = parseCalls(text.slice(start), this.tools, this.choice, this.recover);
+      }
+    }
     if (!calls.length && (this.choice === "required" || typeof this.choice === "object") && reason === "stop") throw new Error("Required tool call missing.");
     const deltas: Record<string, unknown>[] = [];
     if (open) {
       const full = "<think" + this.raw, pos = full.indexOf(">");
-      if (pos >= 0) deltas.push({ reasoning_content: full.slice(pos + 1 + this.reasonSent) });
+      if (pos >= 0 && pos >= 6) deltas.push({ reasoning_content: full.slice(pos + 1 + this.reasonSent) });
+    } else if (reasoning.length > this.reasonSent) {
+      deltas.push({ reasoning_content: reasoning.slice(this.reasonSent) });
+      this.reasonSent = reasoning.length;
     }
     const end = calls.length ? start! : text.length;
     if (end > this.textSent) deltas.push({ content: text.slice(this.textSent, end) });

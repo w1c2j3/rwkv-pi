@@ -130,7 +130,7 @@ test("epoch mode: folds older steps into deterministic State Ledger, pins unedit
 });
 
 test("epoch mode: end-to-end harness + buildDataset SFT export with ZERO extra tools in prompt", async () => {
-  const big = "line content for realistic module ".repeat(110);
+  const big = "line content for realistic module ".repeat(260);
   const server = await mockServer((_body, index) => {
     if (index === 1) return { deltas: [{ reasoning_content: "Read a.txt." }, toolCall("read", { path: "a.txt" }, "e1")], finish: "tool_calls" };
     if (index === 2) return { deltas: [{ reasoning_content: "Read input.txt." }, toolCall("read", { path: "input.txt" }, "e2")], finish: "tool_calls" };

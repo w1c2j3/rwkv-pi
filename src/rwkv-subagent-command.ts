@@ -494,9 +494,10 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
         const m = getManager(ctx);
         const agent = m.list([params.id])[0]!;
         if (!agent.finishedAt) throw new Error("请先通过 subagent_wait 等待该子任务完成。");
-        const diff = m.diff(params.id);
-        reviewed.set(params.id, diff);
-        return { content: [{ type: "text" as const, text: diff }], details: undefined };
+        const fullDiff = m.diff(params.id, Infinity);
+        reviewed.set(params.id, fullDiff);
+        const displayDiff = fullDiff.length > 12000 ? `${fullDiff.slice(0, 12000)}\n… diff truncated (${fullDiff.length} chars)` : fullDiff;
+        return { content: [{ type: "text" as const, text: displayDiff }], details: undefined };
       },
     });
 
@@ -509,7 +510,7 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
       parameters: Type.Object({ id: Type.String(), files: Type.Optional(Type.Array(Type.String())) }),
       async execute(_id, params, _signal, _update, ctx) {
         const m = getManager(ctx);
-        if (!reviewed.has(params.id) || reviewed.get(params.id) !== m.diff(params.id)) {
+        if (!reviewed.has(params.id) || reviewed.get(params.id) !== m.diff(params.id, Infinity)) {
           throw new Error("请先调用 subagent_diff 审查最新补丁后再执行 subagent_apply。");
         }
         const applied = m.apply(params.id, params.files);
@@ -656,8 +657,11 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
     lastCtx = ctx;
     syncInactiveWhenDisabled();
     await maybeAutoEnable(ctx);
-    plan.reset();
-    reviewed.clear();
+    const hasPending = manager?.list().some((a) => !a.finishedAt || (a.write && a.state === "completed" && !a.applied && (a.changes?.length ?? 0) > 0)) ?? false;
+    if (!hasPending) {
+      plan.reset();
+      reviewed.clear();
+    }
     subagentsCountAtTurnStart = manager?.list().length ?? 0;
     const liveTools = pi.getActiveTools();
     if (event?.systemPromptOptions && Array.isArray(event.systemPromptOptions.selectedTools)) {

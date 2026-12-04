@@ -11,19 +11,17 @@ import {
   type ResourceLoader, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { readConfig, type RwkvConfig } from "./config.js";
-import { foldEpochRequest } from "./epoch.js";
 import { repeatedIdenticalCall, repeatedTargetFailure, repeatedWorklistSpin } from "./loop-guard.js";
 import { promptVersion } from "./prompt.js";
 import { runtimeProvenance } from "./provenance.js";
 import { createRwkvProvider } from "./provider.js";
 import { object } from "./tasks.js";
-import { budgetRwkvRequest, type TokenBudget } from "./token-budget.js";
+import { budgetRwkvRequest } from "./token-budget.js";
 import { createLineModeTools, type EditMode, LineViewTracker } from "./line-edit.js";
 import { MAX_LISTED_FILES, SKIPPED_DIRECTORIES, TOLERANT_TOOL_NAMES, withTolerance, type WorkspaceFs } from "./tolerant-tools.js";
 import { DEFAULT_PI_TOOLS, parseToolList, PI_TOOL_NAMES, type PiToolName } from "./tools.js";
-import { createWebTools } from "./web-tools.js";
-import { createWorklistTools, foldWorklistRequest, isWorklistTool, PiWorklistState, WORKLIST_TOOL_NAMES } from "./worklist.js";
-import { foldWorkingSetRequest } from "./working-set.js";
+import { createWebToolsController } from "./web-tools.js";
+import { createWorklistTools, isWorklistTool, PiWorklistState, WORKLIST_TOOL_NAMES } from "./worklist.js";
 
 const byCodePoint = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -637,8 +635,9 @@ export class HarborImageCache {
       this.imageRefs.set(prepared.imageTag, imageLeft);
     }
     if (cleanupContextImages && prepared.isContextSpecific && left <= 0 && imageLeft <= 0) {
-      await runProcess("docker", ["image", "rm", "-f", prepared.imageTag], { timeoutMs: 30_000 }).catch(() => {});
+      // Delete inFlight entry synchronously BEFORE removing the image so concurrent prepare() never hits a deleted tag.
       this.inFlight.delete(prepared.imageTag);
+      await runProcess("docker", ["image", "rm", "-f", prepared.imageTag], { timeoutMs: 30_000 }).catch(() => {});
     }
   }
 
@@ -661,11 +660,15 @@ export interface EndpointLease {
   endpoint: string;
   sessionId: string;
   release: () => void;
+  reportSuccess: () => void;
+  reportFailure: () => void;
 }
 
 export class EndpointPool {
   private readonly endpoints: string[];
   private readonly active: number[];
+  private readonly consecutiveFailures: number[];
+  private readonly cooldownUntil: number[];
   private rrCursor = 0;
 
   constructor(rawEndpoints: readonly string[], env: NodeJS.ProcessEnv = process.env) {
@@ -673,17 +676,50 @@ export class EndpointPool {
     if (!cleaned.length) throw new Error("At least one RWKV endpoint URL is required.");
     this.endpoints = cleaned.map((url) => readConfig({ ...env, RWKV_BASE_URL: url }).baseUrl);
     this.active = this.endpoints.map(() => 0);
+    this.consecutiveFailures = this.endpoints.map(() => 0);
+    this.cooldownUntil = this.endpoints.map(() => 0);
   }
 
   get size(): number {
     return this.endpoints.length;
   }
 
+  reportSuccess(endpoint: string): void {
+    const idx = this.endpoints.indexOf(endpoint);
+    if (idx < 0) return;
+    this.consecutiveFailures[idx] = 0;
+    this.cooldownUntil[idx] = 0;
+  }
+
+  reportFailure(endpoint: string): void {
+    const idx = this.endpoints.indexOf(endpoint);
+    if (idx < 0) return;
+    const fails = (this.consecutiveFailures[idx] ?? 0) + 1;
+    this.consecutiveFailures[idx] = fails;
+    // Circuit breaker: open after 2 consecutive infra failures with exponential cooldown (5s .. 60s).
+    if (fails >= 2) {
+      const backoffMs = Math.min(60_000, 5_000 * (2 ** Math.min(4, fails - 2)));
+      this.cooldownUntil[idx] = Date.now() + backoffMs;
+    }
+  }
+
   acquire(trialId: string): EndpointLease {
-    let bestIdx = this.rrCursor % this.endpoints.length;
-    let bestLoad = this.active[bestIdx]!;
-    for (let offset = 1; offset < this.endpoints.length; offset++) {
+    const now = Date.now();
+    // Prefer healthy endpoints (cooldown expired); if all endpoints are open-circuit, pick the one closest to recovery.
+    const healthyIndices: number[] = [];
+    for (let offset = 0; offset < this.endpoints.length; offset++) {
       const idx = (this.rrCursor + offset) % this.endpoints.length;
+      if ((this.cooldownUntil[idx] ?? 0) <= now) healthyIndices.push(idx);
+    }
+    const candidates = healthyIndices.length > 0
+      ? healthyIndices
+      : this.endpoints.map((_, i) => (this.rrCursor + i) % this.endpoints.length)
+          .sort((a, b) => (this.cooldownUntil[a] ?? 0) - (this.cooldownUntil[b] ?? 0));
+
+    let bestIdx = candidates[0]!;
+    let bestLoad = this.active[bestIdx]!;
+    for (let i = 1; i < candidates.length; i++) {
+      const idx = candidates[i]!;
       const load = this.active[idx]!;
       if (load < bestLoad) {
         bestIdx = idx;
@@ -693,11 +729,14 @@ export class EndpointPool {
     this.rrCursor = (bestIdx + 1) % this.endpoints.length;
     this.active[bestIdx] = bestLoad + 1;
     let released = false;
+    const endpoint = this.endpoints[bestIdx]!;
     const safeId = trialId.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 64);
     const sessionId = `harbor-${safeId}-${randomUUID().slice(0, 8)}`;
     return {
-      endpoint: this.endpoints[bestIdx]!,
+      endpoint,
       sessionId,
+      reportSuccess: () => this.reportSuccess(endpoint),
+      reportFailure: () => this.reportFailure(endpoint),
       release: () => {
         if (released) return;
         released = true;
@@ -759,9 +798,28 @@ export interface DockerSandboxStartOptions {
   lifetimeSec: number;
 }
 
+const activeHarborContainers = new Set<string>();
+let harborSignalHandlersInstalled = false;
+
+function registerHarborContainer(containerName: string): void {
+  activeHarborContainers.add(containerName);
+  if (harborSignalHandlersInstalled) return;
+  harborSignalHandlersInstalled = true;
+  const cleanupAndExit = (signal: NodeJS.Signals) => {
+    const names = [...activeHarborContainers];
+    activeHarborContainers.clear();
+    if (names.length > 0) {
+      const child = spawn("docker", ["rm", "-f", ...names], { stdio: "ignore", detached: true });
+      child.unref();
+    }
+    process.exit(signal === "SIGINT" ? 130 : 143);
+  };
+  process.once("SIGINT", cleanupAndExit);
+  process.once("SIGTERM", cleanupAndExit);
+}
+
 export class PersistentDockerSandbox implements HarborSandbox {
   readonly cwd: string;
-  private readonly statCache = new Map<string, boolean>();
   private closed = false;
 
   private constructor(
@@ -770,6 +828,7 @@ export class PersistentDockerSandbox implements HarborSandbox {
     private readonly hasBash: boolean,
   ) {
     this.cwd = cwd;
+    registerHarborContainer(containerName);
   }
 
   static async start(options: DockerSandboxStartOptions): Promise<PersistentDockerSandbox> {
@@ -874,18 +933,18 @@ export class PersistentDockerSandbox implements HarborSandbox {
     return res.exitCode === 0;
   };
 
-  private readdir = async (path: string): Promise<string[]> => {
+  private readdirWithTypes = async (path: string): Promise<{ names: string[]; dirMap: Map<string, boolean> }> => {
     const out = await this.checked(["/bin/sh", "-c", POSIX_READDIR_SH, "sh", path]);
     const parts = out.toString("utf8").split("\0").filter(Boolean);
-    this.statCache.clear();
+    const dirMap = new Map<string, boolean>();
     const names: string[] = [];
     for (const entry of parts) {
       const isDir = entry[0] === "1";
       const name = entry.slice(1);
-      this.statCache.set(posix.join(path, name), isDir);
+      dirMap.set(posix.join(path, name), isDir);
       names.push(name);
     }
-    return names;
+    return { names, dirMap };
   };
 
   private listFiles = async (root: string): Promise<string[]> => {
@@ -934,18 +993,25 @@ export class PersistentDockerSandbox implements HarborSandbox {
           }),
         },
       }),
-      ls: () => createLsToolDefinition(this.cwd, {
-        operations: {
-          exists: this.exists,
-          readdir: this.readdir,
-          stat: async (path: string) => {
-            const cached = this.statCache.get(path);
-            this.statCache.delete(path);
-            const dir = cached ?? await this.isDirectory(path);
-            return { isDirectory: () => dir };
+      ls: () => {
+        const localStatCache = new Map<string, boolean>();
+        return createLsToolDefinition(this.cwd, {
+          operations: {
+            exists: this.exists,
+            readdir: async (path: string) => {
+              const { names, dirMap } = await this.readdirWithTypes(path);
+              for (const [k, v] of dirMap) localStatCache.set(k, v);
+              return names;
+            },
+            stat: async (path: string) => {
+              const cached = localStatCache.get(path);
+              localStatCache.delete(path);
+              const dir = cached ?? await this.isDirectory(path);
+              return { isDirectory: () => dir };
+            },
           },
-        },
-      }),
+        });
+      },
     };
     const unsupported = names.filter((n) => !make[n]);
     if (unsupported.length) {
@@ -957,6 +1023,7 @@ export class PersistentDockerSandbox implements HarborSandbox {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    activeHarborContainers.delete(this.containerName);
     await runProcess("docker", ["rm", "-f", this.containerName], { timeoutMs: 20_000 }).catch(() => {});
   }
 }
@@ -1310,7 +1377,11 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
       if (options.resume !== false && existsSync(existingPath)) {
         try {
           const prev = JSON.parse(await readFile(existingPath, "utf8")) as HarborTrialRecord;
-          if (prev && prev.schemaVersion === 1 && prev.status !== "infra_error") {
+          const configMatches = prev.model === baseConfig.modelId
+            && prev.editMode === effectiveEditMode
+            && prev.historyMode === effectiveHistoryMode
+            && prev.thinkingLevel === thinkingLevel;
+          if (prev && prev.schemaVersion === 1 && prev.status !== "infra_error" && configMatches) {
             completedRecords.set(trialId, prev);
             continue;
           }
@@ -1380,22 +1451,32 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
             (sum, s) => sum + Math.min(s.agentTimeoutSec ?? job.task.agentTimeoutSec, options.maxAgentTimeoutSec ?? Infinity),
             0,
           );
-          const totalVerifierSec = Math.min(job.task.verifierTimeoutSec, options.maxVerifierTimeoutSec ?? Infinity);
+          const setupStepsCount = job.task.steps.filter((s) => s.setupScriptPath).length;
+          const verifierStepsCount = job.task.rewardStrategy === "mean"
+            ? Math.max(1, job.task.steps.filter((s) => s.testsDir).length)
+            : 1;
+          const totalVerifierSec = verifierStepsCount * Math.min(job.task.verifierTimeoutSec, options.maxVerifierTimeoutSec ?? Infinity);
           const netMode = options.containerNetwork === "none" || !job.task.environment.allowInternet
             ? "none"
             : options.containerNetwork === "host"
               ? "host"
               : "bridge";
-          const sandbox = await PersistentDockerSandbox.start({
-            imageTag: prepared.imageTag,
-            seedWorkspaceDir: prepared.seedWorkspaceDir,
-            seedInitScriptPath: prepared.seedInitScriptPath,
-            cpus: job.task.environment.cpus,
-            memoryMb: job.task.environment.memoryMb,
-            networkMode: netMode,
-            env: job.task.environment.env,
-            lifetimeSec: totalAgentSec + totalVerifierSec + 300,
-          });
+          let sandbox: PersistentDockerSandbox;
+          try {
+            sandbox = await PersistentDockerSandbox.start({
+              imageTag: prepared.imageTag,
+              seedWorkspaceDir: prepared.seedWorkspaceDir,
+              seedInitScriptPath: prepared.seedInitScriptPath,
+              cpus: job.task.environment.cpus,
+              memoryMb: job.task.environment.memoryMb,
+              networkMode: netMode,
+              env: job.task.environment.env,
+              lifetimeSec: totalAgentSec + setupStepsCount * 300 + totalVerifierSec + 300,
+            });
+          } catch (startErr) {
+            await imageCache.release(job.task, prepared, options.cleanupContextImages).catch(() => {});
+            throw startErr;
+          }
           sandboxHandle = {
             sandbox,
             release: () => imageCache.release(job.task, prepared, options.cleanupContextImages),
@@ -1449,15 +1530,18 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
         : (trialConfig.toolTolerance
             ? rawTools.map((t) => (TOLERANT_TOOL_NAMES.includes(t.name) ? withTolerance(t, sandbox.cwd, sandbox.fs) : t))
             : rawTools);
-      const extraWebTools = options.webTools ?? (options.enableWebTools
-        ? createWebTools(process.env, {
+      let currentStepInstruction = "";
+      const webCtrl = !options.webTools && options.enableWebTools
+        ? createWebToolsController(process.env, {
+            getUserQuestion: () => currentStepInstruction,
             onSpill: async (url, content) => {
               const spillPath = `/tmp/dsh-spill-${createHash("sha256").update(url).digest("hex").slice(0, 12)}.txt`;
               await sandbox.writeFile(spillPath, content);
               return spillPath;
             },
           })
-        : []);
+        : undefined;
+      const extraWebTools = options.webTools ?? (webCtrl?.tools ?? []);
       const worklistMode = effectiveHistoryMode === "worklist";
       const worklistState = worklistMode ? new PiWorklistState() : undefined;
       const customTools = [...baseTools, ...extraWebTools, ...(worklistState ? createWorklistTools(worklistState) : [])];
@@ -1483,7 +1567,7 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
           const msgs = ctx.context.messages as readonly Message[];
           const { name, arguments: args } = ctx.toolCall;
           const reason = (worklistMode ? repeatedWorklistSpin(msgs, name) : undefined)
-            ?? (identicalCallLimit ? repeatedIdenticalCall(msgs, name, args, identicalCallLimit) : undefined)
+            ?? (identicalCallLimit ? repeatedIdenticalCall(msgs, name, args, identicalCallLimit, lineTracker ? { isFileUnseen: (p) => !lineTracker.hasTrackedFile(p) } : undefined) : undefined)
             ?? (targetFailureLimit ? repeatedTargetFailure(msgs, name, args, targetFailureLimit, effectiveEditMode) : undefined);
           if (reason) return { block: true, reason };
           if (worklistState && !isWorklistTool(name)) worklistState.recordWorkspaceTool();
@@ -1501,41 +1585,16 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
           throw new Error(`Harbor turn request budget (${maxRequests}) exhausted.`);
         }
         const updated = await prevPayload?.(payload, reqModel);
-        let request: Record<string, unknown> = (updated ?? payload) as Record<string, unknown>;
-        if (!provider.rwkvPiTransportFolded) {
-          if (effectiveHistoryMode === "epoch") {
-            request = foldEpochRequest(request, {
-              budgetTokens: trialConfig.epochBudgetTokens,
-              ...(trialConfig.epochHardSlackTokens !== undefined ? { hardCapTokens: trialConfig.epochBudgetTokens + trialConfig.epochHardSlackTokens } : {}),
-              ...(trialConfig.epochBackboneMaxTokens !== undefined ? { backboneMaxTokens: trialConfig.epochBackboneMaxTokens } : {}),
-              keepRecentPairs: trialConfig.epochKeepRecentPairs,
-              maxResultTokens: trialConfig.epochMaxResultTokens,
-              ...(trialConfig.epochPinnedReadTokens !== undefined ? { maxPinnedReadTokens: trialConfig.epochPinnedReadTokens } : {}),
-            }).request;
-          } else if (effectiveHistoryMode === "worklist") {
-            request = foldWorklistRequest(request, {
-              budgetTokens: trialConfig.worklistBudgetTokens,
-              keepRecentPairs: trialConfig.worklistKeepRecentPairs,
-              foldTriggerTokens: trialConfig.worklistFoldTriggerTokens,
-            }).request;
-          } else if (effectiveHistoryMode === "working-set") {
-            request = foldWorkingSetRequest(request, {
-              budgetTokens: trialConfig.workingSetBudgetTokens,
-              ...(trialConfig.workingSetToolBudgetTokens !== undefined ? { toolBudgetTokens: trialConfig.workingSetToolBudgetTokens } : {}),
-              docChars: trialConfig.workingSetDocChars,
-              ...(trialConfig.workingSetExternalizeTokens !== undefined ? { externalizeTokens: trialConfig.workingSetExternalizeTokens } : {}),
-              keepRecentPairs: trialConfig.epochKeepRecentPairs,
-              maxResultTokens: trialConfig.epochMaxResultTokens,
-            }).request;
-          }
-        }
-        const prepared: { request: Record<string, unknown>; budget: TokenBudget } = await budgetRwkvRequest(request, trialConfig, stepBudgetController.signal);
-        if (Array.isArray(prepared.request.messages)) {
-          lineTracker?.syncWithActiveMessages(prepared.request.messages as Record<string, any>[]);
+        const request: Record<string, unknown> = (updated ?? payload) as Record<string, unknown>;
+        const preparedRequest = trialConfig.backend === "lightning"
+          ? (await budgetRwkvRequest(request, trialConfig, stepBudgetController.signal)).request
+          : request;
+        if (Array.isArray(preparedRequest.messages)) {
+          lineTracker?.syncWithActiveMessages(preparedRequest.messages as Record<string, any>[]);
         }
         turnRequests++;
         requests++;
-        return prepared.request;
+        return preparedRequest;
       };
 
       let turnAssistant: AssistantMessage | undefined;
@@ -1545,6 +1604,9 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
         if (msg.role === "assistant") {
           turnAssistant = msg;
           finalAssistant = msg;
+          if (msg.stopReason === "length") {
+            void session.abort();
+          }
           for (const block of msg.content) {
             if (block.type === "thinking" && block.thinking) harborEvents.push({ type: "reasoning", text: block.thinking });
             else if (block.type === "text" && block.text) harborEvents.push({ type: "text", text: block.text });
@@ -1597,6 +1659,8 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
           interrupted = undefined;
           turnRequests = 0;
           turnAssistant = undefined;
+          currentStepInstruction = step.instruction;
+          webCtrl?.resetTurn(step.instruction);
           stepBudgetController = new AbortController();
           const turnEventStart = harborEvents.length;
           const stepTimeoutMs = Math.min(step.agentTimeoutSec ?? job.task.agentTimeoutSec, options.maxAgentTimeoutSec ?? Infinity) * 1000;
@@ -1696,48 +1760,60 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
       }
 
       // 2. Write Harbor agent logs (/logs/agent/final.txt & /logs/agent/events.jsonl) and run anti-leak verifier.
-      const finalText = assistantText(finalAssistant);
-      const eventsJsonl = serializeHarborEventLines(job.trialId, trialConfig.modelId, startedAt, harborEvents, status, requests, finalText);
-      const turnsMetaJson = JSON.stringify({ turns: job.task.steps.length, ran: turnsRan }) + "\n";
-      await writeFile(join(trialDir, "final.txt"), finalText, "utf8");
-      await writeFile(join(trialDir, "events.jsonl"), eventsJsonl, "utf8");
-      await sandbox.writeFile("/logs/agent/final.txt", finalText);
-      await sandbox.writeFile("/logs/agent/events.jsonl", eventsJsonl);
-      await sandbox.writeFile("/logs/agent/turns.json", turnsMetaJson);
+      // Guarded so a verifier timeout, >32 MiB output, or dead container never crashes peer workers or hides status.
+      try {
+        const finalText = assistantText(finalAssistant);
+        const eventsJsonl = serializeHarborEventLines(job.trialId, trialConfig.modelId, startedAt, harborEvents, status, requests, finalText);
+        const turnsMetaJson = JSON.stringify({ turns: job.task.steps.length, ran: turnsRan }) + "\n";
+        await writeFile(join(trialDir, "final.txt"), finalText, "utf8");
+        await writeFile(join(trialDir, "events.jsonl"), eventsJsonl, "utf8");
+        await sandbox.writeFile("/logs/agent/final.txt", finalText);
+        await sandbox.writeFile("/logs/agent/events.jsonl", eventsJsonl);
+        await sandbox.writeFile("/logs/agent/turns.json", turnsMetaJson);
 
-      const stepTests = job.task.rewardStrategy === "mean"
-        ? job.task.steps.filter((s) => s.testsDir)
-        : [job.task.steps.at(-1)].filter((s): s is HarborStepSpec => Boolean(s?.testsDir));
+        const stepTests = job.task.rewardStrategy === "mean"
+          ? job.task.steps.filter((s) => s.testsDir)
+          : [job.task.steps.at(-1)].filter((s): s is HarborStepSpec => Boolean(s?.testsDir));
 
-      if (stepTests.length > 0) {
-        const stepScores: number[] = [];
-        for (const stepSpec of stepTests) {
-          await sandbox.exec(["/bin/sh", "-c", "rm -rf /tests /logs/verifier && mkdir -p /logs/verifier"], { timeoutMs: 15_000 });
-          await sandbox.uploadDir(stepSpec.testsDir!, "/tests");
-          const vTimeoutMs = Math.min(stepSpec.verifierTimeoutSec ?? job.task.verifierTimeoutSec, options.maxVerifierTimeoutSec ?? Infinity) * 1000;
-          const vRes = await sandbox.exec(
-            ["/bin/sh", "-c", "chmod +x /tests/test.sh 2>/dev/null || true; if [ -x /bin/bash ]; then exec /bin/bash /tests/test.sh; else exec /bin/sh /tests/test.sh; fi"],
-            { cwd: sandbox.cwd, env: options.verifierEnv, timeoutMs: vTimeoutMs },
-          );
-          verifierExitCode = vRes.exitCode;
-          verifierOutputTail = (vRes.stdout.toString() + vRes.stderr.toString()).slice(-4000);
-          const rewardJsonBuf = await sandbox.downloadFile("/logs/verifier/reward.json");
-          const rewardTxtBuf = await sandbox.downloadFile("/logs/verifier/reward.txt");
-          const detailsJsonBuf = await sandbox.downloadFile("/logs/verifier/details.json");
-          if (rewardJsonBuf) await writeFile(join(trialDir, "reward.json"), rewardJsonBuf);
-          if (rewardTxtBuf) await writeFile(join(trialDir, "reward.txt"), rewardTxtBuf);
-          if (detailsJsonBuf) await writeFile(join(trialDir, "details.json"), detailsJsonBuf);
-          const parsed = parseVerifierReward(rewardJsonBuf, rewardTxtBuf);
-          stepScores.push(parsed.reward);
-          if (parsed.rewards) rewards = parsed.rewards;
+        if (stepTests.length > 0) {
+          const stepScores: number[] = [];
+          for (const stepSpec of stepTests) {
+            await sandbox.exec(["/bin/sh", "-c", "rm -rf /tests /logs/verifier && mkdir -p /logs/verifier"], { timeoutMs: 15_000 });
+            await sandbox.uploadDir(stepSpec.testsDir!, "/tests");
+            const vTimeoutMs = Math.min(stepSpec.verifierTimeoutSec ?? job.task.verifierTimeoutSec, options.maxVerifierTimeoutSec ?? Infinity) * 1000;
+            const vRes = await sandbox.exec(
+              ["/bin/sh", "-c", "chmod +x /tests/test.sh 2>/dev/null || true; if [ -x /bin/bash ]; then exec /bin/bash /tests/test.sh; else exec /bin/sh /tests/test.sh; fi"],
+              { cwd: sandbox.cwd, env: options.verifierEnv, timeoutMs: vTimeoutMs },
+            );
+            verifierExitCode = vRes.exitCode;
+            verifierOutputTail = (vRes.stdout.toString() + vRes.stderr.toString()).slice(-4000);
+            const rewardJsonBuf = await sandbox.downloadFile("/logs/verifier/reward.json");
+            const rewardTxtBuf = await sandbox.downloadFile("/logs/verifier/reward.txt");
+            const detailsJsonBuf = await sandbox.downloadFile("/logs/verifier/details.json");
+            if (rewardJsonBuf) await writeFile(join(trialDir, "reward.json"), rewardJsonBuf);
+            if (rewardTxtBuf) await writeFile(join(trialDir, "reward.txt"), rewardTxtBuf);
+            if (detailsJsonBuf) await writeFile(join(trialDir, "details.json"), detailsJsonBuf);
+            const parsed = parseVerifierReward(rewardJsonBuf, rewardTxtBuf);
+            stepScores.push(parsed.reward);
+            if (parsed.rewards) rewards = parsed.rewards;
+          }
+          reward = stepScores.reduce((a, b) => a + b, 0) / stepScores.length;
         }
-        reward = stepScores.reduce((a, b) => a + b, 0) / stepScores.length;
+      } catch (verifyErr) {
+        const verifyMsg = verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
+        const isContainerInfra = /No such container|is not running|docker cp|Cannot connect to the Docker daemon/i.test(verifyMsg);
+        if (isContainerInfra) status = "infra_error";
+        else if (status === "completed") status = "agent_error";
+        errorMsg = errorMsg ? `${errorMsg}; verifier: ${verifyMsg}` : `Verifier failed: ${verifyMsg}`;
+        reward = 0;
       }
     } finally {
       if (sandboxHandle) {
         await sandboxHandle.sandbox.close().catch(() => {});
         await sandboxHandle.release?.().catch(() => {});
       }
+      if (status === "infra_error") lease.reportFailure();
+      else lease.reportSuccess();
       lease.release();
       const finishedMs = Date.now();
       const record: HarborTrialRecord = {
@@ -1780,7 +1856,11 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
       const idx = jobIndex++;
       const job = jobs[idx];
       if (!job) break;
-      await runOneTrial(job);
+      try {
+        await runOneTrial(job);
+      } catch (err) {
+        console.error(`[harbor] unexpected error in trial ${job.trialId}:`, err instanceof Error ? err.message : String(err));
+      }
     }
   });
   await Promise.all(workers);

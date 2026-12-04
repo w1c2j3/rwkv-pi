@@ -18,6 +18,12 @@ export class SubagentPlan {
     return this.current;
   }
   reset() { this.current = undefined; }
+  /** Mark a completed-but-unapplied write step as rejected so it can be re-dispatched cleanly without wiping the plan. */
+  reject(name: string): void {
+    const p = this.current;
+    if (!p || !Object.hasOwn(p.executions, name)) return;
+    delete p.executions[name];
+  }
   prepare(names: string[] | undefined, agents: Subagent[]): PlannedStep[] {
     const p = this.current;
     if (!p) throw new Error("First call subagent_plan with concrete RWKV execution steps.");
@@ -28,7 +34,7 @@ export class SubagentPlan {
     };
     const ready = p.steps.filter(s => {
       const a = previous(s.name);
-      // Completed writes await review/application; do not rerun them as "ready" work.
+      // Completed writes await review/application (call `plan.reject(name)` to retry a bad patch).
       return (!a || (a.finishedAt && a.state !== "completed")) && (s.dependsOn ?? []).every(finished);
     });
     const selected = names ? names.map(n => ready.find(s => s.name === n)) : ready;

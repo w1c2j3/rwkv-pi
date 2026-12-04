@@ -1,5 +1,6 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { isToolErrorObservation } from "./loop-guard.js";
 import { object } from "./tasks.js";
 
 export const TODO_PLAN_TOOL = "todo_plan";
@@ -304,8 +305,7 @@ function renderSingleMessageEstimate(msg: OpenAIMessage): string {
 }
 
 function isErrorResultText(text: string): boolean {
-  const trimmed = text.trim();
-  return /^(?:Error:|RWKV_|Tool .* failed|invalid |unknown )/i.test(trimmed);
+  return isToolErrorObservation(text.trim());
 }
 
 interface TurnGroup {
@@ -330,13 +330,23 @@ function slimOversizedToolMessage(
 ): OpenAIMessage {
   if (msg.role !== "tool" || maxResultTokens <= 0) return msg;
   const raw = messageText(msg.content);
-  if (!raw || count(raw) <= maxResultTokens) return msg;
-  const maxChars = Math.max(1200, Math.floor(maxResultTokens * 3.1));
-  if (raw.length <= maxChars) return msg;
-  const headChars = Math.floor(maxChars * 0.75);
-  const tailChars = maxChars - headChars;
-  const omitted = raw.length - maxChars;
-  const slimmed = `${raw.slice(0, headChars)}\n\n[... ${omitted} characters omitted to preserve context sweet spot; use read with offset/limit or grep for specific lines ...]\n\n${raw.slice(raw.length - tailChars)}`;
+  if (!raw) return msg;
+  const rawTokens = count(raw);
+  if (rawTokens <= maxResultTokens) return msg;
+  const noticeBudget = 48;
+  const targetTokens = Math.max(200, maxResultTokens - noticeBudget);
+  let maxChars = Math.max(400, Math.min(raw.length - 1, Math.floor(raw.length * (targetTokens / rawTokens))));
+  const build = (chars: number): string => {
+    const headChars = Math.floor(chars * 0.75);
+    const tailChars = Math.max(0, chars - headChars);
+    const omitted = raw.length - chars;
+    return `${raw.slice(0, headChars)}\n\n[... ${omitted} characters omitted to preserve context sweet spot; use read with offset/limit or grep for specific lines ...]\n\n${raw.slice(raw.length - tailChars)}`;
+  };
+  let slimmed = build(maxChars);
+  for (let iter = 0; iter < 3 && count(slimmed) > maxResultTokens && maxChars > 400; iter++) {
+    maxChars = Math.max(400, Math.floor(maxChars * (targetTokens / Math.max(1, count(slimmed)))));
+    slimmed = build(maxChars);
+  }
   return { ...msg, content: slimmed };
 }
 
@@ -412,6 +422,10 @@ function stripGroupReasoning(group: TurnGroup): OpenAIMessage[] {
 
 function summarizeGroup(group: TurnGroup): string[] {
   const toolResults = group.messages.filter((m) => m.role === "tool");
+  const resultById = new Map<string, OpenAIMessage>();
+  for (const r of toolResults) {
+    if (typeof r.tool_call_id === "string" && r.tool_call_id) resultById.set(r.tool_call_id, r);
+  }
   return group.calls.map((call, idx) => {
     const rawTarget = call.args.path ?? call.args.file_path ?? call.args.pattern ?? call.args.command ?? call.args.query;
     let target = "";
@@ -419,9 +433,9 @@ function summarizeGroup(group: TurnGroup): string[] {
       const clean = rawTarget.trim().replace(/\s+/g, " ");
       target = clean.length > 80 ? `${clean.slice(0, 77)}...` : clean;
     }
-    const resultMsg = toolResults[idx];
+    const resultMsg = (call.id ? resultById.get(call.id) : undefined) ?? toolResults[idx];
     const resultText = resultMsg ? messageText(resultMsg.content) : "";
-    const failed = !group.ok || (resultMsg && (resultMsg.isError === true || isErrorResultText(resultText)));
+    const failed = resultMsg ? (resultMsg.isError === true || isErrorResultText(resultText)) : !group.ok;
     let outcome = failed ? "error" : "ok";
     if (!failed && call.name === "bash") {
       const exitMatch = /(?:exit code[:\s]+|exited with code )(\d+)/i.exec(resultText);
@@ -495,7 +509,7 @@ function foldCompletedOpenAITurn(
         out.push(formatFoldedLedger(earlierUnplanned, "Earlier workspace steps in this turn (raw outputs folded)"));
         insertedLedger = true;
       }
-      out.push(...(hasFinal ? compactPriorToolGroup(group) : group.messages));
+      out.push(...(hasFinal ? compactPriorToolGroup(group) : stripGroupReasoning(group)));
     }
   }
   return out;
@@ -513,7 +527,7 @@ function groupPrimaryPath(group: TurnGroup): string | undefined {
 
 function findLatestUneditedReadGroup(
   preWs: readonly TurnGroup[],
-  groupTokens: ReadonlyMap<TurnGroup, number>,
+  bareGroupTokens: ReadonlyMap<TurnGroup, number>,
 ): TurnGroup | undefined {
   for (let i = preWs.length - 1; i >= 0; i--) {
     const group = preWs[i]!;
@@ -522,7 +536,7 @@ function findLatestUneditedReadGroup(
     }
     const path = groupPrimaryPath(group);
     if (group.ok && path && group.calls.length === 1 && READ_NAMES.has(group.calls[0]!.name)) {
-      return (groupTokens.get(group) ?? 0) <= MAX_PINNED_UNEDITED_READ_TOKENS ? group : undefined;
+      if ((bareGroupTokens.get(group) ?? 0) <= MAX_PINNED_UNEDITED_READ_TOKENS) return group;
     }
   }
   return undefined;
@@ -648,9 +662,11 @@ export function foldWorklistRequest(
       return allowedToolGroups.has(g);
     });
     const subTools = toolGroups.slice(0, subToolGroupsLen);
+    const subGroupIdx = new Map<TurnGroup, number>();
+    for (let i = 0; i < subGroups.length; i++) subGroupIdx.set(subGroups[i]!, i);
+    const firstPlan = subTools.find((g) => g.ok && g.calls.some((c) => c.name === TODO_PLAN_TOOL));
     // Checkpoint-edge-triggered folding: decide at each noted `todo_update` step
-    // whether total prompt tokens have reached `foldTriggerTokens`, so folding
-    // never fires mid-item on an ordinary `read`/`edit` step!
+    // whether total prompt tokens (including kept plan/tail/nudges) have reached `foldTriggerTokens`.
     let activeCheckpoint: TurnGroup | undefined;
     for (let idx = 0; idx < subTools.length; idx++) {
       const candidate = subTools[idx]!;
@@ -659,13 +675,23 @@ export function foldWorklistRequest(
         activeCheckpoint = candidate;
         continue;
       }
-      const cpSubIdx = subGroups.indexOf(candidate);
+      const cpSubIdx = subGroupIdx.get(candidate) ?? -1;
       let tokensAtCandidate = systemTokens + priorTokens;
-      const prevCpIdx = activeCheckpoint ? subGroups.indexOf(activeCheckpoint) : -1;
+      const prevCpIdx = activeCheckpoint ? (subGroupIdx.get(activeCheckpoint) ?? -1) : -1;
+      const firstPlanIdx = firstPlan ? (subGroupIdx.get(firstPlan) ?? -1) : -1;
       for (let gIdx = 0; gIdx <= cpSubIdx; gIdx++) {
         const g = subGroups[gIdx]!;
-        if (prevCpIdx < 0 || gIdx >= prevCpIdx || g.kind === "user") {
+        if (prevCpIdx < 0 || gIdx >= prevCpIdx || g.kind === "user" || (keepInitialPlan && gIdx === firstPlanIdx)) {
           tokensAtCandidate += fullGroupTokens.get(g) ?? 0;
+        }
+      }
+      for (const n of nudges) {
+        if (n.toolGroupIndex <= idx) {
+          const ng = subTools[n.toolGroupIndex];
+          const ngIdx = ng ? (subGroupIdx.get(ng) ?? -1) : -1;
+          if (ngIdx >= 0 && (prevCpIdx < 0 || ngIdx >= prevCpIdx)) {
+            tokensAtCandidate += nudgeTok[n.kind];
+          }
         }
       }
       if (tokensAtCandidate >= foldTriggerTokens) {
@@ -673,7 +699,6 @@ export function foldWorklistRequest(
       }
     }
     const lastCheckpoint = activeCheckpoint;
-    const firstPlan = subTools.find((g) => g.ok && g.calls.some((c) => c.name === TODO_PLAN_TOOL));
     const unclosedWorklist = lastCheckpoint === undefined ? [...subTools].reverse().find((g) => g.ok && g.isWorklist) : undefined;
 
     let keptGroups: TurnGroup[];
@@ -681,8 +706,8 @@ export function foldWorklistRequest(
 
     if (lastCheckpoint !== undefined) {
       didFold = true;
-      const checkpointIdxInSub = subGroups.indexOf(lastCheckpoint);
-      const preWs = subTools.filter((g) => subGroups.indexOf(g) < checkpointIdxInSub && !g.isWorklist);
+      const checkpointIdxInSub = subGroupIdx.get(lastCheckpoint) ?? -1;
+      const preWs = subTools.filter((g) => (subGroupIdx.get(g) ?? Infinity) < checkpointIdxInSub && !g.isWorklist);
       const keptTail: TurnGroup[] = [];
       if (keepRecentPairs >= 1 && preWs.length >= 1) {
         const lastWs = preWs[preWs.length - 1]!;
@@ -694,11 +719,11 @@ export function foldWorklistRequest(
         }
       }
       const keepPre = new Set<TurnGroup>(keptTail);
-      if (keepInitialPlan && firstPlan && subGroups.indexOf(firstPlan) < checkpointIdxInSub) {
+      if (keepInitialPlan && firstPlan && (subGroupIdx.get(firstPlan) ?? Infinity) < checkpointIdxInSub) {
         keepPre.add(firstPlan);
       }
       if (keepRecentPairs >= 1 && !keptTail.some((g) => g.ok && g.calls.some((c) => READ_NAMES.has(c.name)))) {
-        const pinnedRead = findLatestUneditedReadGroup(preWs, fullGroupTokens);
+        const pinnedRead = findLatestUneditedReadGroup(preWs, bareGroupTokens);
         if (pinnedRead) keepPre.add(pinnedRead);
       }
       keptGroups = subGroups.filter((g, idx) => idx >= checkpointIdxInSub || g.kind === "user" || keepPre.has(g));

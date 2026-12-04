@@ -77,7 +77,11 @@ export function buildDataset(runs: RunRecord[], includeSmoke = false, approvedQu
     }
     const candidate: Record<string, unknown>[] = [];
     try {
-      if (!run.steps.length || run.steps.at(-1)?.response?.stopReason !== "stop") throw new Error("Incomplete final answer.");
+      const supervisedSteps = run.steps.filter((s) => {
+        const meta = s as { supervised?: boolean; excludedFromTraining?: string };
+        return meta.supervised !== false && !meta.excludedFromTraining;
+      });
+      if (!supervisedSteps.length || supervisedSteps.at(-1)?.response?.stopReason !== "stop") throw new Error("Incomplete final answer.");
       for (const [index, step] of run.steps.entries()) {
         const meta = step as { supervised?: boolean; excludedFromTraining?: string };
         if (meta.supervised === false || meta.excludedFromTraining) continue;
@@ -87,12 +91,20 @@ export function buildDataset(runs: RunRecord[], includeSmoke = false, approvedQu
           throw new Error("Assistant stopReason does not match tool_calls presence.");
         }
         const messages = [...step.request.messages, target];
+        for (const msg of messages) {
+          const c = typeof msg.content === "string" ? msg.content : "";
+          const r = typeof msg.reasoning_content === "string" ? msg.reasoning_content : "";
+          if (c.includes("<EOD>") || r.includes("<EOD>")) throw new Error("Embedded <EOD> in training message.");
+        }
         validateMessages(messages, step.request.tools);
         candidate.push({
           schemaVersion: 1, id: digest([run.runId, index]), split: effectiveSplit,
           family: task.family, taskId: task.id, taskSha256: run.taskSha256, source: task.source,
           runId: run.runId, step: index, role: run.role, model: run.model, provenance: run.provenance,
           isolation: run.isolation, responseAdapter: run.responseAdapter ?? "none", ...(run.inference ? { inference: run.inference } : {}),
+          ...(run.generation ? { generation: run.generation } : {}),
+          ...(run.editMode ? { editMode: run.editMode } : {}),
+          ...(run.historyMode ? { historyMode: run.historyMode } : {}),
           ...(step.response.diagnostics?.some(diagnostic => diagnostic.type === "rwkv_pi_tool_adapter")
             ? { adaptation: step.response.diagnostics.filter(diagnostic => diagnostic.type === "rwkv_pi_tool_adapter") } : {}),
           messages, tools: step.request.tools, loss: { scope: "last_assistant", messageIndex: messages.length - 1 },

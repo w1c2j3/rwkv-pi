@@ -67,7 +67,17 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
       }
       for (let i = msgs.length - 1; i >= 0; i--) {
         const m = msgs[i];
-        if (m?.role === "user" && typeof m.content === "string" && !m.content.startsWith("<tool_response>") && !m.content.startsWith("[Epoch State Ledger")) {
+        if (
+          m?.role === "user"
+          && typeof m.content === "string"
+          && !m.content.startsWith("<tool_response>")
+          && !m.content.startsWith("[State Ledger")
+          && !m.content.startsWith("[Epoch State Ledger")
+          && !m.content.startsWith("[Prior-turn State Ledger")
+          && !m.content.startsWith("[KV Memory Table")
+          && !m.content.startsWith("[Earlier workspace steps")
+          && !m.content.startsWith("Context budget reached")
+        ) {
           latestUserQuestion = m.content;
           break;
         }
@@ -161,6 +171,7 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
   }
   const wantSearch = selectsTool("web_search");
   const wantFetch = selectsTool("web_fetch");
+  let webCtrl: ReturnType<typeof createWebToolsController> | undefined;
   if (wantSearch || wantFetch) {
     const onSpill = spillHostDir
       ? async (_url: string, content: string) => {
@@ -170,7 +181,7 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
         }
       : undefined;
     const webFormat = process.env.RWKV_WEB_FORMAT?.trim().toLowerCase() === "json" ? "json" : "dsh";
-    const webCtrl = createWebToolsController(process.env, {
+    webCtrl = createWebToolsController(process.env, {
       search: wantSearch,
       fetch: wantFetch,
       format: webFormat,
@@ -180,7 +191,7 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
     pi.on("input", async (ev) => {
       if (ev.source !== "extension") {
         latestUserQuestion = ev.text;
-        webCtrl.resetTurn(ev.text);
+        webCtrl!.resetTurn(ev.text);
       }
       return { action: "continue" };
     });
@@ -196,15 +207,40 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
       if (!isWorklistTool(event.toolName)) worklistState.recordWorkspaceTool();
     });
   }
+  // Reset session-scoped state cleanly on `/new`, `/resume`, `/fork`.
+  pi.on("session_start", (ev: any) => {
+    if (ev?.reason && ev.reason !== "startup") {
+      latestUserQuestion = "";
+      lineTracker?.clear();
+      webCtrl?.resetTurn("");
+    }
+  });
   // Same guards as the harness (src/harness.ts beforeToolCall): pi records a block as the call's
   // tool error result, so the model sees it and the session file keeps it.
   if (config.identicalCallLimit > 0 || config.targetFailureLimit > 0 || worklistMode) {
+    const normalizeGuardArgs = (raw: any) => {
+      if (!sandbox || !raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+      const mapPath = (p: unknown) => {
+        if (typeof p !== "string") return p;
+        if (p === hostCwd) return sandbox.cwd;
+        if (p.startsWith(hostCwd + "/")) return sandbox.cwd + p.slice(hostCwd.length);
+        return p;
+      };
+      return {
+        ...raw,
+        ...("path" in raw ? { path: mapPath(raw.path) } : {}),
+        ...("file_path" in raw ? { file_path: mapPath(raw.file_path) } : {}),
+      };
+    };
     pi.on("tool_call", async (event, ctx) => {
       const messages = ctx.sessionManager.getBranch().flatMap((entry: any) => entry.type === "message" ? [entry.message as Message] : []);
       const own = messages.flatMap(m => m.role === "assistant" ? m.content : []).find((b: any) => b.type === "toolCall" && b.id === event.toolCallId) as any;
-      const name = own?.name ?? event.toolName, args = own?.arguments ?? (event as any).input;
+      const name = own?.name ?? event.toolName;
+      const args = normalizeGuardArgs(own?.arguments ?? (event as any).input);
       const reason = (worklistMode ? repeatedWorklistSpin(messages, name) : undefined)
-        ?? (config.identicalCallLimit > 0 ? repeatedIdenticalCall(messages, name, args, config.identicalCallLimit) : undefined)
+        ?? (config.identicalCallLimit > 0
+          ? repeatedIdenticalCall(messages, name, args, config.identicalCallLimit, lineTracker ? { isFileUnseen: (p) => !lineTracker.hasTrackedFile(p) } : undefined)
+          : undefined)
         ?? (config.targetFailureLimit > 0 ? repeatedTargetFailure(messages, name, args, config.targetFailureLimit, config.editMode) : undefined);
       if (reason) {
         const actor = ctx.model?.provider && ctx.model.provider !== "rwkv" ? ctx.model.provider : "rwkv";

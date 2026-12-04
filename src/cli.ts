@@ -74,10 +74,12 @@ if ((ACCOUNT_COMMANDS as readonly string[]).includes(command ?? "")) {
   // RWKV_PI_PARITY=0 restores pi's discovery for exploratory use (the model never saw those prompts).
   const parity = process.env.RWKV_PI_PARITY?.trim() !== "0";
   const parityArgs = parity ? ["--no-skills", "--no-context-files", "--no-prompt-templates", "--no-mcp"] : [];
-  const sessionId = process.env.RWKV_SESSION_ID?.trim() || `pi-${process.pid}-${Date.now().toString(36)}`;
+  const explicitSessionId = process.env.RWKV_SESSION_ID?.trim();
+  // Do NOT fabricate a process-wide static RWKV_SESSION_ID; let withRwkvTransport use pi's per-session
+  // `options.sessionId` so `/new`, `/resume`, and `/fork` never collide on the same router cache slot.
   const childEnv = {
     ...process.env,
-    RWKV_SESSION_ID: sessionId,
+    ...(explicitSessionId ? { RWKV_SESSION_ID: explicitSessionId } : {}),
     ...(source ? { RWKV_PI_SOURCE: source } : {}),
   };
   const child = spawn(process.execPath, [

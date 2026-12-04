@@ -1,3 +1,4 @@
+import { isToolErrorObservation } from "./loop-guard.js";
 import { object } from "./tasks.js";
 import { estimateRwkvTokens } from "./worklist.js";
 
@@ -42,9 +43,7 @@ function messageText(content: unknown): string {
 }
 
 function isErrorResultText(text: string): boolean {
-  const trimmed = text.trim();
-  return /^(?:Error:|RWKV_|Tool .* failed|invalid |unknown |ENOENT)/i.test(trimmed)
-    || /Command exited with code [1-9]\d*/i.test(trimmed);
+  return isToolErrorObservation(text.trim());
 }
 
 function cleanOneLine(text: string, maxLen = 96): string {
@@ -97,13 +96,24 @@ function slimOversizedToolMessage(
 ): OpenAIMessage {
   if (msg.role !== "tool" || maxResultTokens <= 0) return msg;
   const raw = messageText(msg.content);
-  if (!raw || count(raw) <= maxResultTokens) return msg;
-  const maxChars = Math.max(1200, Math.floor(maxResultTokens * 3.1));
-  if (raw.length <= maxChars) return msg;
-  const headChars = Math.floor(maxChars * 0.75);
-  const tailChars = maxChars - headChars;
-  const omitted = raw.length - maxChars;
-  const slimmed = `${raw.slice(0, headChars)}\n\n[... ${omitted} characters omitted to preserve context sweet spot; use read with offset/limit or grep for specific lines ...]\n\n${raw.slice(raw.length - tailChars)}`;
+  if (!raw) return msg;
+  const rawTokens = count(raw);
+  if (rawTokens <= maxResultTokens) return msg;
+  // Scale char budget by actual chars/token ratio (handles CJK ~1.04 chars/tok and dense JSON/UUIDs accurately).
+  const noticeBudget = 48;
+  const targetTokens = Math.max(200, maxResultTokens - noticeBudget);
+  let maxChars = Math.max(400, Math.min(raw.length - 1, Math.floor(raw.length * (targetTokens / rawTokens))));
+  const build = (chars: number): string => {
+    const headChars = Math.floor(chars * 0.75);
+    const tailChars = Math.max(0, chars - headChars);
+    const omitted = raw.length - chars;
+    return `${raw.slice(0, headChars)}\n\n[... ${omitted} characters omitted to preserve context sweet spot; use read with offset/limit or grep for specific lines ...]\n\n${raw.slice(raw.length - tailChars)}`;
+  };
+  let slimmed = build(maxChars);
+  for (let iter = 0; iter < 3 && count(slimmed) > maxResultTokens && maxChars > 400; iter++) {
+    maxChars = Math.max(400, Math.floor(maxChars * (targetTokens / Math.max(1, count(slimmed)))));
+    slimmed = build(maxChars);
+  }
   return { ...msg, content: slimmed };
 }
 
@@ -180,12 +190,12 @@ export function buildOpenAIEpochStateLedger(
   header = "State Ledger (earlier steps folded)",
 ): OpenAIMessage {
   const modifiedByPath = new Map<string, string>();
-  const succeededKeys = new Set<string>();
   const inspected: string[] = [];
   const inspectedSeen = new Set<string>();
   const subagentSummaries: string[] = [];
   const webSummaries: string[] = [];
-  const failed: string[] = [];
+  const failedByKey = new Map<string, string>();
+  const failedAnonymous: string[] = [];
   const recentBashByCmd = new Map<string, string>();
   let latestBash: string | undefined;
   let latestBashCmdKey: string | undefined;
@@ -193,16 +203,23 @@ export function buildOpenAIEpochStateLedger(
 
   for (const group of groups) {
     const toolResults = group.messages.filter((m) => m.role === "tool");
+    const resultById = new Map<string, OpenAIMessage>();
+    for (const r of toolResults) {
+      if (typeof r.tool_call_id === "string" && r.tool_call_id) resultById.set(r.tool_call_id, r);
+    }
     for (let idx = 0; idx < group.calls.length; idx++) {
       const call = group.calls[idx]!;
-      const resMsg = toolResults[idx];
+      const resMsg = (call.id ? resultById.get(call.id) : undefined) ?? toolResults[idx];
       const resText = resMsg ? messageText(resMsg.content) : "";
-      const callFailed = !group.ok || Boolean(resMsg && (resMsg.isError === true || isErrorResultText(resText)));
+      const callFailed = resMsg
+        ? (resMsg.isError === true || isErrorResultText(resText))
+        : !group.ok;
       const filePath = pathOfArgs(call.args);
 
       if (call.name === "bash") {
         bashRuns++;
         const rawCmd = String(call.args.command ?? "");
+        const cmdKey = rawCmd.trim();
         const cmd = cleanOneLine(rawCmd, 80);
         const exitMatch = /(?:exit code[:\s]+|exited with code )(\d+)/i.exec(resText);
         const exitCode = exitMatch ? exitMatch[1]! : (callFailed ? "1" : "0");
@@ -210,11 +227,18 @@ export function buildOpenAIEpochStateLedger(
           .split("\n")
           .map((l) => l.trim())
           .filter((l) => l !== "" && !/^(?:\[?exit code|Command exited with code)/i.test(l));
-        const tailSummary = bodyLines.length > 0 ? ` (${cleanOneLine(bodyLines[bodyLines.length - 1]!, 80)})` : "";
+        const diagLine = callFailed
+          ? bodyLines.find((l) => /(?:FAIL|ERROR|AssertionError|TypeError|SyntaxError|ReferenceError|Exception|Traceback|at\s+\S+:\d+)/i.test(l))
+          : undefined;
+        const lastLine = bodyLines.length > 0 ? bodyLines[bodyLines.length - 1]! : undefined;
+        const summaryParts: string[] = [];
+        if (diagLine && diagLine !== lastLine) summaryParts.push(cleanOneLine(diagLine, 80));
+        if (lastLine) summaryParts.push(cleanOneLine(lastLine, 80));
+        const tailSummary = summaryParts.length > 0 ? ` (${summaryParts.join(" | ")})` : "";
         latestBash = `${cmd} -> exit ${exitCode}${tailSummary}`;
-        latestBashCmdKey = cmd;
-        recentBashByCmd.delete(cmd);
-        recentBashByCmd.set(cmd, latestBash);
+        latestBashCmdKey = cmdKey;
+        recentBashByCmd.delete(cmdKey);
+        recentBashByCmd.set(cmdKey, latestBash);
         if (!callFailed) {
           const catMatches = rawCmd.matchAll(/(?:^|[;&|]\s*|\s)(?:cat|sed\s+-n\s+['"][^'"]+['"]|head(?:\s+-\d+|\s+-n\s*\d+)?|tail(?:\s+-\d+|\s+-n\s*\d+)?)\s+([^\s;&|'"]+)/g);
           for (const m of catMatches) {
@@ -232,7 +256,9 @@ export function buildOpenAIEpochStateLedger(
 
       if (call.name.startsWith("subagent_")) {
         if (call.name === "subagent_wait") {
-          subagentSummaries.push("subagent_wait (child finished; main workspace read/write/edit/bash unlocked — do NOT call subagent_plan/subagent_start again in this turn)");
+          const firstSummaryLine = resText.split("\n").map((l) => l.trim()).find((l) => l && !l.startsWith("{")) ?? "";
+          const note = firstSummaryLine ? ` ${cleanOneLine(firstSummaryLine, 96)}` : "";
+          subagentSummaries.push(`subagent_wait (child finished; main workspace read/write/edit/bash unlocked — do NOT call subagent_plan/subagent_start again in this turn${note ? `; ${note}` : ""})`);
         } else {
           subagentSummaries.push(`${call.name} (${callFailed ? "failed" : "ok"})`);
         }
@@ -242,18 +268,32 @@ export function buildOpenAIEpochStateLedger(
       if (call.name === "web_search" || call.name === "web_fetch") {
         const q = cleanOneLine(String(call.args.query ?? call.args.url ?? ""), 72);
         const page = typeof call.args.offset === "number" && call.args.offset > 0 ? ` @${call.args.offset}` : "";
-        webSummaries.push(`${call.name} ${JSON.stringify(q)}${page} (${callFailed ? "failed" : "ok"})`);
+        const sourceRefs = [...resText.matchAll(/\[(S\d+)\]\s*(?:\[([^\]]{1,40})\]\((https?:\/\/[^\s)]+)\))?/g)]
+          .slice(0, 3)
+          .map((m) => (m[3] ? `${m[1]}:${m[3].slice(0, 48)}` : m[1]!));
+        const refPart = sourceRefs.length > 0 ? ` [${sourceRefs.join(", ")}]` : "";
+        webSummaries.push(`${call.name} ${JSON.stringify(q)}${page} (${callFailed ? "failed" : "ok"}${refPart})`);
         continue;
       }
 
+      const key = filePath !== undefined ? `${call.name}:${filePath}` : undefined;
       if (callFailed) {
         const target = filePath ?? cleanOneLine(String(call.args.command ?? call.args.pattern ?? ""), 72);
         const firstErr = cleanOneLine(resText.split("\n").find((l) => l.trim() !== "") ?? "failed", 96);
-        if (call.name !== "bash") failed.push(`${call.name}${target ? ` ${target}` : ""} -> ${firstErr}`);
+        if (call.name !== "bash") {
+          const entry = `${call.name}${target ? ` ${target}` : ""} -> ${firstErr}`;
+          if (key) {
+            failedByKey.delete(key);
+            failedByKey.set(key, entry);
+          } else {
+            failedAnonymous.push(entry);
+          }
+        }
         continue;
       }
 
-      if (filePath !== undefined) succeededKeys.add(`${call.name}:${filePath}`);
+      // Chronologically clear only earlier failures on the same (tool, path) once a *later* call succeeds.
+      if (key) failedByKey.delete(key);
 
       if (WRITE_NAMES.has(call.name) && filePath !== undefined) {
         modifiedByPath.set(filePath, `${filePath} (${call.name}: ok)`);
@@ -276,7 +316,10 @@ export function buildOpenAIEpochStateLedger(
 
       if (SEARCH_NAMES.has(call.name)) {
         const q = cleanOneLine(String(call.args.pattern ?? filePath ?? "."), 64);
-        const entry = `${call.name} ${JSON.stringify(q)}`;
+        const hitLines = resText.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("["));
+        const sampleHits = hitLines.slice(0, 2).map((l) => cleanOneLine(l, 48)).join("; ");
+        const hitSummary = hitLines.length > 0 ? ` (${hitLines.length} hits: ${sampleHits})` : " (0 hits)";
+        const entry = `${call.name} ${JSON.stringify(q)}${hitSummary}`;
         if (!inspectedSeen.has(entry)) {
           inspectedSeen.add(entry);
           inspected.push(entry);
@@ -286,16 +329,7 @@ export function buildOpenAIEpochStateLedger(
     }
   }
 
-  const unresolvedFailed = failed.filter((line) => {
-    for (const key of succeededKeys) {
-      const sep = key.indexOf(":");
-      if (sep <= 0) continue;
-      const toolName = key.slice(0, sep);
-      const path = key.slice(sep + 1);
-      if (toolName && path && line.startsWith(`${toolName} ${path} ->`)) return false;
-    }
-    return true;
-  });
+  const unresolvedFailed = [...failedByKey.values(), ...failedAnonymous];
 
   const sections: string[] = [`[${header}:`];
   if (modifiedByPath.size > 0) {
@@ -331,15 +365,28 @@ export function buildOpenAIEpochStateLedger(
 
 function findLatestUneditedReadGroup(
   foldedGroups: readonly EpochGroup[],
-  groupTokens: ReadonlyMap<EpochGroup, number>,
+  bareGroupTokens: ReadonlyMap<EpochGroup, number>,
   maxPinnedReadTokens = MAX_PINNED_UNEDITED_READ_TOKENS,
 ): EpochGroup | undefined {
+  // Track written paths per file so editing file A never invalidates a pinned read of unrelated file B.
+  const writtenPaths = new Set<string>();
   for (let i = foldedGroups.length - 1; i >= 0; i--) {
     const g = foldedGroups[i]!;
-    if (g.ok && g.calls.some((c) => WRITE_NAMES.has(c.name))) return undefined;
-    const first = g.calls[0];
-    if (g.ok && g.calls.length === 1 && first && READ_NAMES.has(first.name) && pathOfArgs(first.args) !== undefined) {
-      return (groupTokens.get(g) ?? 0) <= maxPinnedReadTokens ? g : undefined;
+    if (g.ok) {
+      for (const c of g.calls) {
+        if (WRITE_NAMES.has(c.name)) {
+          const wp = pathOfArgs(c.args);
+          if (wp) writtenPaths.add(wp);
+        }
+      }
+    }
+    const readPaths = g.calls
+      .filter((c) => READ_NAMES.has(c.name))
+      .map((c) => pathOfArgs(c.args))
+      .filter((p): p is string => p !== undefined);
+    if (g.ok && readPaths.length > 0 && readPaths.length === g.calls.length && readPaths.every((p) => !writtenPaths.has(p))) {
+      // Measure against `bareGroupTokens` (pinned reads always have reasoning stripped) and keep scanning if oversized.
+      if ((bareGroupTokens.get(g) ?? 0) <= maxPinnedReadTokens) return g;
     }
   }
   return undefined;
@@ -438,7 +485,15 @@ export function foldEpochRequest(
   }
 
   const toolsHeaderTokens = rawTools.length > 0 ? count(`Tools:\n${JSON.stringify(rawTools)}\n`) + 45 : 0;
-  const turnTokens = (msgs: readonly OpenAIMessage[]) => msgs.reduce((s, m) => s + count(renderSingleMessageEstimate(m)), 0);
+  const msgTokCache = new WeakMap<OpenAIMessage, number>();
+  const singleMsgTokens = (m: OpenAIMessage): number => {
+    const hit = msgTokCache.get(m);
+    if (hit !== undefined) return hit;
+    const val = count(renderSingleMessageEstimate(m));
+    msgTokCache.set(m, val);
+    return val;
+  };
+  const turnTokens = (msgs: readonly OpenAIMessage[]) => msgs.reduce((s, m) => s + singleMsgTokens(m), 0);
   const systemTokens = turnTokens(systemMessages) + toolsHeaderTokens;
 
   const userIndices: number[] = [];
@@ -475,28 +530,49 @@ export function foldEpochRequest(
     bareGroupTokens.set(g, g.kind === "tool_group" ? turnTokens(stripGroupReasoning(g)) : fullGroupTokens.get(g)!);
   }
 
-  // Fast-path: single-turn, no oversized tool message slimmed, and total tokens <= budgetTokens
-  // -> return exact untouched `request` reference for 100% byte-for-byte training parity!
-  const anySlimmedInActive = activeGroups.some((g, idx) =>
-    g.kind === "tool_group" && g.messages.some((m, mIdx) => m !== activeSlice[activeGroups.slice(0, idx).reduce((s, x) => s + x.messages.length, 0) + mIdx]),
-  );
+  // Fast-path: strictly single-turn (`userIndices.length === 1`), no oversized tool message slimmed,
+  // and total tokens <= budgetTokens -> return exact untouched `request` reference.
+  // Never use `priorTurns.length === 0` because prior turns may have been dropped by `backboneMaxTokens`!
+  let anySlimmedInActive = false;
+  let rawCursor = 0;
+  for (const g of activeGroups) {
+    for (let mIdx = 0; mIdx < g.messages.length; mIdx++) {
+      if (g.messages[mIdx] !== activeSlice[rawCursor + mIdx]) {
+        anySlimmedInActive = true;
+        break;
+      }
+    }
+    if (anySlimmedInActive) break;
+    rawCursor += g.messages.length;
+  }
   const rawActiveTokens = activeGroups.reduce((s, g) => s + (fullGroupTokens.get(g) ?? 0), 0);
-  if (priorTurns.length === 0 && !anySlimmedInActive && systemTokens + rawActiveTokens <= budgetTokens) {
+  if (userIndices.length === 1 && !anySlimmedInActive && systemTokens + rawActiveTokens <= budgetTokens) {
     return { request, promptTokens: systemTokens + rawActiveTokens, epochCount: 0, folded: false };
   }
 
   // Select a pinned Working Set read strictly at the moment `cutIdx` is chosen (`cutTriggerCount`),
   // so subsequent steps within the same Epoch never mutate the Epoch prefix (`100%` intra-epoch Append-Only).
+  const readRangeOf = (args: Record<string, unknown>): [number, number] | undefined => {
+    const off = typeof args.offset === "number" ? args.offset : undefined;
+    const lim = typeof args.limit === "number" ? args.limit : undefined;
+    if (off === undefined) return undefined;
+    return [off, lim !== undefined ? off + lim - 1 : Number.MAX_SAFE_INTEGER];
+  };
+  const rangesOverlap = (a: [number, number] | undefined, b: [number, number] | undefined): boolean => {
+    if (!a || !b) return true;
+    return a[0] <= b[1] && b[0] <= a[1];
+  };
   const selectFrozenPinnedRead = (cutIdx: number, cutTriggerCount: number): EpochGroup | undefined => {
     if (cutIdx <= 0) return undefined;
     const foldedTools = toolGroups.slice(0, cutIdx);
-    const candidate = findLatestUneditedReadGroup(foldedTools, fullGroupTokens, maxPinnedReadTokens);
+    const candidate = findLatestUneditedReadGroup(foldedTools, bareGroupTokens, maxPinnedReadTokens);
     if (!candidate) return undefined;
     const candidatePath = pathOfArgs(candidate.calls[0]?.args ?? {});
+    const candidateRange = readRangeOf(candidate.calls[0]?.args ?? {});
     const initialActive = toolGroups.slice(cutIdx, cutTriggerCount);
     const superseded = initialActive.some((g) =>
       g.ok && g.calls.some((c) =>
-        (READ_NAMES.has(c.name) && (candidatePath === undefined || pathOfArgs(c.args) === candidatePath))
+        (READ_NAMES.has(c.name) && candidatePath !== undefined && pathOfArgs(c.args) === candidatePath && rangesOverlap(candidateRange, readRangeOf(c.args)))
         || (WRITE_NAMES.has(c.name) && candidatePath !== undefined && pathOfArgs(c.args) === candidatePath),
       ),
     );
@@ -569,6 +645,13 @@ export function foldEpochRequest(
     let built = assemble();
 
     if (enforceHardCap && built.tokens > hardCapTokens) {
+      // Drop pinnedRead first before evicting active tool groups so recent steps stay intact.
+      if (pinnedRead && keptSet.has(pinnedRead)) {
+        extraDropped.push(pinnedRead);
+        keptSet.delete(pinnedRead);
+        keptGroups = keptGroups.filter((g) => g !== pinnedRead);
+        built = assemble();
+      }
       for (const g of keptGroups) {
         if (built.tokens <= hardCapTokens) break;
         if (g.kind === "tool_group" && !clearedReasoning.has(g)) {
@@ -592,7 +675,7 @@ export function foldEpochRequest(
     return {
       messages: built.messages,
       tokens: built.tokens,
-      folded: priorTurns.length > 0 || cutIdx > 0 || extraDropped.length > 0 || anySlimmedInActive,
+      folded: userIndices.length > 1 || cutIdx > 0 || extraDropped.length > 0 || anySlimmedInActive,
     };
   };
 

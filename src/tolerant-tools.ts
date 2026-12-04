@@ -32,8 +32,24 @@ export interface WorkspaceFs {
   listFiles(root: string): Promise<string[]>;
 }
 
-export const SKIPPED_DIRECTORIES = [".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache"];
+export const SKIPPED_DIRECTORIES = [".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", "dist", "build", "target", ".next", "vendor"];
 export const MAX_LISTED_FILES = 20_000;
+const LIST_FILES_CACHE_TTL_MS = 1500;
+const listFilesCache = new WeakMap<WorkspaceFs, Map<string, { ts: number; files: string[] }>>();
+
+async function listFilesCached(fs: WorkspaceFs, cwd: string): Promise<string[]> {
+  let byCwd = listFilesCache.get(fs);
+  if (!byCwd) {
+    byCwd = new Map();
+    listFilesCache.set(fs, byCwd);
+  }
+  const now = Date.now();
+  const cached = byCwd.get(cwd);
+  if (cached && now - cached.ts <= LIST_FILES_CACHE_TTL_MS) return cached.files;
+  const files = await fs.listFiles(cwd);
+  byCwd.set(cwd, { ts: now, files });
+  return files;
+}
 const byCodePoint = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 export const hostFs: WorkspaceFs = {
@@ -124,8 +140,14 @@ export interface PathRepair {
  * of at least two components (a mis-copied absolute prefix), the same after collapsing a
  * repeated directory run, or the only file with that name (best shared tail when several).
  */
-export async function repairPath(requested: string, cwd: string, fs: WorkspaceFs, kind: "file" | "directory"): Promise<PathRepair> {
-  const files = await fs.listFiles(cwd);
+export async function repairPath(
+  requested: string,
+  cwd: string,
+  fs: WorkspaceFs,
+  kind: "file" | "directory",
+  options?: { readonly allowBasenameOnlyRedirect?: boolean },
+): Promise<PathRepair> {
+  const files = await listFilesCached(fs, cwd);
   const pool = new Set<string>();
   if (kind === "file") for (const file of files) pool.add(file);
   else for (const file of files) { const parts = file.split("/"); for (let i = 1; i < parts.length; i++) pool.add(parts.slice(0, i).join("/")); }
@@ -140,7 +162,14 @@ export async function repairPath(requested: string, cwd: string, fs: WorkspaceFs
   const name = original.at(-1);
   if (!name) return { suggestions: [] };
   const same = [...pool].filter((path) => posix.basename(path) === name);
-  if (same.length === 1) return { path: same[0], suggestions: [] };
+  if (same.length === 1) {
+    // For mutating `edit` calls with explicit directory components (e.g. `tests/config.json`),
+    // never silently redirect to a different directory (`src/config.json`) by basename alone; offer it as a suggestion.
+    if (options?.allowBasenameOnlyRedirect === false && original.length >= 2) {
+      return { suggestions: same };
+    }
+    return { path: same[0], suggestions: [] };
+  }
   if (same.length > 1) {
     const scored = same.map((path) => ({ path, score: Math.max(...variants.map((parts) => sharedTail(parts, path.split("/")))) }))
       .sort((a, b) => b.score - a.score);
@@ -659,7 +688,7 @@ const messageOf = (error: unknown) => (error instanceof Error ? error.message : 
 
 /** Runs `attempt(path)`; a missing path is retried once at its repaired workspace path. */
 async function withPathRepair(execute: Execute, args: any, cwd: string, fs: WorkspaceFs, kind: "file" | "directory",
-  call: [string, AbortSignal | undefined, unknown, any]): Promise<{ result: any; repairedFrom?: string; repaired?: string }> {
+  call: [string, AbortSignal | undefined, unknown, any], allowBasenameOnlyRedirect = true): Promise<{ result: any; repairedFrom?: string; repaired?: string }> {
   const [id, signal, onUpdate, ctx] = call;
   const rawPath = typeof args?.path === "string" ? args.path : undefined;
   const normalizedPath = rawPath ? normalizeWorkspaceAlias(cwd, rawPath) : undefined;
@@ -669,7 +698,7 @@ async function withPathRepair(execute: Execute, args: any, cwd: string, fs: Work
   } catch (error) {
     const requested = rawPath;
     if (!requested || signal?.aborted || await fs.exists(resolveIn(cwd, requested))) throw error;
-    const repair = await repairPath(requested, cwd, fs, kind);
+    const repair = await repairPath(requested, cwd, fs, kind, { allowBasenameOnlyRedirect });
     if (!repair.path) throw new Error(`${messageOf(error)}\n${notFoundHint(requested, repair)}`);
     return { result: await execute(id, { ...callArgs, path: repair.path }, signal, onUpdate, ctx), repairedFrom: requested, repaired: repair.path };
   }
@@ -905,7 +934,7 @@ function tolerantEdit(execute: Execute, baseCwd: string, fs: WorkspaceFs): Execu
     return notes.length ? annotate(result, notes.join("\n"), "after") : result;
   };
   return async (id, args, signal, onUpdate, ctx) => {
-    const { result, repairedFrom, repaired } = await withPathRepair(matched, args, ctx?.cwd || baseCwd, fs, "file", [id, signal, onUpdate, ctx]);
+    const { result, repairedFrom, repaired } = await withPathRepair(matched, args, ctx?.cwd || baseCwd, fs, "file", [id, signal, onUpdate, ctx], false);
     return repaired ? annotate(result, repairNote(repairedFrom!, repaired), "before") : result;
   };
 }

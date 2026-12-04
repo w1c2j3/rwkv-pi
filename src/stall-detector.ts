@@ -22,10 +22,12 @@ export function prose(message: any, thinking = false): string {
 }
 const normalized = (s: string) => s.replace(/\s+/g, " ").trim();
 
-/** Conservative periodic prose detector. Excludes fenced code and requires >= 384 repeated chars.
- * Deliberately ignores tool JSON: repeated strings inside code/data are often intentional. */
+/** Conservative periodic prose detector. Excludes closed fenced code blocks (never an unclosed looping fence)
+ * and requires >= 384 repeated chars. Deliberately ignores tool JSON: repeated strings inside code/data are often intentional. */
 export function repeatedProse(text: string): StallReason | undefined {
-  const tail = normalized(text.replace(/```[\s\S]*?(?:```|$)/g, "").replace(/~~~[\s\S]*?(?:~~~|$)/g, "")).slice(-8192);
+  // Only strip *closed* fences so an unclosed fence containing an infinite repetition loop is still caught.
+  const stripped = text.replace(/```[\s\S]*?```/g, "").replace(/~~~[\s\S]*?~~~/g, "");
+  const tail = normalized(stripped).slice(-8192);
   if (tail.length < 384) return;
   for (let width = 8; width <= Math.min(512, Math.floor(tail.length / 4)); width++) {
     const unit = tail.slice(-width);
@@ -34,6 +36,47 @@ export function repeatedProse(text: string): StallReason | undefined {
     while (count * width < tail.length && tail.slice(-(count + 1) * width, -count * width) === unit) count++;
     if (count >= 4 && count * width >= 384) return { code: "repeated_text", detail: `同一段文字连续重复 ${count} 次（每段 ${width} 字符）。` };
   }
+}
+
+/** Finds the normalized repeating suffix (matching `repeatedProse`'s exact width 8..512 rules) so callers can trim the exact loop. */
+export function findRepeatedProseCutIndex(rawText: string): number | undefined {
+  // Build normalized string alongside a map from normalized index -> raw character index.
+  const normChars: string[] = [];
+  const rawOffsets: number[] = [];
+  let inSpace = true;
+  for (let i = 0; i < rawText.length; i++) {
+    const ch = rawText[i]!;
+    if (/\s/.test(ch)) {
+      if (!inSpace) {
+        normChars.push(" ");
+        rawOffsets.push(i);
+        inSpace = true;
+      }
+    } else {
+      normChars.push(ch);
+      rawOffsets.push(i);
+      inSpace = false;
+    }
+  }
+  if (normChars.length > 0 && normChars[normChars.length - 1] === " ") {
+    normChars.pop();
+    rawOffsets.pop();
+  }
+  const fullNorm = normChars.join("");
+  const tailOffset = Math.max(0, fullNorm.length - 8192);
+  const tail = fullNorm.slice(tailOffset);
+  if (tail.length < 192) return undefined;
+  for (let width = 8; width <= Math.min(512, Math.floor(tail.length / 3)); width++) {
+    const unit = tail.slice(-width);
+    if (!/[\p{L}\p{N}]/u.test(unit)) continue;
+    let count = 1;
+    while (count * width < tail.length && tail.slice(-(count + 1) * width, -count * width) === unit) count++;
+    if (count >= 3 && count * width >= 192) {
+      const keepNormIdx = tailOffset + tail.length - (count - 1) * width;
+      return rawOffsets[Math.max(0, Math.min(rawOffsets.length - 1, keepNormIdx))];
+    }
+  }
+  return undefined;
 }
 
 /** One instance per participant per user task. Results, not just commands, define a loop. */

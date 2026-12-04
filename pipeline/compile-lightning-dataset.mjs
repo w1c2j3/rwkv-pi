@@ -6,6 +6,7 @@ import { resolve, join } from "node:path";
 import { parseArgs } from "node:util";
 import { renderPrompt, PROMPT_VERSION } from "../dist/prompt.js";
 import { sha256 } from "../dist/provenance.js";
+import { normalizeReasoning } from "../pipeline/trajectory-packing.mjs";
 
 function createNativeTokenizerWorker(binaryPath, vocabPath) {
   const child = spawn(resolve(binaryPath), [resolve(vocabPath)], { stdio: ["pipe", "pipe", "pipe"] });
@@ -75,8 +76,10 @@ try {
       if (sample.split !== split || sample.role === "smoke" || sample.loss?.scope !== "last_assistant" || sample.loss.messageIndex !== sample.messages.length - 1) throw Error("Invalid supervision contract.");
       if (families.has(sample.family) && families.get(sample.family) !== split) throw Error("Task family crosses splits.");
       families.set(sample.family, split);
-      const prefix = renderPrompt(sample.messages.slice(0, -1), sample.tools, true);
-      const full = renderPrompt(sample.messages, sample.tools, true, false);
+      const thinking = sample.generation?.thinkingLevel !== "off";
+      const normalizedMessages = sample.messages.map(normalizeReasoning);
+      const prefix = renderPrompt(normalizedMessages.slice(0, -1), sample.tools, thinking);
+      const full = renderPrompt(normalizedMessages, sample.tools, thinking, false);
       if (!full.startsWith(prefix)) throw Error("Target is not a strict prompt continuation.");
       const continuation = full.slice(prefix.length);
       const [p, f, c, joined] = await worker.tokenize([prefix, full, continuation + "<EOD>", full + "<EOD>"]);

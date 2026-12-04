@@ -14,6 +14,11 @@ async function endpoint(t) {
   const calls = [];
   const state = { count: 12000 };
   const server = createServer(async (req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
     let raw = "";
     for await (const chunk of req) raw += chunk;
     calls.push({ path: req.url, body: JSON.parse(raw) });

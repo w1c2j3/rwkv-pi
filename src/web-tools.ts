@@ -103,7 +103,7 @@ export function focusAndSpillWebContent(
   const middle = content.slice(headBudget, content.length - tailBudget);
 
   const rawTerms = (focusHint.toLowerCase().match(/[\p{L}\p{N}_.-]{2,}/gu) ?? [])
-    .filter((t) => t.length >= 2 && !["https", "http", "html", "www", "com", "org", "python"].includes(t));
+    .filter((t) => t.length >= 2 && !["https", "http", "html", "www", "com", "org"].includes(t));
   const terms = [...new Set(rawTerms)];
 
   const blockSize = 1400;
@@ -232,9 +232,10 @@ export function createWebToolsController(
   const apiKey = resolveWebApiKey(env);
   const maxCalls = envInteger(env, "RWKV_WEB_MAX_CALLS", 24, 1);
   const timeoutMs = envInteger(env, "RWKV_WEB_TIMEOUT_MS", 45000, 1000);
-  const pageChars = envInteger(env, "RWKV_WEB_PAGE_CHARS", mode === "dsh" ? 8500 : 5000, 500);
+  const pageChars = envInteger(env, "RWKV_WEB_PAGE_CHARS", mode === "dsh" ? 6000 : 5000, 500);
   const needContentInSearch = mode === "dsh" && env.RWKV_WEB_NEED_CONTENT?.trim() !== "0";
 
+  const MAX_FETCH_CACHE_ENTRIES = 16;
   const fetched = new Map<string, Record<string, unknown>>();
   const spilled = new Map<string, string>();
   const sourceIds = new Map<string, string>();
@@ -244,11 +245,21 @@ export function createWebToolsController(
   let currentQuestion = "";
   let callCount = 0;
 
+  function cacheFetched(url: string, data: Record<string, unknown>): void {
+    fetched.delete(url);
+    fetched.set(url, data);
+    if (fetched.size > MAX_FETCH_CACHE_ENTRIES) {
+      const oldest = fetched.keys().next().value;
+      if (oldest !== undefined) fetched.delete(oldest);
+    }
+  }
+
   function resetTurn(userQuestion = ""): void {
     turnSeenSearch.clear();
     turnSeenFetch.clear();
+    recentQueries.length = 0;
     callCount = 0;
-    if (userQuestion.trim()) currentQuestion = userQuestion.trim();
+    currentQuestion = userQuestion.trim();
   }
 
   function registerSourceId(rawUrl: string): string {
@@ -294,7 +305,33 @@ export function createWebToolsController(
         throw new Error(`Direct HTTP ${resp.status} for ${finalUrl}`);
       }
       const ctype = (resp.headers.get("content-type") || "").toLowerCase();
-      const raw = await resp.text();
+      // Stream-cap direct fallback body at 4 MiB so giant pages cannot OOM the process.
+      const MAX_DIRECT_BYTES = 4 * 1024 * 1024;
+      let raw = "";
+      if (resp.body) {
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let bytes = 0;
+        try {
+          while (true) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            bytes += chunk.value.byteLength;
+            if (bytes > MAX_DIRECT_BYTES) {
+              const keep = Math.max(0, chunk.value.byteLength - (bytes - MAX_DIRECT_BYTES));
+              if (keep > 0) raw += decoder.decode(chunk.value.subarray(0, keep), { stream: false });
+              await reader.cancel().catch(() => {});
+              break;
+            }
+            raw += decoder.decode(chunk.value, { stream: true });
+          }
+          raw += decoder.decode();
+        } finally {
+          try { reader.releaseLock(); } catch { /* already released */ }
+        }
+      } else {
+        raw = (await resp.text()).slice(0, MAX_DIRECT_BYTES);
+      }
       if (ctype.includes("html") || /<!doctype html|<html/i.test(raw.slice(0, 500))) {
         return htmlToReadableText(raw);
       }
@@ -412,7 +449,10 @@ export function createWebToolsController(
     if (!merged.length) {
       lines.push(`No results found for: ${freshQueries.join("; ")}. Refine the query with simpler keywords.`);
     } else {
-      const rendered = merged.slice(0, Math.max(count, freshQueries.length * 4)).map((item) => {
+      const MAX_SEARCH_CHARS = 5800;
+      const rendered: string[] = [];
+      let totalChars = 0;
+      for (const item of merged.slice(0, Math.max(count, freshQueries.length * 4))) {
         const url = String(item.url ?? "").trim();
         const sid = registerSourceId(url);
         const title = String(item.title ?? url).replace(/\s+/g, " ").trim();
@@ -420,10 +460,13 @@ export function createWebToolsController(
         const summary = String(item.summary ?? "").replace(/\s+/g, " ").trim();
         const snippet = String(item.snippet ?? "").replace(/\s+/g, " ").trim();
         const rawContent = String(item.content ?? "").replace(/\s+/g, " ").trim();
-        const excerpt = (summary || rawContent || snippet).slice(0, 900);
+        const excerpt = (summary || rawContent || snippet).slice(0, 700);
         const datePart = date ? ` (${date})` : "";
-        return `- [${sid}] [${title}](${url})${datePart}${excerpt ? ` — ${excerpt}` : ""}`;
-      });
+        const line = `- [${sid}] [${title}](${url})${datePart}${excerpt ? ` — ${excerpt}` : ""}`;
+        if (rendered.length > 0 && totalChars + line.length + 1 > MAX_SEARCH_CHARS) break;
+        rendered.push(line);
+        totalChars += line.length + 1;
+      }
       lines.push("Sources:\n" + rendered.join("\n"));
       lines.push(POST_TOOL_REMINDER_THINK);
     }
@@ -456,7 +499,7 @@ export function createWebToolsController(
     }
     const index = ++callCount;
     const data = fetched.get(url) || await post("fetch", { url }, signal);
-    fetched.set(url, data);
+    cacheFetched(url, data);
     turnSeenFetch.add(urlKey);
 
     const content = typeof data.content === "string" ? data.content : "";
@@ -502,7 +545,7 @@ export function createWebToolsController(
     const startedAt = new Date().toISOString();
     const url = kind === "fetch" ? (body as { url: string }).url : "";
     const data = (url && fetched.get(url)) || await post(kind, body, signal);
-    if (url) fetched.set(url, data);
+    if (url) cacheFetched(url, data);
     if (kind === "fetch" && options.onSpill && typeof data.content === "string" && data.content.length > pageChars && !spilled.has(url)) {
       const savedPath = await options.onSpill(url, data.content).catch(() => undefined);
       if (savedPath) spilled.set(url, savedPath);
@@ -560,7 +603,9 @@ export function createWebToolsController(
       name: "web_fetch",
       label: "读取网页",
       description: mode === "dsh"
-        ? "读取指定公开网页正文（自动聚焦与问题最相关的段落并保留首尾概览；超长全文自动落盘至 /tmp/dsh-spill 供 grep/read 按需查阅，切勿重复抓取同一 URL）。"
+        ? (options.onSpill
+            ? "读取指定公开网页正文（自动聚焦与问题最相关的段落并保留首尾概览；超长全文自动落盘至 /tmp/dsh-spill 供 grep/read 按需查阅，切勿重复抓取同一 URL）。"
+            : "读取指定公开网页正文（自动聚焦与问题最相关的段落并保留首尾概览，切勿重复抓取同一 URL）。")
         : "读取指定公开网页的正文，长网页分页返回；结果带 nextOffset 时，用 offset 继续读取后文。用于查看搜索结果原文并核对日期、事实与来源。",
       promptSnippet: "Fetch and read the content of a specific public URL",
       parameters: mode === "dsh"

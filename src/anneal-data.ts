@@ -1123,10 +1123,11 @@ export function convertTrajectoryToLineEdit(
     }
 
     if (currentBatchCalls.length > 0) {
+      const contentAlreadyEmitted = expandedSteps.some((s) => Boolean(s.assistant.content));
       expandedSteps.push({
         assistant: {
           role: "assistant",
-          content: expandedSteps.length === 0 ? (msg.content ?? null) : null,
+          content: !contentAlreadyEmitted ? (msg.content ?? null) : null,
           reasoning_content: batchReasoning,
           tool_calls: currentBatchCalls,
         },
@@ -1251,11 +1252,23 @@ export function synthesizeRecoveryAugmentation(
     return splice([simAssistant, simErrorTool], [recReadAssistant, recReadTool, structuredClone(targetMsg)]);
   }
 
+  const sliceWindowAround = (windowText: string, centerLine: number, maxLines: number): string => {
+    const rawLines = windowText.split("\n");
+    const targetIdx = rawLines.findIndex((l) => l.startsWith(`${centerLine}: `));
+    if (targetIdx < 0) return rawLines.slice(0, maxLines).join("\n");
+    const header = rawLines[0]?.startsWith("=== ") ? [rawLines[0]] : [];
+    const bodyStart = header.length;
+    const half = Math.floor((maxLines - header.length) / 2);
+    const from = Math.max(bodyStart, targetIdx - half);
+    const to = Math.min(rawLines.length, from + (maxLines - header.length));
+    return [...header, ...rawLines.slice(from, to)].join("\n");
+  };
+
   if (kind === "anchor_mismatch") {
     if (!priorWindow || !first.start_text.trim()) return undefined;
     const wrongLine = Math.max(1, first.start_line + (first.start_line > 3 ? -3 : 3));
     const badCallId = `call_sim_anch_${createHash("sha256").update(call.id).digest("hex").slice(0, 8)}`;
-    const windowSnippet = priorWindow.split("\n").slice(0, 14).join("\n");
+    const windowSnippet = sliceWindowAround(priorWindow, first.start_line, 14);
     const simAssistant: OpenAIMessage = {
       role: "assistant",
       content: null,
@@ -1321,7 +1334,7 @@ export function synthesizeRecoveryAugmentation(
   const hit = linePattern.exec(priorWindow);
   if (!hit || hit[1]!.trim().length < 6) return undefined;
   const aboveLineText = hit[1]!;
-  const windowSnippet = priorWindow.split("\n").slice(0, 12).join("\n");
+  const windowSnippet = sliceWindowAround(priorWindow, first.start_line, 12);
 
   const badCallId = `call_sim_dup_${createHash("sha256").update(call.id).digest("hex").slice(0, 8)}`;
   const dupNewText = `${aboveLineText}\n${first.new_text}`;

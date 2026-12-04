@@ -28,6 +28,7 @@ async function setup(t, behavior, extra = {}) {
   await mkdir(cwd); await mkdir(data); await writeFile(join(cwd, 'input.txt'), 'ACTUAL_WORKSPACE\n');
   const requests = [], counts = { rwkv: 0, teacher: 0 };
   const server = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(404); res.end(); return; }
     let raw = ''; for await (const chunk of req) raw += chunk;
     if (req.url.endsWith('/tokens/count')) { res.end('{"tokens":100}'); return; }
     if (req.url.endsWith('/server/stop')) { res.end('{}'); return; }

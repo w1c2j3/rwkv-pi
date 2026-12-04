@@ -500,7 +500,8 @@ export class RwkvInspectorStore {
   capturePreEdit(toolCallId: string, toolName: string, args: unknown): void {
     if (toolName !== "edit" && toolName !== "write") return;
     if (!args || typeof args !== "object") return;
-    const rawPath = String((args as any).path ?? (args as any).file_path ?? "");
+    const a = args as Record<string, unknown>;
+    const rawPath = String(a.path ?? a.file_path ?? a.filepath ?? a.filePath ?? a.filename ?? a.file ?? "");
     if (!rawPath) return;
     const hostPath = resolveHostFile(this.hostCwd, rawPath);
     if (!hostPath) return;

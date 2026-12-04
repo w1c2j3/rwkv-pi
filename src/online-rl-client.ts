@@ -350,7 +350,10 @@ export class OnlineRlCluster {
     if (globalTrainedTokens <= 0) {
       throw new Error("trainStep received zero trainable tokens across all ranks.");
     }
-    const perRank = await Promise.all(
+    if (this.dpWorldSize > 1 && samplesByRank.some((shard) => shard.length === 0)) {
+      throw new Error("trainStep refuses empty rank shard under dpWorldSize > 1 (would deadlock NCCL allreduce).");
+    }
+    const settled = await Promise.allSettled(
       this.ranks.map((rank, i) => {
         const body: Record<string, unknown> = {
           policy_version: rank.policyVersion,
@@ -364,7 +367,19 @@ export class OnlineRlCluster {
         return rank.call<TrainResponse>("/v1/train", body);
       }),
     );
+    const failures = settled
+      .map((r, i) => (r.status === "rejected" ? `rank[${i}]: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}` : undefined))
+      .filter((m): m is string => Boolean(m));
+    if (failures.length > 0) {
+      throw new Error(`trainStep failed on ${failures.length}/${this.ranks.length} rank(s): ${failures.join("; ")}`);
+    }
+    const perRank = settled.map((r) => (r as PromiseFulfilledResult<TrainResponse>).value);
     const primary = perRank[0]!;
+    for (let i = 1; i < perRank.length; i++) {
+      if (perRank[i]!.step !== primary.step || perRank[i]!.updated !== primary.updated) {
+        throw new Error(`DP rank desync after trainStep: rank[0]=(step=${primary.step}, updated=${primary.updated}) vs rank[${i}]=(step=${perRank[i]!.step}, updated=${perRank[i]!.updated}).`);
+      }
+    }
     const trainedTokens = perRank.reduce((acc, r) => acc + r.trained_tokens, 0);
     const totalTokens = perRank.reduce((acc, r) => acc + r.total_tokens, 0);
     const seconds = Math.max(...perRank.map((r) => r.seconds));
@@ -388,9 +403,19 @@ export class OnlineRlCluster {
       save: Boolean(options.save || options.checkpoint),
       checkpoint: Boolean(options.checkpoint),
     };
-    const perRank = await Promise.all(this.ranks.map((rank) => rank.call<PublishResponse>("/v1/publish", body)));
+    const settled = await Promise.allSettled(this.ranks.map((rank) => rank.call<PublishResponse>("/v1/publish", body)));
+    const failures = settled
+      .map((r, i) => (r.status === "rejected" ? `rank[${i}]: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}` : undefined))
+      .filter((m): m is string => Boolean(m));
+    if (failures.length > 0) {
+      throw new Error(`publishStep failed on ${failures.length}/${this.ranks.length} rank(s): ${failures.join("; ")}`);
+    }
+    const perRank = settled.map((r) => (r as PromiseFulfilledResult<PublishResponse>).value);
     for (let i = 0; i < this.ranks.length; i++) {
       this.ranks[i]!.policyVersion = perRank[i]!.policy_version;
+      if (perRank[i]!.step !== perRank[0]!.step) {
+        throw new Error(`DP rank desync after publishStep: rank[0].step=${perRank[0]!.step} vs rank[${i}].step=${perRank[i]!.step}.`);
+      }
     }
     this.step = perRank[0]!.step;
     return {

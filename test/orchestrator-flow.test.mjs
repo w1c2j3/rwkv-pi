@@ -28,6 +28,7 @@ test('native planning loop delegates to RWKV, requires diff review, applies outp
     ['project_participation', {}],
   ];
   const server = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(404); res.end(); return; }
     let raw = ''; for await (const x of req) raw += x;
     if (req.url.endsWith('/models')) { res.end(JSON.stringify({ data: [{ id: 'fixture-teacher', max_model_len: 32768 }] })); return; }
     if (req.url.endsWith('/tokens/count')) { res.end('{"tokens":100}'); return; }
@@ -93,6 +94,7 @@ test('opt-in subagents run a real RWKV main loop and RWKV child without teacher 
     ['project_participation', {}],
   ];
   const server = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(404); res.end(); return; }
     let raw = ''; for await (const x of req) raw += x;
     if (req.url.endsWith('/tokens/count')) { res.end('{"tokens":100}'); return; }
     if (req.url.endsWith('/server/stop')) { res.end('{}'); return; }

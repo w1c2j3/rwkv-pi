@@ -7,14 +7,19 @@ const PACKAGE_ROOT = fileURLToPath(new URL("../", import.meta.url));
 const MAX_VOCAB_LEN = 256;
 
 interface CompiledTrie {
-  readonly next: Int32Array;
+  readonly rootNext: Int32Array;
+  readonly edgeStart: Int32Array;
+  readonly edgeByte: Uint8Array;
+  readonly edgeChild: Int32Array;
   readonly term: Uint8Array;
 }
 
 const cachedTries = new Map<string, CompiledTrie | null>();
+let warnedMissingVocab = false;
 
 export function resetLocalTokenizerCache(): void {
   cachedTries.clear();
+  warnedMissingVocab = false;
 }
 
 function processVocabFormat(input: string): string {
@@ -115,38 +120,33 @@ function loadPinnedTrie(root = PACKAGE_ROOT, explicitVocabPath?: string): Compil
     if (lock.vocabSha256 && sha256(vocabRaw) !== lock.vocabSha256) return null;
   }
 
-  let capNodes = 131072;
-  let next = new Int32Array(capNodes * 256).fill(-1);
-  let term = new Uint8Array(capNodes);
-  let nodeCount = 1;
+  // Build compact adjacency lists (~1 MiB CSR) instead of a 128+ MiB dense 256-way matrix.
+  const children: number[][] = [[]]; // interleaved [byte, childId, ...] per node
+  const termList: number[] = [0];
 
-  const ensureNode = (): number => {
-    if (nodeCount >= capNodes) {
-      const nextCap = capNodes * 2;
-      const grownNext = new Int32Array(nextCap * 256).fill(-1);
-      grownNext.set(next);
-      next = grownNext;
-      const grownTerm = new Uint8Array(nextCap);
-      grownTerm.set(term);
-      term = grownTerm;
-      capNodes = nextCap;
+  const findChild = (node: number, byte: number): number => {
+    const list = children[node]!;
+    for (let i = 0; i < list.length; i += 2) {
+      if (list[i] === byte) return list[i + 1]!;
     }
-    return nodeCount++;
+    return -1;
   };
 
   const addBytes = (bytes: Uint8Array) => {
     if (bytes.length === 0 || bytes.length > MAX_VOCAB_LEN) return;
     let cur = 0;
     for (let i = 0; i < bytes.length; i++) {
-      const slot = cur * 256 + bytes[i]!;
-      let child = next[slot]!;
+      const b = bytes[i]!;
+      let child = findChild(cur, b);
       if (child < 0) {
-        child = ensureNode();
-        next[slot] = child;
+        child = children.length;
+        children[cur]!.push(b, child);
+        children.push([]);
+        termList.push(0);
       }
       cur = child;
     }
-    term[cur] = 1;
+    termList[cur] = 1;
   };
 
   const lines = vocabRaw.toString("utf8").split("\n");
@@ -164,9 +164,40 @@ function loadPinnedTrie(root = PACKAGE_ROOT, explicitVocabPath?: string): Compil
   // Exact parity with OptimizedTrieTokenizer in upstream src/utils/trie.h (`root->add("<EOD>", 0, 0)`).
   addBytes(Buffer.from("<EOD>", "utf8"));
 
+  const nodeCount = children.length;
+  const rootNext = new Int32Array(256).fill(-1);
+  const rootList = children[0]!;
+  for (let i = 0; i < rootList.length; i += 2) {
+    rootNext[rootList[i]!] = rootList[i + 1]!;
+  }
+
+  let totalEdges = 0;
+  for (let n = 1; n < nodeCount; n++) totalEdges += children[n]!.length >> 1;
+  const edgeStart = new Int32Array(nodeCount + 1);
+  const edgeByte = new Uint8Array(totalEdges);
+  const edgeChild = new Int32Array(totalEdges);
+  let cursor = 0;
+  edgeStart[0] = 0;
+  edgeStart[1] = 0;
+  for (let n = 1; n < nodeCount; n++) {
+    const list = children[n]!;
+    const pairs: [number, number][] = [];
+    for (let i = 0; i < list.length; i += 2) pairs.push([list[i]!, list[i + 1]!]);
+    pairs.sort((a, b) => a[0] - b[0]);
+    for (const [b, c] of pairs) {
+      edgeByte[cursor] = b;
+      edgeChild[cursor] = c;
+      cursor++;
+    }
+    edgeStart[n + 1] = cursor;
+  }
+
   return {
-    next: next.subarray(0, nodeCount * 256),
-    term: term.subarray(0, nodeCount),
+    rootNext,
+    edgeStart,
+    edgeByte,
+    edgeChild,
+    term: Uint8Array.from(termList),
   };
 }
 
@@ -185,19 +216,43 @@ export function countTokensLocal(text: string, explicitVocabPath?: string): numb
       trie = null;
     }
     cachedTries.set(cacheKey, trie);
+    if (!trie && !warnedMissingVocab) {
+      warnedMissingVocab = true;
+      console.warn("[rwkv-pi] Local Lightning tokenizer vocab not found or hash-mismatched; falling back to remote /v1/tokens/count.");
+    }
   }
   if (!trie) return undefined;
   const src = Buffer.from(text, "utf8");
   if (src.length === 0) return 0;
-  const { next, term } = trie;
+  const { rootNext, edgeStart, edgeByte, edgeChild, term } = trie;
   let idx = 0;
   let count = 0;
   while (idx < src.length) {
-    let cur = 0;
-    let bestNext = -1;
-    let scan = idx;
+    let cur = rootNext[src[idx]!]!;
+    if (cur < 0) break;
+    let bestNext = term[cur] ? idx + 1 : -1;
+    let scan = idx + 1;
     while (scan < src.length) {
-      const child = next[cur * 256 + src[scan]!]!;
+      const target = src[scan]!;
+      const lo0 = edgeStart[cur]!;
+      const hi0 = edgeStart[cur + 1]!;
+      let child = -1;
+      if (hi0 - lo0 <= 8) {
+        for (let k = lo0; k < hi0; k++) {
+          const b = edgeByte[k]!;
+          if (b === target) { child = edgeChild[k]!; break; }
+          if (b > target) break;
+        }
+      } else {
+        let lo = lo0, hi = hi0 - 1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          const b = edgeByte[mid]!;
+          if (b === target) { child = edgeChild[mid]!; break; }
+          if (b < target) lo = mid + 1;
+          else hi = mid - 1;
+        }
+      }
       if (child < 0) break;
       cur = child;
       scan++;
