@@ -2,7 +2,7 @@
  * 2-Layer Pure-Rule Working-Set Context Compression (`RWKV_HISTORY_MODE=working-set`).
  *
  * Clean two-layer architecture aligned with RWKV-7's 4k-8k linear-state fidelity sweet spot and
- * `src/line-edit.ts` / `src/epoch.ts` invariants:
+ * `src/tolerant-tools.ts` / `src/epoch.ts` invariants:
  *   1. Layer 1 — Pure-Rule Key-Value Table (`KvEntry` + `PagedDocumentStore`):
  *      - Long documents (pasted materials, prior turns, oversized tool outputs) are stored as
  *        1-based numbered lines and partitioned into natural Line Pages (~1300 chars, aligned on

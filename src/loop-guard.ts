@@ -11,7 +11,7 @@ export function canonical(value: unknown): string {
 
 /**
  * Unified tool error observation classifier shared across `transport.ts`, `epoch.ts`, and `worklist.ts`.
- * Covers Pi native validation errors, `line-edit.ts` / `tolerant-tools.ts` edit rejections, and non-zero exits.
+ * Covers Pi native validation errors, `tolerant-tools.ts` edit rejections, and non-zero exits.
  */
 export function isToolErrorObservation(trimmed: string): boolean {
   return /^(?:Error:|RWKV_(?:LOOP|TARGET|WORKLIST)_GUARD\b|Tool .* (?:not found|failed)|Validation failed for tool|Invalid arguments for tool|Could not (?:find|apply)|Your edits? in .* (?:was|were) NOT applied|Cannot (?:edit|insert)|No edit needed|ENOENT:|invalid |unknown )/i.test(trimmed)

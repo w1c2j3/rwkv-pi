@@ -149,7 +149,6 @@
 !/test/step-teacher.test.mjs
 !/test/subagents.test.mjs
 !/test/subagent-isolation.test.mjs
-!/test/test_irwkv_xml_parser.py
 !/test/test_xml_protocol.py
 !/test/token-budget.test.mjs
 !/test/tolerant-tools.test.mjs

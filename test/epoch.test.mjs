@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { buildDataset } from "../dist/dataset.js";
 import { DEFAULT_EPOCH_BUDGET_TOKENS, foldEpochRequest } from "../dist/epoch.js";
 import { runTask } from "../dist/harness.js";
 import { renderPrompt } from "../dist/prompt.js";
 import { createRwkvProvider, readConfig } from "../dist/provider.js";
 import { createTeacherProvider, readTeacherConfig } from "../dist/teacher.js";
-import { runTask as runTeacherHarnessTask } from "../pipeline/teacher-harness.mjs";
 import { packTrajectory } from "../pipeline/trajectory-packing.mjs";
 import { mockServer, toolCall } from "./helpers/mock-server.mjs";
 
@@ -216,38 +217,42 @@ test("epoch mode: end-to-end harness + buildDataset SFT export with ZERO extra t
       await server2.close();
     }
 
-    // Verify pipeline/teacher-harness.mjs (used by data_pipeline/collect.mjs) folds Epoch requests and records historyMode="epoch":
-    const server3 = await mockServer((_body, index) => {
-      if (index === 1) return { deltas: [{ reasoning_content: "Read a.txt." }, toolCall("read", { path: "a.txt" }, "p1")], finish: "tool_calls" };
-      if (index === 2) return { deltas: [{ reasoning_content: "Read input.txt." }, toolCall("read", { path: "input.txt" }, "p2")], finish: "tool_calls" };
-      if (index === 3) return { deltas: [{ reasoning_content: "Write output.txt." }, toolCall("write", { path: "output.txt", content: "EPOCH OK\n" }, "p3")], finish: "tool_calls" };
-      if (index === 4) return { deltas: [{ reasoning_content: "Verify output.txt." }, toolCall("read", { path: "output.txt" }, "p4")], finish: "tool_calls" };
-      return { deltas: [{ reasoning_content: "Done.", content: "Wrote EPOCH OK." }] };
-    });
-    try {
-      const tp3 = createTeacherProvider(readTeacherConfig({
-        TEACHER_BASE_URL: server3.url,
-        TEACHER_MODEL: "rwkv-ds41f-1017",
-        TEACHER_KIND: "deepseek",
-        TEACHER_API_KEY: "mock",
-      }));
-      const { record: prodTeacherRec } = await runTeacherHarnessTask({ ...task, id: "epoch-prod-teacher-1" }, {
-        provider: tp3,
-        role: "teacher",
-        outputDir: join(outDir, "prod-teacher"),
-        maxRequests: 8,
-        timeoutMs: 15000,
-        sandbox: "none",
-        historyMode: "epoch",
-        epoch: { budgetTokens: 1800, keepRecentPairs: 1 },
+    // Verify pipeline/teacher-harness.mjs (private local pipeline, used by data_pipeline/collect.mjs) when present:
+    const teacherHarnessUrl = new URL("../pipeline/teacher-harness.mjs", import.meta.url);
+    if (existsSync(fileURLToPath(teacherHarnessUrl))) {
+      const { runTask: runTeacherHarnessTask } = await import(teacherHarnessUrl.href);
+      const server3 = await mockServer((_body, index) => {
+        if (index === 1) return { deltas: [{ reasoning_content: "Read a.txt." }, toolCall("read", { path: "a.txt" }, "p1")], finish: "tool_calls" };
+        if (index === 2) return { deltas: [{ reasoning_content: "Read input.txt." }, toolCall("read", { path: "input.txt" }, "p2")], finish: "tool_calls" };
+        if (index === 3) return { deltas: [{ reasoning_content: "Write output.txt." }, toolCall("write", { path: "output.txt", content: "EPOCH OK\n" }, "p3")], finish: "tool_calls" };
+        if (index === 4) return { deltas: [{ reasoning_content: "Verify output.txt." }, toolCall("read", { path: "output.txt" }, "p4")], finish: "tool_calls" };
+        return { deltas: [{ reasoning_content: "Done.", content: "Wrote EPOCH OK." }] };
       });
-      assert.equal(prodTeacherRec.status, "passed");
-      assert.equal(prodTeacherRec.historyMode, "epoch");
-      const prodDs = buildDataset([prodTeacherRec]);
-      assert.equal(prodDs.rejected.length, 0);
-      assert.equal(packTrajectory(prodDs.samples, "xml").length, 2, "pipeline/teacher-harness.mjs packs into exact 2 continuous Epochs");
-    } finally {
-      await server3.close();
+      try {
+        const tp3 = createTeacherProvider(readTeacherConfig({
+          TEACHER_BASE_URL: server3.url,
+          TEACHER_MODEL: "rwkv-ds41f-1017",
+          TEACHER_KIND: "deepseek",
+          TEACHER_API_KEY: "mock",
+        }));
+        const { record: prodTeacherRec } = await runTeacherHarnessTask({ ...task, id: "epoch-prod-teacher-1" }, {
+          provider: tp3,
+          role: "teacher",
+          outputDir: join(outDir, "prod-teacher"),
+          maxRequests: 8,
+          timeoutMs: 15000,
+          sandbox: "none",
+          historyMode: "epoch",
+          epoch: { budgetTokens: 1800, keepRecentPairs: 1 },
+        });
+        assert.equal(prodTeacherRec.status, "passed");
+        assert.equal(prodTeacherRec.historyMode, "epoch");
+        const prodDs = buildDataset([prodTeacherRec]);
+        assert.equal(prodDs.rejected.length, 0);
+        assert.equal(packTrajectory(prodDs.samples, "xml").length, 2, "pipeline/teacher-harness.mjs packs into exact 2 continuous Epochs");
+      } finally {
+        await server3.close();
+      }
     }
   } finally {
     await server.close();

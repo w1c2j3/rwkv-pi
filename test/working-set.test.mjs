@@ -110,7 +110,7 @@ test("working-set on active coding turns uses training-aligned State Ledger and 
   assert.match(userMsg, /src\/billing\.ts/);
   const keptToolContents = msgs.filter((m) => m.role === "tool").map((m) => m.content);
   assert.ok(!keptToolContents[keptToolContents.length - 1].includes("<工作集连续原文片段>"));
-  // Latest unedited numbered read (invoice.ts) is pinned verbatim for distance-0 line-edit!
+  // Latest unedited numbered read (invoice.ts) is pinned verbatim for distance-0 editing!
   assert.ok(keptToolContents.some((t) => t.includes("=== src/invoice.ts (lines 1-40 of 120) ===") && t.includes("40: export function buildInvoice")));
 });
 

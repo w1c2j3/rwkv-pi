@@ -49,9 +49,11 @@ so packed training data and served prompts tokenize identically. It exits non-ze
 
 ### Tokenizer
 
-RWKV token counts come only from the Lightning-native tokenizer: online through the engine's `/v1/tokens/count`, and
-offline (dataset packing) through the same upstream `trie.h` built by `npm run lightning:tokenizer` into
-`.upstream/lightning-tokenizer/`. No Hugging Face, irwkv or vLLM tokenizer is used anywhere in the RWKV path.
+RWKV token counts come only from the Lightning-native tokenizer: by default via the pinned in-memory byte-trie
+(`RWKV_LOCAL_TOKENIZER=1`, avoiding remote `/v1/tokens/count` RTTs), or via the engine's `/v1/tokens/count` when
+`RWKV_LOCAL_TOKENIZER=0`, and offline (dataset packing) through the same upstream `trie.h` built by
+`npm run lightning:tokenizer` into `.upstream/lightning-tokenizer/`. `npm run doctor` verifies parity between the
+local tokenizer and the live engine. No Hugging Face, irwkv or vLLM tokenizer is used anywhere in the RWKV path.
 
 ## Configuration
 
@@ -62,7 +64,10 @@ offline (dataset packing) through the same upstream `trie.h` built by `npm run l
 | `RWKV_MODEL` | `rwkv7` | Model identity reported to Pi |
 | `RWKV_API_KEY` / `RWKV_API_KEY_FILE` | `rwkv-local` | Engine credential |
 | `RWKV_CONTEXT_WINDOW` | `131072` | Total context budget (prompt + output) |
-| `RWKV_MAX_TOKENS` | `8192` | Output budget; must be smaller than the context window |
+| `RWKV_MAX_TOKENS` | `16384` | Output budget; must be smaller than the context window |
+| `RWKV_MAX_THINKING_TOKENS` | `4096` | Hard cap on an unclosed `<think>` block (`0` disables) |
+| `RWKV_LOCAL_TOKENIZER` | `1` | Count tokens locally with the pinned byte-trie (`0` uses remote `/v1/tokens/count`) |
+| `RWKV_STREAM_IDLE_TIMEOUT_MS` | `180000` | Max silence between SSE chunks in ms (`0` disables) |
 | `RWKV_TOOL_FORMAT` | `xml` | `xml` envelopes or native Pi `json` tool calls (see [protocol](docs/protocol.md)) |
 | `RWKV_PROMPT_TEMPLATE` | matches the format | Must equal the tool format on Lightning |
 | `RWKV_TOOLS` | `read,write,edit,bash` | Pi tools offered; `grep`, `find`, `ls` are optional |
@@ -71,12 +76,16 @@ offline (dataset packing) through the same upstream `trie.h` built by `npm run l
 | `RWKV_TARGET_FAILURE_LIMIT` | `3` | Block a tool on a path after this many consecutive failures on it (`0` disables) |
 | `RWKV_TOOL_TOLERANCE` | `1` | Recall-tolerant read/edit/write execution for the RWKV provider (`0` uses pi's tools unchanged) |
 | `RWKV_TOOL_CALL_RECOVERY` | `1` | Hand malformed but complete calls to Pi's validator instead of aborting |
+| `RWKV_RESULT_TOKEN_BUDGET` | `3000` | Exact RWKV token budget per tool result before head/tail truncation + spill (`0` disables) |
+| `RWKV_HISTORY_MODE` | `full` | Context mode: `full`, `epoch`, `worklist`, or `working-set` |
+| `RWKV_THINKING_HISTORY` | `full` | History `<think>` replay: `full`, `keep-last-1`, or `strip-all` |
 | `RWKV_ADAPTER_ID`, `_VERSION`, `_SCALE` | unset | Optional adapter selection on the engine |
+| `RWKV_STATE_ID` | unset | Optional pre-uploaded Lightning initial state ID |
 | `RWKV_PLUGINS` | `none` | `strong-model`, `subagents`, or both, comma-separated |
 | `RWKV_PI_DATA_ROOT` | `$XDG_DATA_HOME/rwkv-pi` (`~/.local/share/rwkv-pi`) | Collaboration traces and participation records. An explicitly set root must exist; it never falls back to another disk. |
 
 Teacher, subagent, and stall-detection settings are listed in [workflows](docs/workflows.md).
-Input is never silently truncated: `/v1/tokens/count` measures the prompt, and the request fails if the
+Input is never silently truncated: the native tokenizer measures the prompt, and the request fails if the
 context is exhausted.
 
 ## Commands
@@ -84,12 +93,16 @@ context is exhausted.
 | Command | What it does |
 | --- | --- |
 | `npm run start:source` | Interactive Pi with the RWKV provider (`--plugins …` to enable workflows) |
+| `npm run doctor` | Check Node, patched Pi, Lightning tokenizer parity, config, sandbox, and live engine |
+| `npm run conformance` | Run the XML continuation v3 conformance suite (`conformance/`) |
 | `npm run orchestrate` | Teacher main agent that plans and reviews; RWKV subagents execute |
 | `npm run step` | Pi with the optional StepFun teacher provider |
 | `npm run harness -- --tasks T.jsonl --out DIR --backend rwkv` | Isolated batch runs with recorded requests and checks |
+| `npm run harbor` | Harbor benchmark / batch evaluation runner |
 | `npm run collab -- run --task T.jsonl` | RWKV first, teacher takeover on stall, with a comparison report |
 | `npm run dataset -- --runs DIR --out DIR` | Extract chat records from harness runs |
 | `npm run tokenize -- --dataset DIR --out DIR` | Pack records with the shared renderer and native tokenizer |
+| `npm run online-rl` | Online RL rollout & training loop CLI |
 | `npm run lightning:setup` | Clone the pinned Lightning source and build its native CPU tokenizer |
 
 See [harness and datasets](docs/harness.md) for the run and packing formats.
