@@ -155,8 +155,15 @@ function parseEpochGroups(
   return groups;
 }
 
-function stripGroupReasoning(group: EpochGroup): OpenAIMessage[] {
-  return group.messages.map((msg, idx) => {
+const POST_EDIT_WINDOW_RE = /\n(?:\[[^\][\r\n]+? (?:lines? \d+(?:-\d+)?(?:\s+of\s+\d+)?|is now empty)\]|===\s+[^\r\n]+?\s+\(lines \d+-\d+ of \d+\)\s+===)(?:\n[\s\S]*)?$/;
+
+function stripSupersededPostEditWindow(raw: string): string {
+  if (!POST_EDIT_WINDOW_RE.test(raw)) return raw;
+  return `${raw.replace(POST_EDIT_WINDOW_RE, "").trimEnd()} [superseded code window folded]`;
+}
+
+function stripMessagesReasoning(messages: readonly OpenAIMessage[]): OpenAIMessage[] {
+  return messages.map((msg, idx) => {
     if (idx !== 0 || msg.role !== "assistant") return msg;
     const copy = { ...msg };
     const hadReasoning = copy.reasoning_content !== undefined || copy.reasoning !== undefined;
@@ -170,6 +177,10 @@ function stripGroupReasoning(group: EpochGroup): OpenAIMessage[] {
     }
     return copy;
   });
+}
+
+function stripGroupReasoning(group: EpochGroup): OpenAIMessage[] {
+  return stripMessagesReasoning(group.messages);
 }
 
 function appendLedgerToUserMessage(msg: OpenAIMessage, ledgerText: string): OpenAIMessage {
@@ -392,8 +403,83 @@ function findLatestUneditedReadGroup(
   return undefined;
 }
 
-function compactPriorLastToolGroup(group: EpochGroup): OpenAIMessage[] {
-  return stripGroupReasoning(group).map((msg) => {
+function sanitizeGroupToolOutputs(
+  group: EpochGroup,
+  transform: (call: ToolCallEntry, rawText: string, callFailed: boolean) => string,
+): OpenAIMessage[] | undefined {
+  const callById = new Map<string, ToolCallEntry>();
+  for (const c of group.calls) {
+    if (c.id) callById.set(c.id, c);
+  }
+  let toolIdx = 0;
+  let changed = false;
+  const out = group.messages.map((msg) => {
+    if (msg.role !== "tool") return msg;
+    const call = (typeof msg.tool_call_id === "string" ? callById.get(msg.tool_call_id) : undefined) ?? group.calls[toolIdx];
+    toolIdx++;
+    if (!call) return msg;
+    const raw = messageText(msg.content);
+    const failed = msg.isError === true || isErrorResultText(raw);
+    const next = transform(call, raw, failed);
+    if (next === raw) return msg;
+    changed = true;
+    return { ...msg, content: next };
+  });
+  return changed ? out : undefined;
+}
+
+/**
+ * Deduplicate superseded post-edit/read windows and resolved verbose errors strictly inside a frozen
+ * Epoch seed (`toolGroups.slice(cutIdx, frozenSeedCount)`), keeping all subsequent steps in the Epoch
+ * 100% append-only (`p_{t+1}.startsWith(p_t)`).
+ */
+function sanitizeFrozenEpochSeed(seedTools: readonly EpochGroup[]): Map<EpochGroup, OpenAIMessage[]> {
+  const sanitized = new Map<EpochGroup, OpenAIMessage[]>();
+  if (seedTools.length < 2) return sanitized;
+  for (let idx = 0; idx < seedTools.length - 1; idx++) {
+    const g = seedTools[idx]!;
+    const later = seedTools.slice(idx + 1);
+    const updated = sanitizeGroupToolOutputs(g, (call, raw, failed) => {
+      const fp = pathOfArgs(call.args);
+      if (!failed && fp !== undefined) {
+        const modifiedLater = later.some((lg) =>
+          lg.ok && lg.calls.some((lc) => WRITE_NAMES.has(lc.name) && pathOfArgs(lc.args) === fp),
+        );
+        if (modifiedLater) {
+          if (WRITE_NAMES.has(call.name)) return stripSupersededPostEditWindow(raw);
+          if (READ_NAMES.has(call.name)) return `[Earlier read of ${fp} superseded by subsequent edit in this epoch.]`;
+        }
+      }
+      if (failed && raw.length > 160) {
+        const resolvedOnPath = fp !== undefined && later.some((lg) =>
+          lg.ok && lg.calls.some((lc) => (lc.name === call.name || WRITE_NAMES.has(lc.name)) && pathOfArgs(lc.args) === fp),
+        );
+        const supersededBash = call.name === "bash" && later.some((lg) => lg.calls.some((lc) => lc.name === "bash"));
+        if (resolvedOnPath || supersededBash) {
+          const firstLine = cleanOneLine(raw.split("\n").find((l) => l.trim() !== "") ?? "failed", 120);
+          return `[Earlier failed ${call.name} superseded: ${firstLine}]`;
+        }
+      }
+      return raw;
+    });
+    if (updated) sanitized.set(g, updated);
+  }
+  return sanitized;
+}
+
+function compactPriorLastToolGroup(group: EpochGroup, supersededPaths?: ReadonlySet<string>): OpenAIMessage[] {
+  const preSanitized = supersededPaths && supersededPaths.size > 0
+    ? sanitizeGroupToolOutputs(group, (call, raw, failed) => {
+        if (failed) return raw;
+        const fp = pathOfArgs(call.args);
+        if (!fp || !supersededPaths.has(fp)) return raw;
+        if (WRITE_NAMES.has(call.name)) return stripSupersededPostEditWindow(raw);
+        if (READ_NAMES.has(call.name)) return `[Read ${fp} folded: file was modified in a later turn; call read if current lines are needed.]`;
+        return raw;
+      })
+    : undefined;
+  const base = stripMessagesReasoning(preSanitized ?? group.messages);
+  return base.map((msg) => {
     if (msg.role !== "tool") return msg;
     const raw = messageText(msg.content);
     if (raw.length <= MAX_PRIOR_TURN_LAST_RESULT_CHARS) return msg;
@@ -406,12 +492,25 @@ function compactPriorLastToolGroup(group: EpochGroup): OpenAIMessage[] {
   });
 }
 
+function collectModifiedPathsInGroups(groups: readonly EpochGroup[]): Set<string> {
+  const paths = new Set<string>();
+  for (const g of groups) {
+    if (g.kind !== "tool_group" || !g.ok) continue;
+    for (const c of g.calls) {
+      if (WRITE_NAMES.has(c.name)) {
+        const fp = pathOfArgs(c.args);
+        if (fp) paths.add(fp);
+      }
+    }
+  }
+  return paths;
+}
+
 function foldCompletedPriorOpenAITurn(
-  slice: readonly OpenAIMessage[],
-  maxResultTokens: number,
-  count: (text: string) => number,
+  parsedGroups: readonly EpochGroup[],
+  supersededPaths?: ReadonlySet<string>,
 ): OpenAIMessage[] {
-  const groups = parseEpochGroups(slice, maxResultTokens, count);
+  const groups = parsedGroups;
   const toolGroups = groups.filter((g) => g.kind === "tool_group");
   if (toolGroups.length === 0) {
     return groups.flatMap((g) => (g.kind === "final_assistant" ? stripGroupReasoning(g) : g.messages));
@@ -440,7 +539,21 @@ function foldCompletedPriorOpenAITurn(
         out.push({ role: "user", content: priorLedgerText });
         ledgerMerged = true;
       }
-      out.push(...(hasFinal ? compactPriorLastToolGroup(g) : stripGroupReasoning(g)));
+      if (hasFinal) {
+        out.push(...compactPriorLastToolGroup(g, supersededPaths));
+      } else {
+        const pre = supersededPaths && supersededPaths.size > 0
+          ? sanitizeGroupToolOutputs(g, (call, raw, failed) => {
+              if (failed) return raw;
+              const fp = pathOfArgs(call.args);
+              if (!fp || !supersededPaths.has(fp)) return raw;
+              if (WRITE_NAMES.has(call.name)) return stripSupersededPostEditWindow(raw);
+              if (READ_NAMES.has(call.name)) return `[Read ${fp} folded: file was modified in a later turn; call read if current lines are needed.]`;
+              return raw;
+            })
+          : undefined;
+        out.push(...stripMessagesReasoning(pre ?? g.messages));
+      }
     }
   }
   return out;
@@ -505,11 +618,22 @@ export function foldEpochRequest(
     return { request, promptTokens: tok, epochCount: 0, folded: false };
   }
 
-  const priorTurns: OpenAIMessage[][] = [];
+  const parsedPriorTurns: EpochGroup[][] = [];
+  const priorModifiedByTurn: Set<string>[] = [];
   for (let t = 0; t < userIndices.length - 1; t++) {
     const from = t === 0 ? 0 : userIndices[t]!;
     const to = userIndices[t + 1]!;
-    priorTurns.push(foldCompletedPriorOpenAITurn(conversation.slice(from, to), maxResultTokens, count));
+    const parsed = parseEpochGroups(conversation.slice(from, to), maxResultTokens, count);
+    parsedPriorTurns.push(parsed);
+    priorModifiedByTurn.push(collectModifiedPathsInGroups(parsed));
+  }
+  const priorTurns: OpenAIMessage[][] = [];
+  for (let t = 0; t < parsedPriorTurns.length; t++) {
+    const supersededPaths = new Set<string>();
+    for (let t2 = t + 1; t2 < priorModifiedByTurn.length; t2++) {
+      for (const fp of priorModifiedByTurn[t2]!) supersededPaths.add(fp);
+    }
+    priorTurns.push(foldCompletedPriorOpenAITurn(parsedPriorTurns[t]!, supersededPaths));
   }
   let priorTokens = priorTurns.reduce((s, turn) => s + turnTokens(turn), 0);
   while (priorTurns.length > 0 && priorTokens > backboneMaxTokens) {
@@ -582,6 +706,7 @@ export function foldEpochRequest(
   const buildWindowForCut = (
     cutIdx: number,
     frozenPinnedRead: EpochGroup | undefined,
+    frozenSeedCount: number,
     endToolCount: number,
     includeFinalAssistant: boolean,
     enforceHardCap: boolean,
@@ -590,6 +715,9 @@ export function foldEpochRequest(
     const foldedTools = subTools.slice(0, cutIdx);
     const activeTools = subTools.slice(cutIdx);
     const activeSet = new Set<EpochGroup>(activeTools);
+    const sanitizedSeed = cutIdx > 0
+      ? sanitizeFrozenEpochSeed(toolGroups.slice(cutIdx, Math.min(endToolCount, frozenSeedCount)))
+      : new Map<EpochGroup, OpenAIMessage[]>();
 
     const pinnedRead = foldedTools.length > 0 ? frozenPinnedRead : undefined;
     const ledgerBase = pinnedRead ? foldedTools.filter((g) => g !== pinnedRead) : foldedTools;
@@ -631,7 +759,12 @@ export function foldEpochRequest(
           tok += count(renderSingleMessageEstimate(ledgerMsg));
           ledgerMerged = true;
         }
-        if (g.kind === "tool_group" && clearedReasoning.has(g)) {
+        const seedOverride = g.kind === "tool_group" ? sanitizedSeed.get(g) : undefined;
+        if (seedOverride) {
+          const msgs = clearedReasoning.has(g) ? stripMessagesReasoning(seedOverride) : seedOverride;
+          out.push(...msgs);
+          tok += turnTokens(msgs);
+        } else if (g.kind === "tool_group" && clearedReasoning.has(g)) {
           out.push(...stripGroupReasoning(g));
           tok += bareGroupTokens.get(g) ?? 0;
         } else {
@@ -681,32 +814,35 @@ export function foldEpochRequest(
 
   let cutIdx = 0;
   let frozenPinnedRead: EpochGroup | undefined;
+  let frozenSeedCount = 0;
   let epochCount = 0;
   for (let k = 0; k < toolGroups.length; k++) {
-    let win = buildWindowForCut(cutIdx, frozenPinnedRead, k + 1, false, false);
+    let win = buildWindowForCut(cutIdx, frozenPinnedRead, frozenSeedCount, k + 1, false, false);
     if (win.tokens > budgetTokens && (k + 1 - cutIdx) > 1) {
       epochCount++;
       cutIdx = Math.max(cutIdx + 1, (k + 1) - keepRecentPairs);
-      frozenPinnedRead = selectFrozenPinnedRead(cutIdx, k + 1);
-      win = buildWindowForCut(cutIdx, frozenPinnedRead, k + 1, false, false);
+      frozenSeedCount = k + 1;
+      frozenPinnedRead = selectFrozenPinnedRead(cutIdx, frozenSeedCount);
+      win = buildWindowForCut(cutIdx, frozenPinnedRead, frozenSeedCount, k + 1, false, false);
       if (frozenPinnedRead && win.tokens > budgetTokens) {
         frozenPinnedRead = undefined;
-        win = buildWindowForCut(cutIdx, undefined, k + 1, false, false);
+        win = buildWindowForCut(cutIdx, undefined, frozenSeedCount, k + 1, false, false);
       }
       while (win.tokens > budgetTokens && cutIdx < k) {
         cutIdx++;
-        frozenPinnedRead = selectFrozenPinnedRead(cutIdx, k + 1);
-        win = buildWindowForCut(cutIdx, frozenPinnedRead, k + 1, false, false);
+        frozenSeedCount = k + 1;
+        frozenPinnedRead = selectFrozenPinnedRead(cutIdx, frozenSeedCount);
+        win = buildWindowForCut(cutIdx, frozenPinnedRead, frozenSeedCount, k + 1, false, false);
         if (frozenPinnedRead && win.tokens > budgetTokens) {
           frozenPinnedRead = undefined;
-          win = buildWindowForCut(cutIdx, undefined, k + 1, false, false);
+          win = buildWindowForCut(cutIdx, undefined, frozenSeedCount, k + 1, false, false);
         }
       }
     }
   }
 
   const hasFinal = activeGroups.some((g) => g.kind === "final_assistant");
-  const finalWin = buildWindowForCut(cutIdx, frozenPinnedRead, toolGroups.length, hasFinal, true);
+  const finalWin = buildWindowForCut(cutIdx, frozenPinnedRead, frozenSeedCount, toolGroups.length, hasFinal, true);
   return {
     request: { ...request, messages: [...systemMessages, ...priorFlat, ...finalWin.messages] },
     promptTokens: finalWin.tokens,

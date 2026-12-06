@@ -338,3 +338,58 @@ test("TS syntax guard allows enum and parameter properties, and findRegion respe
   assert.equal(sim.match.level, "similar");
   assert.equal(src.slice(sim.match.start, sim.match.end).endsWith("\n"), true);
 });
+
+test("v0.2 anchored line edits (start_line/end_line/start_text/new_text) pass schema validation and apply with anchor relocation", async (t) => {
+  const cwd = await workspace(t, {
+    "dup.py": "def first():\n    return None\n\ndef second(x):\n    y = x + 1\n    return None\n",
+  });
+  const wrapped = withTolerance(createEditToolDefinition(cwd), cwd, hostFs);
+
+  // 1. Disambiguates duplicate `return None` at line 6 via line anchor
+  const prep1 = wrapped.prepareArguments({
+    path: "dup.py",
+    edits: [{ start_line: 6, end_line: 6, start_text: "    return None", new_text: "    return y" }],
+  });
+  await wrapped.execute("c1", prep1, undefined, undefined, { cwd });
+  assert.equal(
+    await readFile(join(cwd, "dup.py"), "utf8"),
+    "def first():\n    return None\n\ndef second(x):\n    y = x + 1\n    return y\n",
+  );
+
+  // 2. Relocates ±15 drifted start_line via start_text and supports insert_before (end_line = start_line - 1)
+  const prep2 = wrapped.prepareArguments({
+    file_path: "dup.py",
+    edits: [
+      { start_line: 2, end_line: 1, start_text: "    return None", new_text: "    # first guard" },
+      { start_line: 8, end_line: 8, start_text: "    y = x + 1", new_text: "    y = x * 2" },
+    ],
+  });
+  const res2 = await wrapped.execute("c2", prep2, undefined, undefined, { cwd });
+  assert.match(text(res2), /Aligned edits\[1\] lines 8-8 -> 5-5 via start_text/);
+  assert.equal(
+    await readFile(join(cwd, "dup.py"), "utf8"),
+    "def first():\n    # first guard\n    return None\n\ndef second(x):\n    y = x * 2\n    return y\n",
+  );
+
+  // 3. End-to-end harness run with Pi's full schema validation + untouched Tools JSON schema
+  const server = await mockServer((_body, index) => (index === 1
+    ? {
+        deltas: [toolCall("edit", {
+          path: "calc.py",
+          edits: [{ start_line: 2, end_line: 2, start_text: "    return a - b", new_text: "    return a + b" }],
+        }, "v02_edit")],
+        finish: "tool_calls",
+      }
+    : { deltas: [{ content: "Fixed." }] }));
+  const outDir = await mkdtemp(join(tmpdir(), "rwkv-pi-v02-out-"));
+  t.after(async () => { await server.close(); await rm(outDir, { recursive: true, force: true }); });
+  const provider = createRwkvProvider(readConfig({ RWKV_BACKEND: "openai", RWKV_BASE_URL: server.url, RWKV_MODEL: "rwkv-v0.2" }));
+  const { record } = await runTask({
+    schemaVersion: 1, id: "v02-compat-1", family: "v02-compat", split: "test", source: "unit-test",
+    prompt: "Fix add in calc.py.",
+    files: { "calc.py": "def add(a, b):\n    return a - b\n" },
+    tools: ["read", "edit"],
+    checks: [{ type: "file_equals", path: "calc.py", expected: "def add(a, b):\n    return a + b\n" }],
+  }, { provider, role: "student", outputDir: outDir, maxRequests: 4, timeoutMs: 10000, sandbox: "none" });
+  assert.equal(record.status, "passed");
+});

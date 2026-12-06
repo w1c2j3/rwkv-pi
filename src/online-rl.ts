@@ -676,7 +676,9 @@ async function executeParsedCall(
   try {
     const value = JSON.parse(call.argumentsText);
     if (!object(value)) throw new Error("Arguments must be a JSON object.");
-    parsedArgs = value;
+    const prepare = (tool as { prepareArguments?: (input: unknown) => unknown }).prepareArguments;
+    const prepared = typeof prepare === "function" ? prepare(value) : value;
+    parsedArgs = object(prepared) ? prepared : value;
   } catch (error) {
     return {
       text: `Error: Invalid arguments for ${call.name}: ${error instanceof Error ? error.message : String(error)}`,

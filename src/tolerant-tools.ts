@@ -506,8 +506,339 @@ function elisionBracketSpan(content: string, oldLF: string): { firstLine: number
 }
 
 interface EditInput { oldText: string; newText: string }
+interface AnchoredLineEditRaw {
+  oldText?: string;
+  newText?: string;
+  start_line?: number;
+  end_line?: number;
+  start_text?: string;
+  end_text?: string;
+}
 interface ToleratedEdit extends EditInput { note?: string }
 const labelOf = (count: number, index: number) => (count === 1 ? "the edit" : `edits[${index}]`);
+
+const ANCHOR_LOCAL_RADIUS = 15;
+const TRIVIAL_ANCHOR_RE = /^(?:[{}()[\];,]+|end|fi|done|else:?|try:?|except\b.*:|finally:?|return|pass|break|continue)$/i;
+
+function isAnchoredLineEdit(edit: unknown): edit is AnchoredLineEditRaw {
+  if (!edit || typeof edit !== "object") return false;
+  const r = edit as Record<string, unknown>;
+  return typeof r.start_line === "number" && Number.isFinite(r.start_line);
+}
+
+function firstAnchorLine(raw: string): string {
+  return toLF(raw).split("\n", 1)[0] ?? "";
+}
+
+function scoreLineAnchor(rawAnchor: string, fileLine: string): { score: number; anchor: string } {
+  const scorePair = (a: string, f: string): number => {
+    const at = a.trim(), ft = f.trim();
+    if (at === "" && ft === "") return 1.0;
+    if (at === "" || ft === "") return 0.0;
+    if (at === ft) return 1.0;
+    const as = spaceKey(a), fs = spaceKey(f);
+    if (as === fs) return 0.98;
+    return similarity(as, fs);
+  };
+  const first = firstAnchorLine(rawAnchor);
+  const direct = scorePair(first, fileLine);
+  if (direct >= 0.90 || COPIED_LINE_NUMBER.test(fileLine)) return { score: direct, anchor: first };
+  const m = COPIED_LINE_NUMBER.exec(first);
+  if (m) {
+    const stripped = scorePair(m[2]!, fileLine);
+    if (stripped > direct) return { score: stripped, anchor: m[2]! };
+  }
+  return { score: direct, anchor: first };
+}
+
+function pickUniqueAnchorHit<T extends { score: number }>(hits: readonly T[]): T | undefined {
+  if (hits.length === 0) return undefined;
+  if (hits.length === 1) return hits[0];
+  const exact = hits.filter((h) => h.score >= 0.98);
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) return undefined;
+  return hits[0]!.score >= hits[1]!.score + 0.05 ? hits[0] : undefined;
+}
+
+function stripNumberedNewLines(newLines: readonly string[], expectedStart: number, fileLines: readonly string[]): { lines: string[]; stripped: boolean } {
+  if (!newLines.length || fileLines.some((l) => COPIED_LINE_NUMBER.test(l))) return { lines: [...newLines], stripped: false };
+  let expected = -1, count = 0;
+  const out: string[] = [];
+  for (const line of newLines) {
+    const m = COPIED_LINE_NUMBER.exec(line);
+    if (!m) {
+      if (!isBlank(line)) return { lines: [...newLines], stripped: false };
+      out.push(line);
+      if (expected >= 0) expected++;
+      continue;
+    }
+    const num = Number(m[1]);
+    if (!Number.isSafeInteger(num) || num < 1) return { lines: [...newLines], stripped: false };
+    if (expected < 0) {
+      if (newLines.length === 1 && Math.abs(num - expectedStart) > 2) return { lines: [...newLines], stripped: false };
+      expected = num + 1;
+    } else if (num !== expected) {
+      return { lines: [...newLines], stripped: false };
+    } else {
+      expected++;
+    }
+    count++;
+    out.push(m[2]!);
+  }
+  if (count === 0 || (count === 1 && newLines.length > 1)) return { lines: [...newLines], stripped: false };
+  return { lines: out, stripped: true };
+}
+
+/**
+ * Translates v0.2 anchored line edits (`{start_line, end_line, start_text, end_text?, new_text}`)
+ * into exact, unique `{oldText, newText}` replacements against LF-normalized `content`.
+ */
+function resolveAnchoredLineEdits(content: string, edits: readonly (EditInput | AnchoredLineEditRaw)[], path: string): {
+  edits: ToleratedEdit[];
+  emptyFileAfter?: string;
+} {
+  const trailingNewline = content.endsWith("\n");
+  const lines = content === "" ? [] : (trailingNewline ? content.slice(0, -1) : content).split("\n");
+  const total = lines.length;
+  const lineStarts: number[] = [];
+  let offset = 0;
+  for (const line of lines) {
+    lineStarts.push(offset);
+    offset += line.length + 1;
+  }
+
+  const refineEnd = (startLn: number, candEnd: number, endText: string | undefined): { endLn: number; ok: boolean; score: number } => {
+    if (!endText || !endText.trim() || candEnd < startLn) return { endLn: candEnd, ok: true, score: 1.0 };
+    if (candEnd <= total) {
+      const sc = scoreLineAnchor(endText, lines[candEnd - 1]!).score;
+      if (sc >= 0.90) return { endLn: candEnd, ok: true, score: sc };
+    }
+    const hits: { ln: number; score: number; dist: number }[] = [];
+    for (let ln = Math.max(startLn, candEnd - 5); ln <= Math.min(total, candEnd + 5); ln++) {
+      const sc = scoreLineAnchor(endText, lines[ln - 1]!).score;
+      if (sc >= 0.85) hits.push({ ln, score: sc, dist: Math.abs(ln - candEnd) });
+    }
+    hits.sort((a, b) => (b.score - a.score) || (a.dist - b.dist));
+    const best = pickUniqueAnchorHit(hits);
+    return best ? { endLn: best.ln, ok: true, score: best.score } : { endLn: candEnd, ok: false, score: hits[0]?.score ?? 0 };
+  };
+
+  interface SpliceHunk { delStart: number; delEnd: number; newLines: string[]; note?: string }
+  const mixedTextEdits: ToleratedEdit[] = [];
+  const lineHunks: SpliceHunk[] = [];
+
+  for (let i = 0; i < edits.length; i++) {
+    const raw = edits[i]!;
+    if (!isAnchoredLineEdit(raw)) {
+      mixedTextEdits.push({ oldText: String(raw.oldText ?? ""), newText: String(raw.newText ?? "") });
+      continue;
+    }
+    const label = labelOf(edits.length, i);
+    const start = Math.trunc(raw.start_line!);
+    const end = raw.end_line !== undefined && Number.isFinite(raw.end_line) ? Math.trunc(raw.end_line) : start;
+    const effectiveEnd = total === 0 && start === 1 && end === 1 ? 0 : end;
+    const rawAnchor = typeof raw.start_text === "string" ? raw.start_text : "";
+    const canRelocatePastEof = total > 0 && rawAnchor.trim() !== "" && start <= total + ANCHOR_LOCAL_RADIUS && effectiveEnd >= start - 1;
+    if (start < 1) throw new Error(`Could not apply ${label} in ${path}: start_line must be >= 1 (got ${start}).`);
+    if (effectiveEnd < start - 1) {
+      throw new Error(`Could not apply ${label} in ${path}: end_line (${end}) must be >= start_line - 1 (${start - 1}).`);
+    }
+    if (!canRelocatePastEof) {
+      if (start > total + 1) {
+        const tail = total > 0 ? `\n${excerpt(content, Math.max(1, total - 8), total)}` : "";
+        throw new Error(`Could not apply ${label} in ${path}: start_line ${start} is past end of file (${total} lines).${tail}`);
+      }
+      if (effectiveEnd > total) {
+        const tail = total > 0 ? `\n${excerpt(content, Math.max(1, start - 3), total)}` : "";
+        throw new Error(`Could not apply ${label} in ${path}: end_line ${end} is past end of file (${total} lines).${tail}`);
+      }
+    }
+
+    const isInsert = effectiveEnd === start - 1;
+    const span = effectiveEnd - start;
+    let resolvedStart = start;
+    let resolvedEnd = effectiveEnd;
+    let matchedAnchorInput = firstAnchorLine(rawAnchor);
+    let matchedFileLine: string | undefined;
+    const notes: string[] = [];
+
+    if (total > 0 && rawAnchor.trim() !== "") {
+      const inBounds = start <= (isInsert ? total + 1 : total) && (isInsert || effectiveEnd <= total);
+      const targetLn = Math.min(total, start);
+      const direct = inBounds ? scoreLineAnchor(rawAnchor, lines[targetLn - 1]!) : { score: 0, anchor: matchedAnchorInput };
+      if (direct.score >= 0.90) {
+        matchedAnchorInput = direct.anchor;
+        matchedFileLine = lines[targetLn - 1]!;
+        if (!isInsert) {
+          const endRes = refineEnd(resolvedStart, resolvedEnd, raw.end_text);
+          if (!endRes.ok) {
+            throw new Error(`Could not apply ${label} in ${path}: end_text did not match line ${resolvedEnd}. Current lines:\n`
+              + excerpt(content, Math.max(1, resolvedStart - 2), Math.min(total, resolvedEnd + 4)));
+          }
+          if (endRes.endLn !== resolvedEnd) {
+            notes.push(`Aligned ${label} end_line ${resolvedEnd} -> ${endRes.endLn} via end_text.`);
+            resolvedEnd = endRes.endLn;
+          }
+        }
+      } else {
+        const collectHits = (lo: number, hi: number, minScore: number) => {
+          const hits: { ln: number; anchorLn: number; endLn: number; score: number; dist: number; anchor: string }[] = [];
+          for (let ln = lo; ln <= hi; ln++) {
+            const m = scoreLineAnchor(rawAnchor, lines[ln - 1]!);
+            if (m.score < minScore) continue;
+            if (isInsert) {
+              const candStart = start === total + 1 ? ln + 1 : ln;
+              hits.push({ ln: candStart, anchorLn: ln, endLn: candStart - 1, score: m.score, dist: Math.abs(ln - targetLn), anchor: m.anchor });
+            } else {
+              const candEnd = ln + span;
+              if (candEnd > total) continue;
+              const endRes = refineEnd(ln, candEnd, raw.end_text);
+              if (!endRes.ok) continue;
+              hits.push({ ln, anchorLn: ln, endLn: endRes.endLn, score: (m.score + endRes.score) / 2, dist: Math.abs(ln - targetLn), anchor: m.anchor });
+            }
+          }
+          hits.sort((a, b) => (b.score - a.score) || (a.dist - b.dist));
+          return hits;
+        };
+        const localHits = collectHits(Math.max(1, targetLn - ANCHOR_LOCAL_RADIUS), Math.min(total, targetLn + ANCHOR_LOCAL_RADIUS), 0.85);
+        const localBest = pickUniqueAnchorHit(localHits);
+        if (localBest) {
+          resolvedStart = localBest.ln;
+          resolvedEnd = localBest.endLn;
+          matchedAnchorInput = localBest.anchor;
+          matchedFileLine = lines[localBest.anchorLn - 1]!;
+          notes.push(`Aligned ${label} lines ${start}-${effectiveEnd} -> ${resolvedStart}-${resolvedEnd} via start_text.`);
+        } else {
+          const cleanAnchor = matchedAnchorInput.trim();
+          const nonTrivial = cleanAnchor.length >= 10 && !TRIVIAL_ANCHOR_RE.test(cleanAnchor);
+          const fullBest = nonTrivial ? pickUniqueAnchorHit(collectHits(1, total, 0.90)) : undefined;
+          if (fullBest) {
+            resolvedStart = fullBest.ln;
+            resolvedEnd = fullBest.endLn;
+            matchedAnchorInput = fullBest.anchor;
+            matchedFileLine = lines[fullBest.anchorLn - 1]!;
+            notes.push(`Aligned ${label} lines ${start}-${effectiveEnd} -> ${resolvedStart}-${resolvedEnd} via unique start_text in ${path}.`);
+          } else {
+            throw new Error(`Could not apply ${label} in ${path}: start_text (${JSON.stringify(cleanAnchor)}) did not match line ${targetLn}. Current lines:\n`
+              + excerpt(content, Math.max(1, start - 3), Math.min(total, Math.max(start, effectiveEnd) + 4)));
+          }
+        }
+      }
+    }
+
+    const rawNewLF = toLF(String(raw.newText ?? ""));
+    const rawNewLines = rawNewLF === "" ? [] : (rawNewLF.endsWith("\n") ? rawNewLF.slice(0, -1) : rawNewLF).split("\n");
+    const deNum = stripNumberedNewLines(rawNewLines, resolvedStart, lines);
+    let finalNewLines = deNum.lines;
+    if (deNum.stripped) notes.push(`Stripped copied line numbers from ${label}.`);
+
+    if (!isInsert && matchedFileLine !== undefined && finalNewLines.length > 0 && !isBlank(matchedAnchorInput) && !isBlank(matchedFileLine)) {
+      const aIndent = indentOf(matchedAnchorInput), fIndent = indentOf(matchedFileLine);
+      if (aIndent !== fIndent) {
+        finalNewLines = reindent(finalNewLines.join("\n"), [[aIndent, fIndent]]).split("\n");
+        notes.push(`Re-indented ${label} to match ${path}.`);
+      }
+    }
+
+    const oldSpanText = isInsert ? "" : lines.slice(resolvedStart - 1, resolvedEnd).join("\n");
+    const newSpanText = finalNewLines.join("\n");
+    if (!isInsert && oldSpanText === newSpanText) {
+      throw new Error(`No edit needed in ${path}: oldText and newText are identical at lines ${resolvedStart}-${resolvedEnd}.`);
+    }
+    const placeholder = findIntroducedElision(oldSpanText, newSpanText);
+    if (placeholder !== undefined) {
+      throw new Error(`Could not apply ${label} in ${path}: newText contains an elision placeholder ("${placeholder}"), which would delete code.`);
+    }
+
+    lineHunks.push({
+      delStart: resolvedStart - 1,
+      delEnd: resolvedEnd,
+      newLines: finalNewLines,
+      ...(notes.length ? { note: notes.join(" ") } : {}),
+    });
+  }
+
+  if (!lineHunks.length) return { edits: mixedTextEdits };
+  lineHunks.sort((a, b) => (a.delStart - b.delStart) || (a.delEnd - b.delEnd));
+  for (let i = 1; i < lineHunks.length; i++) {
+    const prev = lineHunks[i - 1]!, curr = lineHunks[i]!;
+    if (curr.delStart < prev.delEnd || (curr.delStart === prev.delStart && curr.delEnd === prev.delStart)) {
+      throw new Error(`Could not apply edits in ${path}: line ranges overlap around line ${curr.delStart + 1}. Merge nearby changes into one edit.`);
+    }
+  }
+
+  if (total === 0) {
+    const combined = lineHunks.flatMap((h) => h.newLines);
+    return {
+      edits: [],
+      emptyFileAfter: combined.length ? `${combined.join("\n")}\n` : "",
+    };
+  }
+
+  interface WindowGroup { ctxStart: number; ctxEnd: number; hunks: SpliceHunk[] }
+  const groups: WindowGroup[] = lineHunks.map((h) => {
+    const needContext = h.delStart === h.delEnd || h.newLines.length === 0;
+    let ctxStart = needContext ? Math.max(0, h.delStart - 1) : h.delStart;
+    let ctxEnd = needContext ? Math.min(total, Math.max(h.delEnd, ctxStart + 1)) : h.delEnd;
+    if (ctxEnd <= ctxStart) {
+      ctxStart = Math.max(0, h.delStart - 1);
+      ctxEnd = Math.min(total, ctxStart + 1);
+    }
+    return { ctxStart, ctxEnd, hunks: [h] };
+  });
+
+  const isUniqueWindow = (ctxStart: number, ctxEnd: number): boolean => {
+    const candidate = lines.slice(ctxStart, ctxEnd).join("\n");
+    if (!candidate) return false;
+    const expectedAt = lineStarts[ctxStart]!;
+    return content.indexOf(candidate) === expectedAt && content.indexOf(candidate, expectedAt + 1) < 0;
+  };
+
+  const mergeOverlappingGroups = () => {
+    for (let i = 1; i < groups.length; i++) {
+      if (groups[i]!.ctxStart <= groups[i - 1]!.ctxEnd) {
+        groups[i - 1]!.ctxEnd = Math.max(groups[i - 1]!.ctxEnd, groups[i]!.ctxEnd);
+        groups[i - 1]!.hunks.push(...groups[i]!.hunks);
+        groups.splice(i, 1);
+        i--;
+      }
+    }
+  };
+  mergeOverlappingGroups();
+
+  for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+    while (!isUniqueWindow(groups[gIdx]!.ctxStart, groups[gIdx]!.ctxEnd)) {
+      const g = groups[gIdx]!;
+      if (g.ctxStart === 0 && g.ctxEnd === total) break;
+      if (g.ctxStart > 0) g.ctxStart--;
+      if (!isUniqueWindow(g.ctxStart, g.ctxEnd) && g.ctxEnd < total) g.ctxEnd++;
+      const beforeLen = groups.length;
+      mergeOverlappingGroups();
+      if (groups.length < beforeLen) gIdx = Math.max(0, gIdx - 1);
+    }
+  }
+
+  const converted: ToleratedEdit[] = groups.map((g) => {
+    const fullFile = g.ctxStart === 0 && g.ctxEnd === total;
+    const spliced: string[] = [];
+    let cursor = g.ctxStart;
+    for (const h of g.hunks) {
+      spliced.push(...lines.slice(cursor, h.delStart), ...h.newLines);
+      cursor = h.delEnd;
+    }
+    spliced.push(...lines.slice(cursor, g.ctxEnd));
+    const oldText = fullFile && spliced.length === 0 ? content : lines.slice(g.ctxStart, g.ctxEnd).join("\n");
+    const newText = fullFile && spliced.length === 0 ? "" : spliced.join("\n");
+    const groupNotes = g.hunks.flatMap((h) => (h.note ? [h.note] : []));
+    return {
+      oldText,
+      newText,
+      ...(groupNotes.length ? { note: groupNotes.join(" ") } : {}),
+    };
+  });
+
+  return { edits: [...mixedTextEdits, ...converted] };
+}
 
 /**
  * Moves the model's replacement onto a matched region. Whitespace the match trimmed from the ends of
@@ -889,11 +1220,36 @@ function tolerantEdit(execute: Execute, baseCwd: string, fs: WorkspaceFs): Execu
     const notesOf = (list: ToleratedEdit[]) => list.flatMap((edit) => (edit.note ? [edit.note] : []));
     const strip = (list: ToleratedEdit[]) => list.map(({ oldText, newText }) => ({ oldText, newText }));
     let input = args, notes: string[] = [];
-    if (edits?.some((e) => typeof e?.oldText === "string" && typeof e?.newText === "string" && e.oldText !== "" && toLF(e.oldText) === toLF(e.newText))) {
+    if (edits?.some(isAnchoredLineEdit)) {
+      const before = await read();
+      const anchored = resolveAnchoredLineEdits(before, edits, args.path);
+      notes = notesOf(anchored.edits);
+      if (anchored.emptyFileAfter !== undefined) {
+        if (!fs.writeFile) throw new Error(`Cannot edit empty file ${args.path}; use write instead.`);
+        if (SYNTAX_CHECK_EXTS.has(ext)) {
+          const broken = await introducedEditSyntaxError("", anchored.emptyFileAfter, args.path);
+          if (broken !== undefined) {
+            throw new Error(`Could not apply edit in ${args.path}: it introduces a syntax error (${broken}). Fix newText and try again.`);
+          }
+        }
+        await fs.writeFile(resolveIn(ctx?.cwd || baseCwd, args.path), anchored.emptyFileAfter);
+        const snippet = formatPostEditWindow(
+          anchored.emptyFileAfter,
+          anchored.emptyFileAfter ? [{ startLine: 1, endLine: visibleLineCount(anchored.emptyFileAfter) }] : [],
+          args.path,
+        );
+        const baseRes = { content: [{ type: "text", text: `Successfully replaced 1 block(s) in ${args.path}.` }] };
+        const allNotes = snippet ? [...notes, snippet] : notes;
+        return allNotes.length ? annotate(baseRes, allNotes.join("\n"), "after") : baseRes;
+      }
+      input = { ...args, edits: strip(anchored.edits) };
+    }
+    const activeEdits: EditInput[] | undefined = Array.isArray(input?.edits) ? input.edits : undefined;
+    if (activeEdits?.some((e) => typeof e?.oldText === "string" && typeof e?.newText === "string" && e.oldText !== "" && toLF(e.oldText) === toLF(e.newText))) {
       throw new Error(`No edit needed in ${args.path}: oldText and newText are identical, so the file would not change. Provide the actual target text to change, or answer directly if all edits are complete.`);
     }
-    if (edits) {
-      for (const e of edits) {
+    if (activeEdits) {
+      for (const e of activeEdits) {
         if (typeof e?.oldText !== "string" || typeof e?.newText !== "string") continue;
         const placeholder = findIntroducedElision(toLF(e.oldText), toLF(e.newText));
         if (placeholder !== undefined) {
@@ -901,11 +1257,14 @@ function tolerantEdit(execute: Execute, baseCwd: string, fs: WorkspaceFs): Execu
         }
       }
     }
-    const beforeContent = edits?.length ? await read().catch(() => undefined) : undefined;
-    if (edits?.some(isSingleIndentedLine) && beforeContent !== undefined) {
-      const aligned = alignToLines(beforeContent, edits, args.path);
-      notes = notesOf(aligned);
-      if (notes.length) input = { ...args, edits: strip(aligned) };
+    const beforeContent = activeEdits?.length ? await read().catch(() => undefined) : undefined;
+    if (!edits?.some(isAnchoredLineEdit) && activeEdits?.some(isSingleIndentedLine) && beforeContent !== undefined) {
+      const aligned = alignToLines(beforeContent, activeEdits, args.path);
+      const alignNotes = notesOf(aligned);
+      if (alignNotes.length) {
+        notes = [...notes, ...alignNotes];
+        input = { ...args, edits: strip(aligned) };
+      }
     }
     await guardSyntax(input.edits);
     let appliedEdits: readonly EditInput[] | undefined = input.edits;
@@ -1055,6 +1414,69 @@ export function prepareTolerantArguments(toolName: string, input: unknown): unkn
   return args;
 }
 
+const toFiniteInt = (val: unknown): number | undefined => {
+  if (typeof val === "number" && Number.isFinite(val)) return Math.trunc(val);
+  if (typeof val === "string" && val.trim() !== "") {
+    const n = Number(val);
+    if (Number.isFinite(n)) return Math.trunc(n);
+  }
+  return undefined;
+};
+
+const normalizeAnchoredLineEditEntry = (raw: unknown): Record<string, unknown> | undefined => {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.oldText === "string") return undefined;
+  const startLine = toFiniteInt(r.start_line ?? r.startLine);
+  if (startLine === undefined) return undefined;
+  const endLine = toFiniteInt(r.end_line ?? r.endLine) ?? startLine;
+  const newVal = typeof r.newText === "string" ? r.newText
+    : typeof r.new_text === "string" ? r.new_text
+    : typeof r.new_string === "string" ? r.new_string
+    : undefined;
+  if (newVal === undefined) return undefined;
+  const startText = typeof r.start_text === "string" ? r.start_text
+    : typeof r.startText === "string" ? r.startText
+    : undefined;
+  const endText = typeof r.end_text === "string" ? r.end_text
+    : typeof r.endText === "string" ? r.endText
+    : undefined;
+  return {
+    oldText: "",
+    newText: newVal,
+    start_line: startLine,
+    end_line: endLine,
+    ...(startText !== undefined ? { start_text: startText } : {}),
+    ...(endText !== undefined ? { end_text: endText } : {}),
+  };
+};
+
+function stageAnchoredLineEditsForValidation(input: unknown): unknown {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  const args = input as Record<string, unknown>;
+  if (Array.isArray(args.edits)) {
+    let changed = false;
+    const mapped = args.edits.map((item) => {
+      const staged = normalizeAnchoredLineEditEntry(item);
+      if (staged) {
+        changed = true;
+        return staged;
+      }
+      return item;
+    });
+    return changed ? { ...args, edits: mapped } : input;
+  }
+  const topSingle = normalizeAnchoredLineEditEntry(args);
+  if (topSingle) {
+    const rest: Record<string, unknown> = { ...args, edits: [topSingle] };
+    for (const k of ["start_line", "startLine", "end_line", "endLine", "start_text", "startText", "end_text", "endText", "new_text", "newText", "new_string"]) {
+      delete rest[k];
+    }
+    return rest;
+  }
+  return input;
+}
+
 /** pi's definition with recall-tolerant execution; every model-visible field is kept as it is. */
 export function withTolerance<T extends ToolDefinition<any, any, any>>(definition: T, cwd: string, fs: WorkspaceFs = hostFs): T {
   const wrap = WRAPPERS[definition.name];
@@ -1064,7 +1486,8 @@ export function withTolerance<T extends ToolDefinition<any, any, any>>(definitio
     ...definition,
     prepareArguments: (input: unknown) => {
       const prepared = prepareTolerantArguments(definition.name, input);
-      return innerPrepare ? innerPrepare(prepared) : (prepared as any);
+      const next = innerPrepare ? innerPrepare(prepared) : (prepared as any);
+      return definition.name === "edit" ? (stageAnchoredLineEditsForValidation(next) as any) : next;
     },
     execute: wrap((definition.execute as Execute).bind(definition), cwd, fs) as T["execute"],
   };

@@ -135,3 +135,32 @@ test("repeatedIdenticalCall blocks post-block ping-pong fallback and repeatedWor
   ];
   assert.match(repeatedWorklistSpin([...wlBatch("w1", "w2"), ...wlBatch("w3", "w4")], "todo_update", 2) ?? "", /RWKV_WORKLIST_SPIN:/);
 });
+
+test("repeatedIdenticalCall blocks consecutive and alternating duplicate file mutations even when line counts shift", () => {
+  const turn = (id, name, args, text, isError = false) => [
+    { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id, name, arguments: args }] },
+    { role: "toolResult", toolCallId: id, toolName: name, isError, content: [{ type: "text", text }] },
+  ];
+  const additiveEdit = {
+    path: "dag.ts",
+    edits: [{ oldText: "export function runDag(", newText: "// visited guard\nexport function runDag(" }],
+  };
+
+  // Immediate repeat right after a successful edit is blocked before corrupting the file with a 2nd insertion
+  const onceEdited = turn("e1", "edit", additiveEdit, "Successfully replaced 1 block(s) in dag.ts.\n[dag.ts lines 1-6 of 14]\n// visited guard\nexport function runDag(", false);
+  assert.match(repeatedIdenticalCall(onceEdited, "edit", additiveEdit, 2) ?? "", /RWKV_REPEAT_GUARD: edit 刚刚已以完全相同的参数成功修改过该文件/);
+
+  // Immediate repeat of identical write with no intervening tool call is blocked as a no-op
+  const onceWritten = turn("w1", "write", { path: "out.txt", content: "ok\n" }, "Wrote out.txt", false);
+  assert.match(repeatedIdenticalCall(onceWritten, "write", { path: "out.txt", content: "ok\n" }, 2) ?? "", /RWKV_REPEAT_GUARD: write 刚刚已以完全相同的参数成功修改过该文件/);
+
+  // Alternating additive edit -> test -> additive edit -> test -> [additive edit] with shifting line counts is caught
+  const shiftingCycle = [
+    ...turn("c1", "edit", additiveEdit, "Successfully replaced 1 block(s) in dag.ts.\n[dag.ts lines 1-6 of 14]", false),
+    ...turn("c2", "bash", { command: "node --test" }, "Error at dag.ts:12:5\nCommand exited with code 1", true),
+    ...turn("c3", "edit", additiveEdit, "Successfully replaced 1 block(s) in dag.ts.\n[dag.ts lines 1-6 of 16]", false),
+    ...turn("c4", "bash", { command: "node --test" }, "Error at dag.ts:14:5\nCommand exited with code 1", true),
+  ];
+  assert.equal(repeatedIdenticalCall(shiftingCycle.slice(0, 4), "edit", additiveEdit, 2), undefined);
+  assert.match(repeatedIdenticalCall(shiftingCycle, "edit", additiveEdit, 2) ?? "", /RWKV_REPEAT_GUARD: edit 与另一操作已交替重复 2 轮/);
+});

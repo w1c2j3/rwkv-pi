@@ -259,3 +259,62 @@ test("epoch mode: end-to-end harness + buildDataset SFT export with ZERO extra t
     await rm(outDir, { recursive: true, force: true });
   }
 });
+
+test("epoch mode: compacts superseded post-edit windows and resolved errors at fold/turn boundaries while keeping intra-epoch prefix byte-exact", () => {
+  // 1. Multi-turn prior-turn hygiene: Turn 1's outdated post-edit code window is folded once Turn 2 modifies the same file
+  const multiTurnStep1 = [
+    { role: "system", content: "You are pi." },
+    { role: "user", content: "Turn 1: add v1." },
+    ...callPair("t1e1", "edit", { path: "src/app.ts", oldText: "0", newText: "1" }, "Successfully replaced 1 block(s) in src/app.ts.\n[src/app.ts lines 1-3]\nexport const VERSION = 'STALE_V1_BODY';", "Edit v1."),
+    { role: "assistant", content: "Updated to v1." },
+    { role: "user", content: "Turn 2: upgrade to v2." },
+    ...callPair("t2e1", "edit", { path: "src/app.ts", oldText: "1", newText: "2" }, "Successfully replaced 1 block(s) in src/app.ts.\n[src/app.ts lines 1-3]\nexport const VERSION = 'LATEST_V2_BODY';", "Edit v2."),
+    { role: "assistant", content: "Updated to v2." },
+    { role: "user", content: "Turn 3: run checks." },
+    ...callPair("t3b1", "bash", { command: "npm test" }, "PASS\nexit code: 0", "Run tests."),
+  ];
+  const mt1 = foldEpochRequest({ messages: multiTurnStep1, tools: piBaseTools });
+  const mtPrompt1 = renderPrompt(mt1.request.messages, piBaseTools, true);
+  assert.doesNotMatch(mtPrompt1, /STALE_V1_BODY/, "Turn 1 superseded post-edit window is removed from Turn 3 prompt");
+  assert.match(mtPrompt1, /LATEST_V2_BODY/, "Turn 2 latest post-edit window stays intact");
+
+  const multiTurnStep2 = [
+    ...multiTurnStep1,
+    ...callPair("t3e2", "edit", { path: "src/app.ts", oldText: "2", newText: "3" }, "Successfully replaced 1 block(s) in src/app.ts.\n[src/app.ts lines 1-3]\nexport const VERSION = 'V3';", "Edit v3 in Turn 3."),
+  ];
+  const mt2 = foldEpochRequest({ messages: multiTurnStep2, tools: piBaseTools });
+  const mtPrompt2 = renderPrompt(mt2.request.messages, piBaseTools, true);
+  const mtBody1 = mtPrompt1.slice(0, mtPrompt1.length - "Assistant: <think".length);
+  assert.ok(mtPrompt2.startsWith(mtBody1), "intra-turn edits in Turn 3 never retroactively mutate priorFlat prefix");
+
+  // 2. Intra-turn Epoch cut (`keepRecentPairs: 3`): superseded edit window & resolved error inside frozen seed are compacted
+  // at the fold boundary when Epoch 2 triggers, and subsequent steps in Epoch 2 remain 100% append-only
+  const big = "export const pad = 1234567890;\n".repeat(42);
+  const seedFoldMsgs = [
+    { role: "system", content: "You are pi." },
+    { role: "user", content: "Refactor worker.ts." },
+    ...callPair("s1", "bash", { command: "ls src" }, "worker.ts\nexit code: 0", "List src."),
+    ...callPair("s2", "edit", { path: "src/worker.ts", oldText: "missing", newText: "x" }, `Could not find the edit in src/worker.ts. Closest lines:\n${"  const staleErrLine = 1;\n".repeat(12)}`, "Bad edit."),
+    ...callPair("s3", "edit", { path: "src/worker.ts", oldText: "a", newText: "b" }, "Successfully replaced 1 block(s) in src/worker.ts.\n[src/worker.ts lines 1-4]\nconst SUPERSEDED_SEED_WINDOW = true;", "First edit."),
+    ...callPair("s4", "edit", { path: "src/worker.ts", oldText: "b", newText: "c" }, `Successfully replaced 1 block(s) in src/worker.ts.\n[src/worker.ts lines 1-44]\n${big}const CURRENT_SEED_WINDOW = true;`, "Second edit triggers fold."),
+  ];
+  const seedOpts = { budgetTokens: 1150, keepRecentPairs: 3 };
+  const ef1 = foldEpochRequest({ messages: seedFoldMsgs, tools: piBaseTools }, seedOpts);
+  assert.equal(ef1.epochCount, 1);
+  const ep1 = renderPrompt(ef1.request.messages, piBaseTools, true);
+  assert.doesNotMatch(ep1, /staleErrLine/, "resolved verbose edit error inside frozen seed is compacted");
+  assert.doesNotMatch(ep1, /SUPERSEDED_SEED_WINDOW/, "earlier post-edit window superseded inside frozen seed is folded");
+  assert.match(ep1, /CURRENT_SEED_WINDOW/, "latest post-edit window in seed is preserved");
+
+  const ef2 = foldEpochRequest({
+    messages: [
+      ...seedFoldMsgs,
+      ...callPair("s5", "bash", { command: "node --check src/worker.ts" }, "exit code: 0", "Verify syntax."),
+    ],
+    tools: piBaseTools,
+  }, seedOpts);
+  assert.equal(ef2.epochCount, 1);
+  const ep2 = renderPrompt(ef2.request.messages, piBaseTools, true);
+  const ep1Body = ep1.slice(0, ep1.length - "Assistant: <think".length);
+  assert.ok(ep2.startsWith(ep1Body), "Epoch 2 remains strictly append-only after seed sanitization");
+});

@@ -116,6 +116,7 @@ export const REPEAT_GUARD_PREFIX = "RWKV_REPEAT_GUARD:";
 export const TARGET_GUARD_PREFIX = "RWKV_TARGET_GUARD:";
 export const WORKLIST_SPIN_PREFIX = "RWKV_WORKLIST_SPIN:";
 const WORKLIST_NAMES = new Set(["todo_plan", "todo_update"]);
+const MUTATING_FILE_TOOLS = new Set(["edit", "edit_file", "write", "write_file"]);
 
 const targetOf = (args: unknown): string | undefined => {
   const obj = args as Record<string, unknown> | undefined;
@@ -223,6 +224,13 @@ export function repeatedIdenticalCall(
     }
   }
 
+  // 0. Immediate duplicate file mutation (`edit -> [edit]` or `write -> [write]` with identical args after success):
+  // an additive edit (`newText` containing `oldText`) grows line counts on every call, changing `resultKey` while
+  // corrupting the file on the very first repeat; an identical write with no intervening tool call is a pure no-op.
+  if (MUTATING_FILE_TOOLS.has(name) && recent.length >= 1 && !recent[0]!.isError && recent[0]!.callKey === target) {
+    return `${REPEAT_GUARD_PREFIX} ${name} 刚刚已以完全相同的参数成功修改过该文件，立即原样重复会导致重复插入或空转，本次未执行。请根据上一步返回的文件片段继续后续修改、运行验证或直接给出最终答案。`;
+  }
+
   // 1. Consecutive identical calls (`A -> A -> [A]`): intercepts both repeated identical successes and
   // a 3rd identical failure before execution so reasoning sanitization can break `<think>` cloning;
   // if the model still repeats 3 blocked calls in a row, repeatedToolFailure terminates the turn cleanly.
@@ -237,7 +245,8 @@ export function repeatedIdenticalCall(
   }
 
   // 2. Period-2 ping-pong loop (`A -> B -> A -> B -> [A]` or `[A blocked] -> [B]`): catches alternating read/check loops
-  // (including mixed ok/error pairs) when neither operation's arguments nor observations changed across `limit` full cycles.
+  // (including mixed ok/error pairs) when neither operation's arguments nor observations changed across `limit` full cycles,
+  // or when an identical successful file mutation repeats across `limit` cycles with shifting post-edit line counts.
   if (limit >= 2 && recent.length >= limit * 2) {
     const window = recent.slice(0, limit * 2); // newest-first: [B2, A2, B1, A1]
     const p0Call = window[0]!.callKey;
@@ -246,16 +255,18 @@ export function repeatedIdenticalCall(
     const p1Res = window[1]!.resultKey;
     if (p0Call !== p1Call) {
       let pingPong = true;
+      const mutatingP1 = MUTATING_FILE_TOOLS.has(name) && target === p1Call && !window[1]!.isError;
       for (let i = 0; i < limit * 2; i++) {
         const entry = window[i]!;
         if (i % 2 === 0) {
-          if (entry.callKey !== p0Call || entry.resultKey !== p0Res) { pingPong = false; break; }
+          if (entry.callKey !== p0Call || (!mutatingP1 && entry.resultKey !== p0Res)) { pingPong = false; break; }
         } else {
-          if (entry.callKey !== p1Call || entry.resultKey !== p1Res) { pingPong = false; break; }
+          const sameResult = mutatingP1 ? !entry.isError : entry.resultKey === p1Res;
+          if (entry.callKey !== p1Call || !sameResult) { pingPong = false; break; }
         }
       }
       if (pingPong && (target === p1Call || (prevWasRepeatGuardBlock && target === p0Call))) {
-        return `${REPEAT_GUARD_PREFIX} ${name} 与另一操作已交替重复 ${limit} 轮且参数与结果完全未变，本次未执行。不要再重复探查同一目录或路径，请直接执行下一步创建/修改操作，或给出最终答案。`;
+        return `${REPEAT_GUARD_PREFIX} ${name} 与另一操作已交替重复 ${limit} 轮且参数未变，本次未执行。不要再重复同一操作，请直接执行下一步修改或给出最终答案。`;
       }
     }
   }
