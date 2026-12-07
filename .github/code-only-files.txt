@@ -81,6 +81,7 @@ scripts/smoke-harness.mjs
 scripts/tokenize-native.cpp
 src/anneal-cli.ts
 src/anneal-data.ts
+src/auto-fold.ts
 src/cli.ts
 src/collab-extension.ts
 src/collab-trace.ts
@@ -141,6 +142,7 @@ templates/rwkv-xml-v1.jinja
 templates/rwkv-xml-v1.lock.json
 test/architecture-hardening.test.mjs
 test/auto-collab.test.mjs
+test/auto-fold.test.mjs
 test/collaboration.test.mjs
 test/config.test.mjs
 test/conformance.test.mjs

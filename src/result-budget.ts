@@ -131,6 +131,26 @@ function defaultSaveSpill(
   }
 }
 
+/** Readable filename slug from a web_fetch URL (e.g. "https://peps.python.org/pep-0634/" -> "pep-0634.txt"). */
+export function webFetchSuggestedName(url: string | undefined): string {
+  if (typeof url !== "string" || url.trim() === "") return "web_fetch.txt";
+  try {
+    const parsed = new URL(url.trim());
+    const segs = parsed.pathname.split("/").filter(Boolean);
+    const raw = segs.length >= 2 && /^(?:index|readme|blob|raw|docs?)$/i.test(segs.at(-1)!)
+      ? `${segs.at(-2)}-${segs.at(-1)}`
+      : (segs.at(-1) ?? parsed.hostname);
+    const clean = decodeURIComponent(raw)
+      .replace(/[^a-zA-Z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48);
+    if (!clean) return "web_fetch.txt";
+    return clean.endsWith(".txt") ? clean : `${clean}.txt`;
+  } catch {
+    return "web_fetch.txt";
+  }
+}
+
 /** Wrap a Pi tool definition so oversized text results are bounded once before entering history. */
 export function withResultBudget<T extends ToolDefinition<any, any, any>>(
   definition: T,

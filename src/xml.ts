@@ -99,10 +99,32 @@ export function parseCalls(source: string, tools: any[], choice: any = "auto", r
     const lower = name.toLowerCase();
     allowedLower.set(lower, allowedLower.has(lower) ? "" : name);
   }
+  const RECOVER_NAME_ALIASES: Readonly<Record<string, string>> = {
+    webfetch: "web_fetch",
+    fetch_url: "web_fetch",
+    websearch: "web_search",
+    read_file: "read",
+    file_read: "read",
+    write_file: "write",
+    file_write: "write",
+    edit_file: "edit",
+    edit_lines: "edit",
+    str_replace: "edit",
+    str_replace_editor: "edit",
+    shell: "bash",
+    run_command: "bash",
+    list_files: "ls",
+    list_dir: "ls",
+    search_text: "grep",
+    glob: "find",
+  };
   const resolveRecoverName = (rawName: string): string => {
     if (allowed.has(rawName)) return rawName;
-    const mapped = allowedLower.get(rawName.toLowerCase());
-    return mapped || rawName;
+    const lower = rawName.toLowerCase();
+    const mapped = allowedLower.get(lower);
+    if (mapped) return mapped;
+    const aliased = RECOVER_NAME_ALIASES[lower];
+    return aliased && allowed.has(aliased) ? aliased : rawName;
   };
   const calls: any[] = [];
   const push = (name: string, args: string) => {

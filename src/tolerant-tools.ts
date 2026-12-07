@@ -18,10 +18,13 @@
  * Every tolerated repair is stated in the tool result. Successful exact calls are untouched.
  */
 import { spawn } from "node:child_process";
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import * as nodeModule from "node:module";
+import { tmpdir } from "node:os";
 import { dirname as hostDirname, join as hostJoin, posix, win32 } from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { clearFoldedUnreadPath, foldedUnreadErrorMessage, isFoldedUnreadPath } from "./auto-fold.js";
 
 /** File access in the agent's view of the workspace (the host, or inside a sandbox). */
 export interface WorkspaceFs {
@@ -91,8 +94,32 @@ process.stdout.write(JSON.stringify(out))`;
 export const isWindowsPath = (p: string): boolean => /^[A-Za-z]:[\\/]/.test(p) || p.startsWith("\\\\");
 export const workspacePathApi = (cwd: string) => (isWindowsPath(cwd) ? win32 : posix);
 
-export const normalizeWorkspaceAlias = (cwd: string, rawPath: string): string => {
+const SPILL_SUFFIX_RE = /\/(dsh-spill[-/][^/]+(?:\/.*)?)$/i;
+
+export function repairSpillPath(rawPath: string, spillHostDir?: string, osTmpDir = tmpdir()): string | undefined {
   const cleaned = rawPath.trim().replace(/^@/, "");
+  if (!cleaned.startsWith("/") || existsSync(cleaned)) return undefined;
+  if (spillHostDir && cleaned.startsWith("/tmp/dsh-spill/")) {
+    const rel = cleaned.slice("/tmp/dsh-spill/".length);
+    if (rel && !rel.startsWith("..")) {
+      const candidate = hostJoin(spillHostDir, rel);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  const match = SPILL_SUFFIX_RE.exec(cleaned);
+  if (!match) return undefined;
+  const suffix = match[1]!;
+  const normalized = suffix.replace(/^dsh-spill/i, "dsh-spill");
+  for (const cand of [hostJoin(osTmpDir, normalized), hostJoin(osTmpDir, suffix)]) {
+    if (existsSync(cand)) return cand;
+  }
+  return undefined;
+}
+
+export const normalizeWorkspaceAlias = (cwd: string, rawPath: string, spillHostDir?: string): string => {
+  const cleaned = rawPath.trim().replace(/^@/, "");
+  const spillRepaired = repairSpillPath(cleaned, spillHostDir);
+  if (spillRepaired) return spillRepaired;
   if (cwd !== "/workspace" && (cleaned === "/workspace" || cleaned.startsWith("/workspace/"))) {
     const rest = cleaned.slice("/workspace".length).replace(/^\/+/, "");
     return rest ? workspacePathApi(cwd).join(cwd, rest) : cwd;
@@ -1017,18 +1044,23 @@ function annotate(result: any, note: string, place: "before" | "after"): any {
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+export interface WithToleranceOptions {
+  readonly foldSessionKey?: string;
+  readonly spillHostDir?: string;
+}
+
 /** Runs `attempt(path)`; a missing path is retried once at its repaired workspace path. */
 async function withPathRepair(execute: Execute, args: any, cwd: string, fs: WorkspaceFs, kind: "file" | "directory",
-  call: [string, AbortSignal | undefined, unknown, any], allowBasenameOnlyRedirect = true): Promise<{ result: any; repairedFrom?: string; repaired?: string }> {
+  call: [string, AbortSignal | undefined, unknown, any], allowBasenameOnlyRedirect = true, spillHostDir?: string): Promise<{ result: any; repairedFrom?: string; repaired?: string }> {
   const [id, signal, onUpdate, ctx] = call;
   const rawPath = typeof args?.path === "string" ? args.path : undefined;
-  const normalizedPath = rawPath ? normalizeWorkspaceAlias(cwd, rawPath) : undefined;
+  const normalizedPath = rawPath ? normalizeWorkspaceAlias(cwd, rawPath, spillHostDir) : undefined;
   const callArgs = rawPath && normalizedPath !== rawPath ? { ...args, path: normalizedPath } : args;
   try {
     return { result: await execute(id, callArgs, signal, onUpdate, ctx) };
   } catch (error) {
     const requested = rawPath;
-    if (!requested || signal?.aborted || await fs.exists(resolveIn(cwd, requested))) throw error;
+    if (!requested || signal?.aborted || await fs.exists(resolveIn(cwd, normalizedPath ?? requested))) throw error;
     const repair = await repairPath(requested, cwd, fs, kind, { allowBasenameOnlyRedirect });
     if (!repair.path) throw new Error(`${messageOf(error)}\n${notFoundHint(requested, repair)}`);
     return { result: await execute(id, { ...callArgs, path: repair.path }, signal, onUpdate, ctx), repairedFrom: requested, repaired: repair.path };
@@ -1037,52 +1069,134 @@ async function withPathRepair(execute: Execute, args: any, cwd: string, fs: Work
 
 const repairNote = (from: string, to: string) => `[${from} does not exist; used ${to} instead.]`;
 
-function tolerantRead(execute: Execute, baseCwd: string, fs: WorkspaceFs): Execute {
+function tolerantRead(execute: Execute, baseCwd: string, fs: WorkspaceFs, options?: WithToleranceOptions): Execute {
   return async (id, args, signal, onUpdate, ctx) => {
-    const { result, repairedFrom, repaired } = await withPathRepair(execute, args, ctx?.cwd || baseCwd, fs, "file", [id, signal, onUpdate, ctx]);
+    const cwd = ctx?.cwd || baseCwd;
+    const { result, repairedFrom, repaired } = await withPathRepair(
+      execute, args, cwd, fs, "file", [id, signal, onUpdate, ctx], true, options?.spillHostDir,
+    );
+    clearFoldedUnreadPath([options?.foldSessionKey], repaired ?? args?.path, cwd);
     return repaired ? annotate(result, repairNote(repairedFrom!, repaired), "before") : result;
   };
 }
 
-function tolerantLs(execute: Execute, baseCwd: string, fs: WorkspaceFs): Execute {
+function tolerantLs(execute: Execute, baseCwd: string, fs: WorkspaceFs, options?: WithToleranceOptions): Execute {
   return async (id, args, signal, onUpdate, ctx) => {
-    const { result, repairedFrom, repaired } = await withPathRepair(execute, args, ctx?.cwd || baseCwd, fs, "directory", [id, signal, onUpdate, ctx]);
+    const { result, repairedFrom, repaired } = await withPathRepair(
+      execute, args, ctx?.cwd || baseCwd, fs, "directory", [id, signal, onUpdate, ctx], true, options?.spillHostDir,
+    );
     return repaired ? annotate(result, repairNote(repairedFrom!, repaired), "before") : result;
   };
 }
 
-const SYNTAX_CHECK_EXTS = new Set([".json", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".py", ".sh", ".bash"]);
+const SYNTAX_CHECK_EXTS = new Set([
+  ".json", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".py", ".sh", ".bash",
+  ".go", ".toml", ".yaml", ".yml", ".csv", ".java",
+]);
 const stripTsTypes = (nodeModule as { stripTypeScriptTypes?: (code: string, options?: { mode?: string }) => string }).stripTypeScriptTypes;
 const PY_AST_CHECK = "import ast,sys\ntry:\n ast.parse(sys.stdin.read(),sys.argv[1])\nexcept SyntaxError as e:\n print(f'{type(e).__name__}: {e.msg} (line {e.lineno})');sys.exit(1)\n";
+const TOML_SYNTAX_CHECK = "import sys\ntry:\n import tomllib\nexcept ImportError:\n sys.exit(0)\ntry:\n tomllib.loads(sys.stdin.read())\nexcept Exception as e:\n print(f'TOML: {e}');sys.exit(1)\n";
+const YAML_SYNTAX_CHECK = "import sys\ntry:\n import yaml\nexcept ImportError:\n sys.exit(0)\ntry:\n list(yaml.safe_load_all(sys.stdin.read()))\nexcept Exception as e:\n first=str(e).splitlines()[0] if str(e) else type(e).__name__\n print(f'YAML: {first}');sys.exit(1)\n";
+const JAVA_PARSE_ERROR_RE = /error:\s*(?:';' expected|reached end of file while parsing|class, interface, enum, or record expected|illegal start of (?:expression|type)|unclosed (?:string|character) literal|unclosed comment|<identifier> expected|'[^']+' expected|(?:unnamed class|compact source file|implicitly declared class) should not have package declaration)/i;
 
-function spawnSyntaxCheck(cmd: string, args: readonly string[], text: string): Promise<string | undefined> {
+function spawnSyntaxCheck(cmd: string, args: readonly string[], text: string, fullOutput = false): Promise<string | undefined> {
   return new Promise((resolve) => {
     let out = "", settled = false;
     const finish = (v: string | undefined) => { if (!settled) { settled = true; resolve(v); } };
     let child;
     try {
       child = spawn(cmd, args, {
-        stdio: ["pipe", "pipe", "pipe"], timeout: 5_000, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", LC_ALL: "C", LANG: "C" },
+        stdio: ["pipe", "pipe", "pipe"], timeout: 8_000, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", LC_ALL: "C", LANG: "C" },
       });
     } catch { finish(undefined); return; }
     child.stdout.on("data", (c) => { out += String(c); });
     child.stderr.on("data", (c) => { out += String(c); });
     child.on("error", () => finish(undefined));
-    child.on("close", (code, sig) => finish(sig !== null ? undefined : code === 0 ? "" : out.trim().split("\n")[0] || `exit ${code}`));
+    child.on("close", (code, sig) => {
+      if (sig !== null) { finish(undefined); return; }
+      if (code === 0) { finish(""); return; }
+      const trimmed = out.trim();
+      finish(fullOutput ? (trimmed || `exit ${code}`) : (trimmed.split("\n")[0] || `exit ${code}`));
+    });
     child.stdin.on("error", () => {});
     child.stdin.end(text);
   });
 }
 
-async function checkFileSyntax(text: string, path: string): Promise<string | undefined> {
+function csvStructureError(text: string): string {
+  if (text.trim() === "") return "";
+  const rows: string[][] = [];
+  let row: string[] = [], field = "", inQuotes = false;
+  const s = toLF(text);
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (s[i + 1] === '"') { field += '"'; i++; }
+        else inQuotes = false;
+      } else field += ch;
+    } else if (ch === '"') {
+      if (field === "") inQuotes = true;
+      else field += ch;
+    } else if (ch === ",") {
+      row.push(field);
+      field = "";
+    } else if (ch === "\n") {
+      row.push(field);
+      field = "";
+      if (!(row.length === 1 && row[0] === "")) rows.push(row);
+      row = [];
+    } else {
+      field += ch;
+    }
+  }
+  if (inQuotes) return "CSV SyntaxError: unclosed double-quoted field";
+  if (field !== "" || row.length > 0) {
+    row.push(field);
+    if (!(row.length === 1 && row[0] === "")) rows.push(row);
+  }
+  if (rows.length < 2) return "";
+  const headerCols = rows[0]!.length;
+  if (headerCols < 2) return "";
+  for (let r = 1; r < rows.length; r++) {
+    if (rows[r]!.length !== headerCols) {
+      return `CSV column count mismatch at row ${r + 1}: expected ${headerCols} columns (matching header "${rows[0]!.slice(0, 4).join(",")}"), got ${rows[r]!.length}`;
+    }
+  }
+  return "";
+}
+
+async function javaParseCheck(text: string): Promise<string | undefined> {
+  const dir = await mkdtemp(hostJoin(tmpdir(), "rwkv-pi-java-check-"));
+  try {
+    const pubMatch = /\bpublic\s+(?:final\s+|abstract\s+)?(?:class|interface|enum|record)\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(text);
+    const fileName = `${pubMatch?.[1] ?? "Check"}.java`;
+    const file = hostJoin(dir, fileName);
+    await writeFile(file, text);
+    const output = await spawnSyntaxCheck("javac", ["-J-Duser.language=en", "-J-Duser.country=US", "-encoding", "UTF-8", "-XDcompilePolicy=simple", "-proc:none", "-d", dir, file], "", true);
+    if (!output) return output;
+    const parseLine = output.split("\n").find((line) => JAVA_PARSE_ERROR_RE.test(line));
+    return parseLine ? parseLine.replace(file, fileName).trim() : "";
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+export async function checkFileSyntax(text: string, path: string): Promise<string | undefined> {
   const ext = posix.extname(path).toLowerCase();
   if (!SYNTAX_CHECK_EXTS.has(ext)) return undefined;
+  const pyCmd = process.platform === "win32" ? "python" : "python3";
   if (ext === ".json") {
     if (text.trim() === "") return "";
     try { JSON.parse(text); return ""; }
     catch (error) { return `JSON SyntaxError: ${messageOf(error).split("\n")[0]}`; }
   }
-  if (ext === ".py") return spawnSyntaxCheck(process.platform === "win32" ? "python" : "python3", ["-I", "-c", PY_AST_CHECK, path], text);
+  if (ext === ".py") return spawnSyntaxCheck(pyCmd, ["-I", "-c", PY_AST_CHECK, path], text);
+  if (ext === ".toml") return spawnSyntaxCheck(pyCmd, ["-I", "-c", TOML_SYNTAX_CHECK], text);
+  if (ext === ".yaml" || ext === ".yml") return spawnSyntaxCheck(pyCmd, ["-I", "-c", YAML_SYNTAX_CHECK], text);
+  if (ext === ".csv") return csvStructureError(text);
+  if (ext === ".go") return spawnSyntaxCheck("gofmt", ["-e"], text);
+  if (ext === ".java") return javaParseCheck(text);
   if (ext === ".sh" || ext === ".bash") return spawnSyntaxCheck("bash", ["-n"], text);
   if (!stripTsTypes) return undefined;
   try { stripTsTypes(text, { mode: "transform" }); return ""; }
@@ -1192,9 +1306,21 @@ function previewExactEdits(content: string, edits: readonly EditInput[]): string
   return previewEditsWithRanges(content, edits)?.after;
 }
 
-function tolerantEdit(execute: Execute, baseCwd: string, fs: WorkspaceFs): Execute {
+function tolerantEdit(execute: Execute, baseCwd: string, fs: WorkspaceFs, options?: WithToleranceOptions): Execute {
   const matched: Execute = async (id, args, signal, onUpdate, ctx) => {
-    const edits: EditInput[] | undefined = Array.isArray(args?.edits) ? args.edits : undefined;
+    const cwd = ctx?.cwd || baseCwd;
+    const edits: (EditInput | AnchoredLineEditRaw)[] | undefined = Array.isArray(args?.edits) ? args.edits : undefined;
+    const allVerifiedAnchored = Boolean(
+      edits?.length && edits.every((e) =>
+        isAnchoredLineEdit(e)
+        && typeof e.start_text === "string"
+        && e.start_text.trim().length >= 10
+        && !TRIVIAL_ANCHOR_RE.test(e.start_text.trim()),
+      ),
+    );
+    if (!allVerifiedAnchored && typeof args?.path === "string" && isFoldedUnreadPath([options?.foldSessionKey], args.path, cwd)) {
+      throw new Error(foldedUnreadErrorMessage(args.path, "edit"));
+    }
     const ext = typeof args?.path === "string" ? posix.extname(args.path).toLowerCase() : "";
     let cachedContent: string | undefined;
     const readRaw = async () => {
@@ -1283,6 +1409,7 @@ function tolerantEdit(execute: Execute, baseCwd: string, fs: WorkspaceFs): Execu
       notes = [...notes, ...more];
     }
     if (beforeContent !== undefined && appliedEdits?.length && typeof args?.path === "string") {
+      clearFoldedUnreadPath([options?.foldSessionKey], args.path, cwd);
       const preview = previewEditsWithRanges(beforeContent, appliedEdits);
       const resolved = preview ?? await readRaw().then((after) => ({ after, ranges: diffChangedRange(beforeContent, after) })).catch(() => undefined);
       if (resolved !== undefined) {
@@ -1293,25 +1420,61 @@ function tolerantEdit(execute: Execute, baseCwd: string, fs: WorkspaceFs): Execu
     return notes.length ? annotate(result, notes.join("\n"), "after") : result;
   };
   return async (id, args, signal, onUpdate, ctx) => {
-    const { result, repairedFrom, repaired } = await withPathRepair(matched, args, ctx?.cwd || baseCwd, fs, "file", [id, signal, onUpdate, ctx], false);
+    const { result, repairedFrom, repaired } = await withPathRepair(
+      matched, args, ctx?.cwd || baseCwd, fs, "file", [id, signal, onUpdate, ctx], false, options?.spillHostDir,
+    );
     return repaired ? annotate(result, repairNote(repairedFrom!, repaired), "before") : result;
   };
 }
 
-function tolerantWrite(execute: Execute, baseCwd: string, fs: WorkspaceFs): Execute {
+function tolerantWrite(execute: Execute, baseCwd: string, fs: WorkspaceFs, options?: WithToleranceOptions): Execute {
   return async (id, args, signal, onUpdate, ctx) => {
     const cwd = ctx?.cwd || baseCwd;
     const path = typeof args?.path === "string" ? args.path : undefined;
     if (!path) return execute(id, args, signal, onUpdate, ctx);
-    const normalized = normalizeWorkspaceAlias(cwd, path);
+    const normalized = normalizeWorkspaceAlias(cwd, path, options?.spillHostDir);
     const callArgs = normalized !== path ? { ...args, path: normalized } : args;
-    const absolute = resolveIn(cwd, path);
+    const absolute = resolveIn(cwd, normalized);
+    const nextContent = typeof args?.content === "string" ? args.content : undefined;
     let previous: string | undefined;
-    if (await fs.exists(absolute)) { try { previous = (await fs.readFile(absolute)).toString("utf8"); } catch { /* A directory: pi reports it. */ } }
+    if (await fs.exists(absolute)) {
+      if (isFoldedUnreadPath([options?.foldSessionKey], path, cwd)) {
+        throw new Error(foldedUnreadErrorMessage(path, "write"));
+      }
+      try { previous = (await fs.readFile(absolute)).toString("utf8"); } catch { /* A directory: pi reports it. */ }
+    }
+    if (nextContent !== undefined) {
+      if (previous !== undefined) {
+        const beforeLines = visibleLineCount(toLF(previous));
+        const afterLines = visibleLineCount(toLF(nextContent));
+        if (beforeLines >= 30 && afterLines < Math.max(5, Math.floor(beforeLines * 0.25))) {
+          throw new Error(
+            `Refusing to overwrite ${beforeLines}-line file ${path} with only ${afterLines} lines via write; `
+            + "use edit to modify or append lines without losing existing content.",
+          );
+        }
+        const placeholder = findIntroducedElision(toLF(previous), toLF(nextContent));
+        if (placeholder !== undefined) {
+          throw new Error(
+            `Your write to ${path} was NOT applied: content contains an elision placeholder ("${placeholder}"), which would delete existing code. Use edit for targeted changes.`,
+          );
+        }
+      }
+      const ext = posix.extname(path).toLowerCase();
+      if (SYNTAX_CHECK_EXTS.has(ext)) {
+        const broken = previous !== undefined
+          ? await introducedEditSyntaxError(toLF(previous), toLF(nextContent), path)
+          : (await checkFileSyntax(toLF(nextContent), path)) || undefined;
+        if (broken !== undefined) {
+          throw new Error(`Your write to ${path} was NOT applied: it contains a syntax error (${broken}). Fix content and try again.`);
+        }
+      }
+    }
     let missing = "";
     const pApi = workspacePathApi(cwd);
     for (let dir = pApi.dirname(absolute); dir !== pApi.dirname(dir) && !(await fs.exists(dir)); dir = pApi.dirname(dir)) missing = dir;
     const result = await execute(id, callArgs, signal, onUpdate, ctx);
+    clearFoldedUnreadPath([options?.foldSessionKey], path, cwd);
     const notes: string[] = [];
     if (missing) notes.push(`Created new directory ${relativeToWorkspace(cwd, missing) || missing}; it did not exist before.`);
     if (previous !== undefined) notes.push(overwriteSummary(previous, String(args.content ?? "")));
@@ -1337,13 +1500,13 @@ export function overwriteSummary(previous: string, next: string): string {
   return summary;
 }
 
-const WRAPPERS: Record<string, (execute: Execute, cwd: string, fs: WorkspaceFs) => Execute> = {
+const WRAPPERS: Record<string, (execute: Execute, cwd: string, fs: WorkspaceFs, options?: WithToleranceOptions) => Execute> = {
   read: tolerantRead, edit: tolerantEdit, write: tolerantWrite, ls: tolerantLs,
 };
-export const TOLERANT_TOOL_NAMES = Object.keys(WRAPPERS);
+export const TOLERANT_TOOL_NAMES = ["read", "edit", "write", "ls", "grep", "find"];
 
-const PATH_TOOL_NAMES = new Set(["read", "write", "edit", "ls"]);
-const PATH_ALIASES = ["file_path", "filepath", "filePath", "filename", "file"] as const;
+const PATH_TOOL_NAMES = new Set(["read", "write", "edit", "ls", "grep", "find"]);
+const PATH_ALIASES = ["file_path", "filepath", "filePath", "filename", "file", "directory", "dir"] as const;
 
 const normalizeTextEditEntry = (raw: unknown): Record<string, unknown> | undefined => {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
@@ -1390,14 +1553,40 @@ export function prepareTolerantArguments(toolName: string, input: unknown): unkn
     }
   }
   if (toolName === "read") {
-    if (args.offset === undefined && typeof args.start_line === "number" && Number.isFinite(args.start_line)) {
-      args.offset = Math.max(1, Math.trunc(args.start_line));
+    const startLn = toFiniteInt(args.start_line);
+    if (args.offset === undefined && startLn !== undefined) {
+      args.offset = Math.max(1, startLn);
       delete args.start_line;
+    } else if (args.offset !== undefined) {
+      const coercedOff = toFiniteInt(args.offset);
+      if (coercedOff !== undefined) args.offset = Math.max(1, coercedOff);
     }
-    if (args.limit === undefined && typeof args.end_line === "number" && Number.isFinite(args.end_line)) {
-      const off = typeof args.offset === "number" && Number.isFinite(args.offset) ? Math.max(1, Math.trunc(args.offset)) : 1;
-      args.limit = Math.max(1, Math.trunc(args.end_line) - off + 1);
+    const endLn = toFiniteInt(args.end_line);
+    if (args.limit === undefined && endLn !== undefined) {
+      const off = toFiniteInt(args.offset) ?? 1;
+      args.limit = Math.max(1, endLn - Math.max(1, off) + 1);
       delete args.end_line;
+    } else if (args.limit !== undefined) {
+      const coercedLim = toFiniteInt(args.limit);
+      if (coercedLim !== undefined) {
+        if (coercedLim < 1) delete args.limit;
+        else args.limit = coercedLim;
+      }
+    }
+  }
+  if (toolName === "grep" || toolName === "find") {
+    if (Array.isArray(args.pattern)) {
+      const parts = args.pattern.filter((p): p is string => typeof p === "string" && p.trim() !== "");
+      if (parts.length > 0) {
+        args.pattern = toolName === "grep" ? parts.join("|") : parts[0];
+      }
+    }
+    if (toolName === "grep" && args.pattern === undefined && typeof args.query === "string" && args.query.trim() !== "") {
+      args.pattern = args.query;
+      delete args.query;
+    }
+    if (toolName === "find" && (typeof args.pattern !== "string" || args.pattern.trim() === "")) {
+      args.pattern = "*";
     }
   }
   if (toolName === "edit") {
@@ -1478,9 +1667,14 @@ function stageAnchoredLineEditsForValidation(input: unknown): unknown {
 }
 
 /** pi's definition with recall-tolerant execution; every model-visible field is kept as it is. */
-export function withTolerance<T extends ToolDefinition<any, any, any>>(definition: T, cwd: string, fs: WorkspaceFs = hostFs): T {
+export function withTolerance<T extends ToolDefinition<any, any, any>>(
+  definition: T,
+  cwd: string,
+  fs: WorkspaceFs = hostFs,
+  options?: WithToleranceOptions,
+): T {
   const wrap = WRAPPERS[definition.name];
-  if (!wrap) return definition;
+  if (!wrap && !PATH_TOOL_NAMES.has(definition.name)) return definition;
   const innerPrepare = definition.prepareArguments;
   return {
     ...definition,
@@ -1489,6 +1683,6 @@ export function withTolerance<T extends ToolDefinition<any, any, any>>(definitio
       const next = innerPrepare ? innerPrepare(prepared) : (prepared as any);
       return definition.name === "edit" ? (stageAnchoredLineEditsForValidation(next) as any) : next;
     },
-    execute: wrap((definition.execute as Execute).bind(definition), cwd, fs) as T["execute"],
+    ...(wrap ? { execute: wrap((definition.execute as Execute).bind(definition), cwd, fs, options) as T["execute"] } : {}),
   };
 }

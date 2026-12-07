@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Agent, fetch as undiciFetch } from "undici";
 import type { ProviderStreams } from "@earendil-works/pi-ai";
 import { isToolErrorObservation, REPEAT_GUARD_PREFIX, repeatedToolFailure, TARGET_GUARD_PREFIX, WORKLIST_SPIN_PREFIX } from "./loop-guard.js";
+import { computeFoldedUnreadPaths, foldAutoFoldRequest, setFoldedUnreadPaths } from "./auto-fold.js";
 import type { RwkvConfig, ThinkingHistoryMode } from "./config.js";
 import { foldEpochRequest } from "./epoch.js";
 import { lightningFetch } from "./lightning.js";
@@ -168,6 +169,11 @@ export function foldHistoryRequest(
   const countTokens = config.localTokenizer !== false
     ? (text: string) => countTokensLocal(text, config.vocabPath) ?? estimateRwkvTokens(text)
     : undefined;
+  if (config.historyMode === "auto-fold") {
+    return foldAutoFoldRequest(payload, {
+      ...(countTokens ? { countTokens } : {}),
+    }).request;
+  }
   if (config.historyMode === "epoch") {
     return foldEpochRequest(payload, {
       budgetTokens: config.epochBudgetTokens,
@@ -213,11 +219,16 @@ export function withRwkvTransport(
   repeatFailureLimit = 3,
   config?: RwkvConfig,
   onPayloadMessages?: (messages: readonly Record<string, any>[]) => void,
+  getHistoryModeOverride?: () => RwkvConfig["historyMode"] | undefined,
+  defaultSessionId?: string,
 ): ProviderStreams {
-  const fallbackSessionId = randomUUID();
+  const fallbackSessionId = defaultSessionId ?? randomUUID();
   const wrap = (method: "stream" | "streamSimple"): ProviderStreams["stream"] => (model, context, options) => {
     const effectiveSessionId = config?.sessionId ?? options?.sessionId ?? fallbackSessionId;
-    const effectiveConfig = config ? { ...config, sessionId: effectiveSessionId } : undefined;
+    const modeOverride = getHistoryModeOverride?.();
+    const effectiveConfig = config
+      ? { ...config, sessionId: effectiveSessionId, ...(modeOverride ? { historyMode: modeOverride } : {}) }
+      : undefined;
     return api[method](model, context, {
       ...options, timeoutMs: options?.timeoutMs ?? timeoutMs,
       fetch: effectiveConfig?.backend === "lightning" ? lightningFetch(effectiveConfig, options?.fetch ?? rwkvFetch) : options?.fetch ?? rwkvFetch,
@@ -230,6 +241,12 @@ export function withRwkvTransport(
         const nextPayload = object(sanitized) && effectiveConfig
           ? foldHistoryRequest(sanitized, effectiveConfig)
           : sanitized;
+        if (object(sanitized) && Array.isArray(sanitized.messages) && object(nextPayload) && Array.isArray(nextPayload.messages)) {
+          setFoldedUnreadPaths(
+            effectiveSessionId,
+            computeFoldedUnreadPaths(sanitized.messages as Record<string, any>[], nextPayload.messages as Record<string, any>[]),
+          );
+        }
         if (object(nextPayload) && Array.isArray(nextPayload.messages)) {
           onPayloadMessages?.(nextPayload.messages as Record<string, any>[]);
         }

@@ -10,12 +10,13 @@ import {
   createReadToolDefinition, createWriteToolDefinition, ModelRuntime, SessionManager, SettingsManager,
   type ResourceLoader, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { isFoldedUnreadPath, setFoldedUnreadPaths } from "./auto-fold.js";
 import { readConfig, type RwkvConfig } from "./config.js";
 import { repeatedIdenticalCall, repeatedTargetFailure, repeatedWorklistSpin } from "./loop-guard.js";
 import { promptVersion } from "./prompt.js";
 import { runtimeProvenance } from "./provenance.js";
 import { createRwkvProvider } from "./provider.js";
-import { withResultBudget } from "./result-budget.js";
+import { webFetchSuggestedName, withResultBudget } from "./result-budget.js";
 import { object } from "./tasks.js";
 import { budgetRwkvRequest } from "./token-budget.js";
 import { MAX_LISTED_FILES, SKIPPED_DIRECTORIES, TOLERANT_TOOL_NAMES, withTolerance, type WorkspaceFs } from "./tolerant-tools.js";
@@ -1047,7 +1048,7 @@ export interface HarborTrialRecord {
   sessionId: string;
   model: string;
   promptVersion?: string;
-  historyMode: "full" | "epoch" | "worklist" | "working-set";
+  historyMode: "auto-fold" | "full" | "epoch" | "worklist" | "working-set";
   thinkingLevel: "high" | "off";
   status: HarborTrialStatus;
   reward: number;
@@ -1071,7 +1072,7 @@ export interface HarborSummary {
   concurrency: number;
   endpoints: string[];
   repetitions: number;
-  historyMode: "full" | "epoch" | "worklist" | "working-set";
+  historyMode: "auto-fold" | "full" | "epoch" | "worklist" | "working-set";
   thinkingLevel: "high" | "off";
   totals: {
     planned: number;
@@ -1108,7 +1109,7 @@ export interface HarborBenchmarkOptions {
   tools?: readonly PiToolName[];
   enableWebTools?: boolean;
   webTools?: ToolDefinition[];
-  historyMode?: "full" | "epoch" | "worklist" | "working-set";
+  historyMode?: "auto-fold" | "full" | "epoch" | "worklist" | "working-set";
   thinkingLevel?: "high" | "off";
   maxRequests?: number;
   maxAgentTimeoutSec?: number;
@@ -1247,7 +1248,7 @@ function buildSummary(
     concurrency: number;
     endpoints: string[];
     repetitions: number;
-    historyMode: "full" | "epoch" | "worklist" | "working-set";
+    historyMode: "auto-fold" | "full" | "epoch" | "worklist" | "working-set";
     thinkingLevel: "high" | "off";
   },
 ): HarborSummary {
@@ -1511,9 +1512,10 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
       });
       modelRuntime.registerNativeProvider(provider);
 
+      const foldSessionKey = provider.rwkvPiSessionId;
       const rawTools = sandbox.tools(piTools);
       const baseTools = (trialConfig.toolTolerance
-        ? rawTools.map((t) => (TOLERANT_TOOL_NAMES.includes(t.name) ? withTolerance(t, sandbox.cwd, sandbox.fs) : t))
+        ? rawTools.map((t) => (TOLERANT_TOOL_NAMES.includes(t.name) ? withTolerance(t, sandbox.cwd, sandbox.fs, { foldSessionKey }) : t))
         : rawTools
       ).map((t) => withResultBudget(t, {
         budgetTokens: trialConfig.resultTokenBudget,
@@ -1524,7 +1526,8 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
         ? createWebToolsController(process.env, {
             getUserQuestion: () => currentStepInstruction,
             onSpill: async (url, content) => {
-              const spillPath = `/tmp/dsh-spill-${createHash("sha256").update(url).digest("hex").slice(0, 12)}.txt`;
+              const hash = createHash("sha256").update(url).digest("hex").slice(0, 8);
+              const spillPath = `/tmp/dsh-spill-${hash}-${webFetchSuggestedName(url)}`;
               await sandbox.writeFile(spillPath, content);
               return spillPath;
             },
@@ -1556,7 +1559,11 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
           const msgs = ctx.context.messages as readonly Message[];
           const { name, arguments: args } = ctx.toolCall;
           const reason = (worklistMode ? repeatedWorklistSpin(msgs, name) : undefined)
-            ?? (identicalCallLimit ? repeatedIdenticalCall(msgs, name, args, identicalCallLimit) : undefined)
+            ?? (identicalCallLimit
+              ? repeatedIdenticalCall(msgs, name, args, identicalCallLimit, {
+                  isFileUnseen: (p) => isFoldedUnreadPath([foldSessionKey], p, sandbox.cwd),
+                })
+              : undefined)
             ?? (targetFailureLimit ? repeatedTargetFailure(msgs, name, args, targetFailureLimit) : undefined);
           if (reason) return { block: true, reason };
           if (worklistState && !isWorklistTool(name)) worklistState.recordWorkspaceTool();
@@ -1794,6 +1801,7 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
         reward = 0;
       }
     } finally {
+      setFoldedUnreadPaths(lease.sessionId, []);
       if (sandboxHandle) {
         await sandboxHandle.sandbox.close().catch(() => {});
         await sandboxHandle.release?.().catch(() => {});

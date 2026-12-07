@@ -743,7 +743,9 @@ class InspectorHeaderComponent implements Component {
     const histTag =
       cfg.historyMode === "epoch"
         ? `epoch(${Math.round(cfg.epochBudgetTokens / 100) / 10}k${this.store.payload?.foldedLedger ? "·折" : ""})`
-        : cfg.historyMode;
+        : cfg.historyMode === "auto-fold"
+          ? `auto-fold(13.5k→9k${this.store.payload?.foldedLedger ? "·折" : ""})`
+          : cfg.historyMode;
     const line1 = truncateToWidth(
       ` ${t.bold(t.fg("accent", "◆ RWKV"))} ${statusDot} ${t.fg("text", this.store.activeModelLabel)} ${t.fg("dim", `(text/${histTag}/${this.store.sandboxMode})`)}`,
       w,
@@ -863,7 +865,11 @@ class InspectorBodyComponent implements Component {
     const kv: Array<[string, string]> = [
       ["model / backend", `${cfg.modelId} (${cfg.backend})`],
       ["edit / format", `text / ${cfg.toolFormat} (tolerance=${cfg.toolTolerance ? "on" : "off"})`],
-      ["history", cfg.historyMode === "epoch" ? `epoch (budget=${cfg.epochBudgetTokens}, keep=${cfg.epochKeepRecentPairs}, maxRes=${cfg.epochMaxResultTokens})` : cfg.historyMode],
+      ["history", cfg.historyMode === "epoch"
+        ? `epoch (budget=${cfg.epochBudgetTokens}, keep=${cfg.epochKeepRecentPairs}, maxRes=${cfg.epochMaxResultTokens})`
+        : cfg.historyMode === "auto-fold"
+          ? "auto-fold (v2: 13500->9000 in-place, hardCap=14500, prior<=2000)"
+          : cfg.historyMode],
       ["guards", `identical=${cfg.identicalCallLimit}, targetFail=${cfg.targetFailureLimit}, repeatFail=${cfg.repeatFailureLimit}`],
       ["sandbox / ctx", `${this.store.sandboxMode} / ctx=${fmtTok(cfg.contextWindow)} maxOut=${fmtTok(cfg.maxTokens)}`],
     ];

@@ -31,8 +31,8 @@ export interface RwkvConfig {
   targetFailureLimit: number;
   /** Recall-tolerant read/edit/write/ls execution (src/tolerant-tools.ts); prompts are unchanged. */
   toolTolerance: boolean;
-  /** full (default): complete conversation history; epoch: zero-tool-intrusion deterministic State Ledger folding at 12k; worklist: Stateful Work List folding (`todo_plan` + `todo_update`); working-set: structure-aware indexed retrieval + sandwich working set. */
-  historyMode: "full" | "epoch" | "worklist" | "working-set";
+  /** auto-fold (default, DSH v2): immediate prior-turn compaction + 13.5k->9k batch in-place masking + 14.5k stage archive; full: complete conversation history; epoch: deterministic State Ledger folding at 12k; worklist: Stateful Work List folding (`todo_plan` + `todo_update`); working-set: structure-aware indexed retrieval + sandwich working set. */
+  historyMode: "auto-fold" | "full" | "epoch" | "worklist" | "working-set";
   /** How prior assistant `<think>` blocks are replayed (`RWKV_THINKING_HISTORY`, default `full`): `full` keeps past `<think>` in history; `keep-last-1` keeps only the most recent turn's `<think>`; `strip-all` clears completed `<think>` to `<think></think>`. */
   thinkingHistory: ThinkingHistoryMode;
   /** Exact RWKV token budget per tool result before head/tail truncation + spill (`RWKV_RESULT_TOKEN_BUDGET`, default 3000; 0 disables). */
@@ -162,8 +162,8 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
   if (targetFailureLimit === 1) throw new Error("RWKV_TARGET_FAILURE_LIMIT must be 0 (disabled) or an integer >= 2.");
   const toleranceRaw = env.RWKV_TOOL_TOLERANCE?.trim() || "1";
   if (!["0", "1"].includes(toleranceRaw)) throw new Error("RWKV_TOOL_TOLERANCE must be 0 or 1.");
-  const historyMode = env.RWKV_HISTORY_MODE?.trim() || "full";
-  if (!["full", "epoch", "worklist", "working-set"].includes(historyMode)) throw new Error("RWKV_HISTORY_MODE must be full, epoch, worklist, or working-set.");
+  const historyMode = env.RWKV_HISTORY_MODE?.trim() || "auto-fold";
+  if (!["auto-fold", "full", "epoch", "worklist", "working-set"].includes(historyMode)) throw new Error("RWKV_HISTORY_MODE must be auto-fold, full, epoch, worklist, or working-set.");
   const thinkingHistory = env.RWKV_THINKING_HISTORY?.trim() || "full";
   if (!["strip-all", "keep-last-1", "full"].includes(thinkingHistory)) throw new Error("RWKV_THINKING_HISTORY must be strip-all, keep-last-1, or full.");
   const resultTokenBudget = envInteger(env, "RWKV_RESULT_TOKEN_BUDGET", 3000, 0);

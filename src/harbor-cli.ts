@@ -48,15 +48,15 @@ try {
       "Usage: npm run harbor -- --tasks <harbor-tasks-dir> --out <output-dir> " +
       "[--endpoints http://127.0.0.1:8000/v1,http://127.0.0.1:8001/v1] [--concurrency 16] [--k 1] " +
       "[--filter substr] [--limit N] [--tools read,write,edit,bash,ls] [--web] " +
-      "[--history-mode epoch|full|worklist|working-set] [--thinking high|off] [--max-requests 48] " +
+      "[--history-mode auto-fold|epoch|full|worklist|working-set] [--thinking high|off] [--max-requests 48] " +
       "[--container-network auto|bridge|none|host] [--verifier-env KEY=VAL] [--no-resume]",
     );
   } else {
     if (!values.tasks || !values.out) throw new Error("--tasks and --out are required.");
     if (values.thinking !== "high" && values.thinking !== "off") throw new Error("--thinking must be high or off.");
-    const historyRaw = values["history-mode"] ?? (process.env.RWKV_HISTORY_MODE?.trim() || "full");
-    if (historyRaw !== "full" && historyRaw !== "epoch" && historyRaw !== "worklist" && historyRaw !== "working-set") {
-      throw new Error("--history-mode must be full, epoch, worklist, or working-set.");
+    const historyRaw = values["history-mode"] ?? (process.env.RWKV_HISTORY_MODE?.trim() || "auto-fold");
+    if (historyRaw !== "auto-fold" && historyRaw !== "full" && historyRaw !== "epoch" && historyRaw !== "worklist" && historyRaw !== "working-set") {
+      throw new Error("--history-mode must be auto-fold, full, epoch, worklist, or working-set.");
     }
     const netRaw = values["container-network"] ?? "auto";
     if (netRaw !== "auto" && netRaw !== "bridge" && netRaw !== "none" && netRaw !== "host") {

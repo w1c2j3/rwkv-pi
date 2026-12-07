@@ -1,5 +1,6 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { extractSpillLocator } from "./auto-fold.js";
 import { isToolErrorObservation } from "./loop-guard.js";
 import { object } from "./tasks.js";
 
@@ -441,7 +442,9 @@ function summarizeGroup(group: TurnGroup): string[] {
       const exitMatch = /(?:exit code[:\s]+|exited with code )(\d+)/i.exec(resultText);
       outcome = exitMatch ? `exit ${exitMatch[1]}` : "exit 0";
     }
-    return `- ${call.name}${target ? ` ${target}` : ""} -> ${outcome}`;
+    const savedAt = extractSpillLocator(resultText);
+    const savedSuffix = savedAt ? ` (saved at: ${savedAt})` : "";
+    return `- ${call.name}${target ? ` ${target}` : ""} -> ${outcome}${savedSuffix}`;
   });
 }
 

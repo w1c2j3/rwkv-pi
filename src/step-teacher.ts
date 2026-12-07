@@ -1,17 +1,31 @@
 // Official Step endpoints only. This opt-in provider does not change the local Qwen teacher.
+import { randomUUID } from "node:crypto";
 import { createProvider, type Model, type Provider, type ProviderStreams } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+import { computeFoldedUnreadPaths, setFoldedUnreadPaths } from "./auto-fold.js";
 import { readConfig, type RwkvConfig } from "./config.js";
 import { object } from "./tasks.js";
 import { foldHistoryRequest } from "./transport.js";
 
-function withStepHistoryFolding(api: ProviderStreams, config: RwkvConfig): ProviderStreams {
-  if (config.historyMode === "full") return api;
+function withStepHistoryFolding(
+  api: ProviderStreams,
+  config: RwkvConfig,
+  sessionId: string,
+  getModeOverride?: () => RwkvConfig["historyMode"] | undefined,
+): ProviderStreams {
   const wrap = (method: "stream" | "streamSimple"): ProviderStreams["stream"] => (model, context, options) =>
     api[method](model, context, {
       ...options,
       onPayload: async (payload, requestModel) => {
-        const nextPayload = object(payload) ? foldHistoryRequest(payload, config) : payload;
+        const effectiveMode = getModeOverride?.() ?? config.historyMode;
+        const effectiveCfg = effectiveMode === config.historyMode ? config : { ...config, historyMode: effectiveMode };
+        const nextPayload = effectiveMode !== "full" && object(payload) ? foldHistoryRequest(payload, effectiveCfg) : payload;
+        if (object(payload) && Array.isArray(payload.messages) && object(nextPayload) && Array.isArray(nextPayload.messages)) {
+          setFoldedUnreadPaths(
+            sessionId,
+            computeFoldedUnreadPaths(payload.messages as Record<string, any>[], nextPayload.messages as Record<string, any>[]),
+          );
+        }
         return options?.onPayload ? options.onPayload(nextPayload, requestModel) : nextPayload;
       },
     });
@@ -48,7 +62,7 @@ export function readStepConfig(env: NodeJS.ProcessEnv = process.env): StepConfig
     RWKV_API_KEY: env.STEP_API_KEY, RWKV_API_KEY_FILE: env.STEP_API_KEY_FILE?.trim(),
     RWKV_CONTEXT_WINDOW: env.STEP_CONTEXT_WINDOW?.trim() || (model === "step-5-preview" ? "1000000" : "256000"),
     RWKV_MAX_TOKENS: env.STEP_MAX_TOKENS?.trim() || "16384",
-    RWKV_HISTORY_MODE: env.STEP_HISTORY_MODE ?? env.RWKV_HISTORY_MODE,
+    RWKV_HISTORY_MODE: env.STEP_HISTORY_MODE ?? env.RWKV_HISTORY_MODE ?? "full",
     RWKV_THINKING_HISTORY: env.STEP_THINKING_HISTORY ?? "full",
     RWKV_EPOCH_BUDGET_TOKENS: env.STEP_EPOCH_BUDGET_TOKENS ?? env.RWKV_EPOCH_BUDGET_TOKENS,
     RWKV_EPOCH_HARD_SLACK_TOKENS: env.STEP_EPOCH_HARD_SLACK_TOKENS ?? env.RWKV_EPOCH_HARD_SLACK_TOKENS,
@@ -81,12 +95,17 @@ export function createStepProvider(config: StepConfig = readStepConfig()): Provi
     compat: { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: false,
       supportsStrictMode: false, maxTokensField: "max_tokens" },
   };
-  return Object.assign(createProvider({
-    id: "stepfun", models: [model], baseUrl: config.baseUrl, api: withStepHistoryFolding(openAICompletionsApi(), config),
+  const sessionId = config.sessionId ?? randomUUID();
+  let providerRef: { rwkvPiHistoryModeOverride?: RwkvConfig["historyMode"] | undefined } | undefined;
+  const built = Object.assign(createProvider({
+    id: "stepfun", models: [model], baseUrl: config.baseUrl,
+    api: withStepHistoryFolding(openAICompletionsApi(), config, sessionId, () => providerRef?.rwkvPiHistoryModeOverride),
     auth: { apiKey: { name: "StepFun official API key", resolve: async () => ({ auth: { apiKey: config.apiKey } }) } },
   }), {
+    rwkvPiSessionId: sessionId,
     rwkvPiHistoryMode: config.historyMode,
-    rwkvPiTransportFolded: config.historyMode !== "full",
+    rwkvPiTransportFolded: true,
+    rwkvPiHistoryModeOverride: undefined as RwkvConfig["historyMode"] | undefined,
     ...(config.historyMode === "epoch" ? {
       rwkvPiEpochConfig: {
         budgetTokens: config.epochBudgetTokens,
@@ -103,4 +122,6 @@ export function createStepProvider(config: StepConfig = readStepConfig()): Provi
       },
     } : {}),
   });
+  providerRef = built;
+  return built;
 }

@@ -2,14 +2,15 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  createBashToolDefinition, createEditToolDefinition, createLsToolDefinition, createReadToolDefinition,
-  createWriteToolDefinition, type ExtensionAPI,
+  createBashToolDefinition, createEditToolDefinition, createFindToolDefinition, createGrepToolDefinition,
+  createLsToolDefinition, createReadToolDefinition, createWriteToolDefinition, type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import type { Message } from "@earendil-works/pi-ai";
+import { isFoldedUnreadPath, setFoldedUnreadPaths } from "./auto-fold.js";
 import { readConfig } from "./config.js";
 import { repeatedIdenticalCall, repeatedTargetFailure, repeatedWorklistSpin } from "./loop-guard.js";
 import { createRwkvProvider } from "./provider.js";
-import { withResultBudget } from "./result-budget.js";
+import { webFetchSuggestedName, withResultBudget } from "./result-budget.js";
 import { WORKSPACE_MOUNT, WorkspaceSandbox } from "./sandbox.js";
 import { hostFs, withTolerance } from "./tolerant-tools.js";
 import { PI_TOOL_NAMES } from "./tools.js";
@@ -44,12 +45,9 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
   const sandboxMode = process.env.RWKV_SANDBOX?.trim().toLowerCase();
   const useBwrap = sandboxMode === "bwrap" || sandboxMode === "bubblewrap";
   const hostCwd = process.cwd();
-  let spillHostDir: string | undefined;
+  const spillHostDir = mkdtempSync(join(tmpdir(), "dsh-spill-"));
   let spillSeq = 0;
-  if (useBwrap) {
-    spillHostDir = mkdtempSync(join(tmpdir(), "rwkv-pi-spill-"));
-    process.once("exit", () => { try { rmSync(spillHostDir!, { recursive: true, force: true }); } catch {} });
-  }
+  process.once("exit", () => { try { rmSync(spillHostDir, { recursive: true, force: true }); } catch {} });
   const sandbox = useBwrap ? new WorkspaceSandbox(hostCwd, undefined, WORKSPACE_MOUNT, spillHostDir) : undefined;
   const hostCwdPromptTag = `<cwd>\n${hostCwd.replace(/\\/g, "/")}\n</cwd>`;
   const sandboxCwdPromptTag = sandbox ? `<cwd>\n${sandbox.cwd}\n</cwd>` : "";
@@ -59,7 +57,7 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
     sandboxMode: useBwrap ? "bwrap" : "host",
   });
 
-  pi.registerProvider(createRwkvProvider(config, {
+  const provider = createRwkvProvider(config, {
     onPayloadMessages: (msgs) => {
       if (sandbox && msgs[0]?.role === "system" && typeof msgs[0].content === "string" && msgs[0].content.includes(hostCwdPromptTag)) {
         msgs[0].content = msgs[0].content.replace(hostCwdPromptTag, sandboxCwdPromptTag);
@@ -72,7 +70,8 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
           && !m.content.startsWith("<tool_response>")
           && !m.content.startsWith("[State Ledger")
           && !m.content.startsWith("[Epoch State Ledger")
-          && !m.content.startsWith("[Prior-turn State Ledger")
+          && !m.content.startsWith("[Prior-turn")
+          && !m.content.startsWith("[Stage archive")
           && !m.content.startsWith("[KV Memory Table")
           && !m.content.startsWith("[Earlier workspace steps")
           && !m.content.startsWith("Context budget reached")
@@ -83,13 +82,16 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
       }
       inspector.recordPayloadMessages(msgs);
     },
-  }));
+  });
+  pi.registerProvider(provider);
+  const foldSessionKey = provider.rwkvPiSessionId;
+  const tolOpts = { foldSessionKey, spillHostDir };
 
   const budgetOpts = {
     budgetTokens: config.resultTokenBudget,
     vocabPath: config.vocabPath,
     spillHostDir,
-    spillDisplayDir: spillHostDir ? "/tmp/dsh-spill" : undefined,
+    spillDisplayDir: sandbox ? "/tmp/dsh-spill" : spillHostDir,
   };
 
   if (sandbox) {
@@ -98,7 +100,7 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
     );
     const rawTools = sandbox.tools(selectedPi);
     const wrapped = (config.toolTolerance
-      ? rawTools.map((def) => withTolerance(def, sandbox.cwd, sandbox.fs))
+      ? rawTools.map((def) => withTolerance(def, sandbox.cwd, sandbox.fs, tolOpts))
       : rawTools
     ).map((def) => withResultBudget(def, budgetOpts));
     const mapHostPath = (p: unknown) => {
@@ -148,9 +150,11 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
       createEditToolDefinition(hostCwd),
       createWriteToolDefinition(hostCwd),
       ...(selectsTool("ls") ? [createLsToolDefinition(hostCwd)] : []),
+      ...(selectsTool("grep") ? [createGrepToolDefinition(hostCwd)] : []),
+      ...(selectsTool("find") ? [createFindToolDefinition(hostCwd)] : []),
     ];
     for (const definition of definitions) {
-      const tol = config.toolTolerance ? withTolerance(definition, hostCwd, hostFs) : definition;
+      const tol = config.toolTolerance ? withTolerance(definition, hostCwd, hostFs, tolOpts) : definition;
       pi.registerTool(withResultBudget(tol, budgetOpts) as never);
     }
   }
@@ -158,13 +162,12 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
   const wantFetch = selectsTool("web_fetch");
   let webCtrl: ReturnType<typeof createWebToolsController> | undefined;
   if (wantSearch || wantFetch) {
-    const onSpill = spillHostDir
-      ? async (_url: string, content: string) => {
-          const name = `page-${++spillSeq}.txt`;
-          writeFileSync(join(spillHostDir, name), content, "utf8");
-          return `/tmp/dsh-spill/${name}`;
-        }
-      : undefined;
+    const onSpill = async (url: string, content: string) => {
+      const slug = webFetchSuggestedName(url);
+      const name = `${++spillSeq}-${slug}`;
+      writeFileSync(join(spillHostDir, name), content, "utf8");
+      return sandbox ? `/tmp/dsh-spill/${name}` : join(spillHostDir, name);
+    };
     const webFormat = process.env.RWKV_WEB_FORMAT?.trim().toLowerCase() === "json" ? "json" : "dsh";
     webCtrl = createWebToolsController(process.env, {
       search: wantSearch,
@@ -197,6 +200,7 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
     if (ev?.reason && ev.reason !== "startup") {
       latestUserQuestion = "";
       webCtrl?.resetTurn("");
+      setFoldedUnreadPaths(foldSessionKey, []);
     }
   });
   // Same guards as the harness (src/harness.ts beforeToolCall): pi records a block as the call's
@@ -221,8 +225,13 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
       const own = messages.flatMap(m => m.role === "assistant" ? m.content : []).find((b: any) => b.type === "toolCall" && b.id === event.toolCallId) as any;
       const name = own?.name ?? event.toolName;
       const args = normalizeGuardArgs(own?.arguments ?? (event as any).input);
+      const guardCwd = sandbox?.cwd ?? hostCwd;
       const reason = (worklistMode ? repeatedWorklistSpin(messages, name) : undefined)
-        ?? (config.identicalCallLimit > 0 ? repeatedIdenticalCall(messages, name, args, config.identicalCallLimit) : undefined)
+        ?? (config.identicalCallLimit > 0
+          ? repeatedIdenticalCall(messages, name, args, config.identicalCallLimit, {
+              isFileUnseen: (p) => isFoldedUnreadPath([foldSessionKey], p, guardCwd),
+            })
+          : undefined)
         ?? (config.targetFailureLimit > 0 ? repeatedTargetFailure(messages, name, args, config.targetFailureLimit) : undefined);
       if (reason) {
         const actor = ctx.model?.provider && ctx.model.provider !== "rwkv" ? ctx.model.provider : "rwkv";

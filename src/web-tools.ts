@@ -575,6 +575,49 @@ export function createWebToolsController(
     };
   }
 
+  const prepareWebSearchArgs = (input: unknown): unknown => {
+    if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+    const args: Record<string, unknown> = { ...(input as Record<string, unknown>) };
+    if (args.query === undefined && typeof args.q === "string" && args.q.trim() !== "") {
+      args.query = args.q;
+      delete args.q;
+    }
+    if (typeof args.queries === "string" && args.queries.trim() !== "") {
+      if (mode === "dsh") args.queries = [args.queries.trim()];
+      else if (args.query === undefined) {
+        args.query = args.queries.trim();
+        delete args.queries;
+      }
+    }
+    if (typeof args.count === "string" && /^\d+$/.test(args.count.trim())) {
+      args.count = Number(args.count.trim());
+    }
+    return args;
+  };
+
+  const prepareWebFetchArgs = (input: unknown): unknown => {
+    if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+    const args: Record<string, unknown> = { ...(input as Record<string, unknown>) };
+    if (typeof args.url !== "string" || !args.url.trim()) {
+      for (const alias of ["uri", "href", "link"] as const) {
+        const val = args[alias];
+        if (typeof val === "string" && val.trim() !== "") {
+          args.url = val.trim();
+          delete args[alias];
+          break;
+        }
+      }
+      if ((typeof args.url !== "string" || !args.url.trim()) && Array.isArray(args.urls)) {
+        const first = args.urls.find((u): u is string => typeof u === "string" && u.trim() !== "");
+        if (first) {
+          args.url = first.trim();
+          delete args.urls;
+        }
+      }
+    }
+    return args;
+  };
+
   const tools: ToolDefinition<any, any, any>[] = [];
   if (enableSearch) {
     tools.push({
@@ -594,6 +637,7 @@ export function createWebToolsController(
             query: Type.String({ minLength: 1, maxLength: 512 }),
             count: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
           }),
+      prepareArguments: prepareWebSearchArgs,
       execute: (_id: string, params: Record<string, unknown>, signal?: AbortSignal) =>
         mode === "dsh" ? executeDshSearch(params, signal) : invokeJson("search", params, signal),
     } as unknown as ToolDefinition<any, any, any>);
@@ -617,6 +661,7 @@ export function createWebToolsController(
             url: Type.String({ minLength: 1, maxLength: 2048 }),
             offset: Type.Optional(Type.Integer({ minimum: 0 })),
           }),
+      prepareArguments: prepareWebFetchArgs,
       execute: (_id: string, params: Record<string, unknown>, signal?: AbortSignal) =>
         mode === "dsh" ? executeDshFetch(params, signal) : invokeJson("fetch", params, signal),
     } as unknown as ToolDefinition<any, any, any>);

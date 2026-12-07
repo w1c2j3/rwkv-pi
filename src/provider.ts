@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createProvider, type Model, type Provider } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { readConfig, type RwkvConfig } from "./config.js";
@@ -48,12 +49,23 @@ export function createRwkvProvider(
   config: RwkvConfig = readConfig(),
   options?: CreateRwkvProviderOptions,
 ): Provider<"openai-completions"> & {
+  rwkvPiSessionId: string;
   rwkvPiToolFormat: RwkvConfig["toolFormat"]; rwkvPiRepeatFailureLimit: number; rwkvPiToolCallRecovery: boolean; rwkvPiIdenticalCallLimit: number;
   rwkvPiTargetFailureLimit: number; rwkvPiToolTolerance: boolean; rwkvPiHistoryMode: RwkvConfig["historyMode"]; rwkvPiTransportFolded: boolean;
+  rwkvPiHistoryModeOverride?: RwkvConfig["historyMode"] | undefined;
   rwkvPiResultTokenBudget?: number;
 } {
-  const api = withRwkvTransport(openAICompletionsApi(), config.repeatFailureLimit, config, options?.onPayloadMessages);
-  return Object.assign(createProvider({
+  const sessionId = config.sessionId ?? randomUUID();
+  let providerRef: { rwkvPiHistoryModeOverride?: RwkvConfig["historyMode"] | undefined } | undefined;
+  const api = withRwkvTransport(
+    openAICompletionsApi(),
+    config.repeatFailureLimit,
+    config,
+    options?.onPayloadMessages,
+    () => providerRef?.rwkvPiHistoryModeOverride,
+    sessionId,
+  );
+  const built = Object.assign(createProvider({
     id: "rwkv",
     name: config.backend === "lightning" ? "RWKV / Lightning CUDA" : "RWKV / OpenAI compatibility",
     baseUrl: config.baseUrl,
@@ -71,9 +83,12 @@ export function createRwkvProvider(
     },
     models: [createRwkvModel(config)],
     api,
-  }), { rwkvPiToolFormat: config.toolFormat, rwkvPiRepeatFailureLimit: config.repeatFailureLimit,
+  }), { rwkvPiSessionId: sessionId, rwkvPiToolFormat: config.toolFormat, rwkvPiRepeatFailureLimit: config.repeatFailureLimit,
     rwkvPiToolCallRecovery: config.backend === "lightning" && config.toolCallRecovery, rwkvPiIdenticalCallLimit: config.identicalCallLimit,
     rwkvPiTargetFailureLimit: config.targetFailureLimit, rwkvPiToolTolerance: config.toolTolerance,
     rwkvPiHistoryMode: config.historyMode, rwkvPiTransportFolded: true,
+    rwkvPiHistoryModeOverride: undefined as RwkvConfig["historyMode"] | undefined,
     ...(config.resultTokenBudget !== undefined ? { rwkvPiResultTokenBudget: config.resultTokenBudget } : {}) });
+  providerRef = built;
+  return built;
 }

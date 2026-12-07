@@ -1,3 +1,4 @@
+import { collectSavedSpillEntries } from "./auto-fold.js";
 import { isToolErrorObservation } from "./loop-guard.js";
 import { object } from "./tasks.js";
 import { estimateRwkvTokens } from "./worklist.js";
@@ -340,6 +341,7 @@ export function buildOpenAIEpochStateLedger(
     }
   }
 
+  const savedSpillOutputs = collectSavedSpillEntries(groups);
   const unresolvedFailed = [...failedByKey.values(), ...failedAnonymous];
 
   const sections: string[] = [`[${header}:`];
@@ -366,6 +368,9 @@ export function buildOpenAIEpochStateLedger(
   }
   if (webSummaries.length > 0) {
     sections.push(`- Web queries: ${webSummaries.slice(-6).join("; ")}`);
+  }
+  if (savedSpillOutputs.length > 0) {
+    sections.push(`- Saved outputs (use read/grep to inspect): ${savedSpillOutputs.join("; ")}`);
   }
   if (unresolvedFailed.length > 0) {
     sections.push(`- Failed attempts (do not repeat verbatim): ${unresolvedFailed.slice(-5).join("; ")}`);

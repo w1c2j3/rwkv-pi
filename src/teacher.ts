@@ -3,17 +3,30 @@
 import { randomUUID } from "node:crypto";
 import { createProvider, type Model, type Provider, type ProviderStreams } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+import { computeFoldedUnreadPaths, setFoldedUnreadPaths } from "./auto-fold.js";
 import { readConfig, type RwkvConfig } from "./config.js";
 import { object } from "./tasks.js";
 import { foldHistoryRequest } from "./transport.js";
 
-function withTeacherHistoryFolding(api: ProviderStreams, config: RwkvConfig): ProviderStreams {
-  if (config.historyMode === "full") return api;
+function withTeacherHistoryFolding(
+  api: ProviderStreams,
+  config: RwkvConfig,
+  sessionId: string,
+  getModeOverride?: () => RwkvConfig["historyMode"] | undefined,
+): ProviderStreams {
   const wrap = (method: "stream" | "streamSimple"): ProviderStreams["stream"] => (model, context, options) =>
     api[method](model, context, {
       ...options,
       onPayload: async (payload, requestModel) => {
-        const nextPayload = object(payload) ? foldHistoryRequest(payload, config) : payload;
+        const effectiveMode = getModeOverride?.() ?? config.historyMode;
+        const effectiveCfg = effectiveMode === config.historyMode ? config : { ...config, historyMode: effectiveMode };
+        const nextPayload = effectiveMode !== "full" && object(payload) ? foldHistoryRequest(payload, effectiveCfg) : payload;
+        if (object(payload) && Array.isArray(payload.messages) && object(nextPayload) && Array.isArray(nextPayload.messages)) {
+          setFoldedUnreadPaths(
+            sessionId,
+            computeFoldedUnreadPaths(payload.messages as Record<string, any>[], nextPayload.messages as Record<string, any>[]),
+          );
+        }
         return options?.onPayload ? options.onPayload(nextPayload, requestModel) : nextPayload;
       },
     });
@@ -42,7 +55,7 @@ export function readTeacherConfig(env: NodeJS.ProcessEnv = process.env): Teacher
     RWKV_BASE_URL: env.TEACHER_BASE_URL, RWKV_MODEL: env.TEACHER_MODEL,
     RWKV_API_KEY: env.TEACHER_API_KEY, RWKV_API_KEY_FILE: env.TEACHER_API_KEY_FILE?.trim(),
     RWKV_CONTEXT_WINDOW: env.TEACHER_CONTEXT_WINDOW, RWKV_MAX_TOKENS: env.TEACHER_MAX_TOKENS,
-    RWKV_HISTORY_MODE: env.TEACHER_HISTORY_MODE ?? env.RWKV_HISTORY_MODE,
+    RWKV_HISTORY_MODE: env.TEACHER_HISTORY_MODE ?? env.RWKV_HISTORY_MODE ?? "full",
     RWKV_THINKING_HISTORY: env.TEACHER_THINKING_HISTORY ?? "full",
     RWKV_EPOCH_BUDGET_TOKENS: env.TEACHER_EPOCH_BUDGET_TOKENS ?? env.RWKV_EPOCH_BUDGET_TOKENS,
     RWKV_EPOCH_HARD_SLACK_TOKENS: env.TEACHER_EPOCH_HARD_SLACK_TOKENS ?? env.RWKV_EPOCH_HARD_SLACK_TOKENS,
@@ -90,13 +103,16 @@ export function createTeacherProvider(config: TeacherConfig = readTeacherConfig(
     compat: { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: false, supportsStrictMode: false, maxTokensField: "max_tokens",
       ...(deepseek ? { requiresReasoningContentOnAssistantMessages: true } : {}) },
   };
-  return Object.assign(createProvider({
-    id: "teacher", models: [model], baseUrl: config.baseUrl, api: withTeacherHistoryFolding(openAICompletionsApi(), config),
+  let providerRef: { rwkvPiHistoryModeOverride?: RwkvConfig["historyMode"] | undefined } | undefined;
+  const built = Object.assign(createProvider({
+    id: "teacher", models: [model], baseUrl: config.baseUrl,
+    api: withTeacherHistoryFolding(openAICompletionsApi(), config, sessionId, () => providerRef?.rwkvPiHistoryModeOverride),
     auth: { apiKey: { name: deepseek ? "DeepSeek API" : "Offline teacher", resolve: async () => ({ auth: { apiKey: config.apiKey, headers } }) } },
   }), {
     rwkvPiSessionId: sessionId,
     rwkvPiHistoryMode: config.historyMode,
-    rwkvPiTransportFolded: config.historyMode !== "full",
+    rwkvPiTransportFolded: true,
+    rwkvPiHistoryModeOverride: undefined as RwkvConfig["historyMode"] | undefined,
     ...(config.historyMode === "epoch" ? {
       rwkvPiEpochConfig: {
         budgetTokens: config.epochBudgetTokens,
@@ -113,4 +129,6 @@ export function createTeacherProvider(config: TeacherConfig = readTeacherConfig(
       },
     } : {}),
   });
+  providerRef = built;
+  return built;
 }

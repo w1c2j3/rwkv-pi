@@ -61,9 +61,9 @@ test("working-set never cuts a long sentence mid-clause", () => {
   assert.ok(ret.text.includes("三十六个月"));
 });
 
-test("config accepts RWKV_HISTORY_MODE=working-set and RWKV_STATE_ID without changing default full", () => {
+test("config accepts RWKV_HISTORY_MODE=working-set and RWKV_STATE_ID with default auto-fold", () => {
   const def = readConfig({});
-  assert.equal(def.historyMode, "full");
+  assert.equal(def.historyMode, "auto-fold");
   assert.equal(def.stateId, undefined);
   const ws = readConfig({
     RWKV_HISTORY_MODE: "working-set",

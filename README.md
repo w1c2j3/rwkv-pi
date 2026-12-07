@@ -77,7 +77,7 @@ local tokenizer and the live engine. No Hugging Face, irwkv or vLLM tokenizer is
 | `RWKV_TOOL_TOLERANCE` | `1` | Recall-tolerant read/edit/write execution for the RWKV provider (`0` uses pi's tools unchanged) |
 | `RWKV_TOOL_CALL_RECOVERY` | `1` | Hand malformed but complete calls to Pi's validator instead of aborting |
 | `RWKV_RESULT_TOKEN_BUDGET` | `3000` | Exact RWKV token budget per tool result before head/tail truncation + spill (`0` disables) |
-| `RWKV_HISTORY_MODE` | `full` | Context mode: `full`, `epoch`, `worklist`, or `working-set` |
+| `RWKV_HISTORY_MODE` | `auto-fold` | Context mode: `auto-fold` (DSH v2), `epoch`, `full`, `worklist`, or `working-set` |
 | `RWKV_THINKING_HISTORY` | `full` | History `<think>` replay: `full`, `keep-last-1`, or `strip-all` |
 | `RWKV_ADAPTER_ID`, `_VERSION`, `_SCALE` | unset | Optional adapter selection on the engine |
 | `RWKV_STATE_ID` | unset | Optional pre-uploaded Lightning initial state ID |

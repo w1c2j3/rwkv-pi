@@ -15,6 +15,7 @@ import { WorkspaceSandbox } from "./sandbox.js";
 import { materializeEnvironment } from "./environment.js";
 import { parseToolList, PI_TOOL_NAMES, type PiToolName } from "./tools.js";
 import type { RwkvConfig } from "./config.js";
+import { computeFoldedUnreadPaths, foldAutoFoldRequest, isFoldedUnreadPath, setFoldedUnreadPaths } from "./auto-fold.js";
 import { foldEpochRequest, type FoldOpenAIEpochOptions } from "./epoch.js";
 import { foldWorkingSetRequest } from "./working-set.js";
 import { budgetRwkvRequest, type TokenBudget } from "./token-budget.js";
@@ -47,7 +48,7 @@ export interface RunRecord {
   /** Recall-tolerant read/edit/write/ls execution (src/tolerant-tools.ts). */
   toolTolerance?: "rwkv-tolerant-tools-v1";
   toolCallRecovery?: "pi-native-validation";
-  historyMode?: "full" | "epoch" | "worklist" | "working-set";
+  historyMode?: "auto-fold" | "full" | "epoch" | "worklist" | "working-set";
   appendSystemPrompt?: string;
   promptSuffix?: string;
   conversation?: { allTurnsCompleted: boolean; turns: { index: number; userPrompt: string; completed: boolean }[] };
@@ -82,7 +83,7 @@ export interface HarnessOptions {
   promptSuffix?: string;
   webTools?: ToolDefinition[];
   /** Optional explicit history compaction mode for teacher/collector runs (student runs inherit from provider). */
-  historyMode?: "full" | "epoch" | "worklist" | "working-set";
+  historyMode?: "auto-fold" | "full" | "epoch" | "worklist" | "working-set";
   epoch?: FoldOpenAIEpochOptions;
   worklist?: FoldOpenAIWorklistOptions;
 }
@@ -129,11 +130,15 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
   const rwkv = options.provider as Partial<ReturnType<typeof createRwkvProvider>> & {
     rwkvPiEpochConfig?: FoldOpenAIEpochOptions;
     rwkvPiWorklistConfig?: FoldOpenAIWorklistOptions;
+    rwkvPiHistoryModeOverride?: RwkvConfig["historyMode"];
   };
   const identicalCallLimit = rwkv.rwkvPiIdenticalCallLimit ?? 0;
   const targetFailureLimit = rwkv.rwkvPiTargetFailureLimit ?? 0;
   const tolerant = rwkv.rwkvPiToolTolerance === true;
   const effectiveHistoryMode = options.historyMode ?? rwkv.rwkvPiHistoryMode ?? "full";
+  const foldSessionKey = rwkv.rwkvPiSessionId ?? runId;
+  const prevHistoryOverride = rwkv.rwkvPiHistoryModeOverride;
+  if (options.historyMode !== undefined) rwkv.rwkvPiHistoryModeOverride = options.historyMode;
   const effectiveEpochConfig = options.epoch ?? rwkv.rwkvPiEpochConfig;
   const effectiveWorklistConfig = options.worklist ?? rwkv.rwkvPiWorklistConfig;
   const worklistMode = effectiveHistoryMode === "worklist";
@@ -150,7 +155,7 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
         ...(targetFailureLimit ? { targetFailureLimit } : {}) } } : {}),
     ...(tolerant ? { toolTolerance: "rwkv-tolerant-tools-v1" as const } : {}),
     ...(rwkv.rwkvPiToolCallRecovery ? { toolCallRecovery: "pi-native-validation" as const } : {}),
-    ...(options.historyMode !== undefined || effectiveHistoryMode === "epoch" || effectiveHistoryMode === "worklist" || effectiveHistoryMode === "working-set" ? { historyMode: effectiveHistoryMode } : {}),
+    ...(options.historyMode !== undefined || effectiveHistoryMode !== "full" ? { historyMode: effectiveHistoryMode } : {}),
     ...(options.appendSystemPrompt !== undefined ? { appendSystemPrompt: options.appendSystemPrompt } : {}),
     ...(options.promptSuffix !== undefined ? { promptSuffix: options.promptSuffix } : {}),
     ...(options.inference ? { inference: options.inference } : {}),
@@ -184,7 +189,7 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
   const rawTools = sandbox?.tools(piTools) ?? hostTools(cwd, piTools);
   const wsFs = sandbox?.fs ?? hostFs;
   const resultTokenBudget = options.contextBudget?.resultTokenBudget ?? rwkv.rwkvPiResultTokenBudget;
-  const baseCustomTools = (tolerant ? tolerantTools(rawTools, agentCwd, wsFs) : rawTools).map((def) =>
+  const baseCustomTools = (tolerant ? tolerantTools(rawTools, agentCwd, wsFs, { foldSessionKey, spillHostDir: options.spillHostDir }) : rawTools).map((def) =>
     resultTokenBudget !== undefined
       ? withResultBudget(def, {
           budgetTokens: resultTokenBudget,
@@ -209,7 +214,11 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
       const messages = context.context.messages as readonly Message[];
       const { name, arguments: args } = context.toolCall;
       const reason = (worklistMode ? repeatedWorklistSpin(messages, name) : undefined)
-        ?? (identicalCallLimit ? repeatedIdenticalCall(messages, name, args, identicalCallLimit) : undefined)
+        ?? (identicalCallLimit
+          ? repeatedIdenticalCall(messages, name, args, identicalCallLimit, {
+              isFileUnseen: (p) => isFoldedUnreadPath([foldSessionKey], p, agentCwd),
+            })
+          : undefined)
         ?? (targetFailureLimit ? repeatedTargetFailure(messages, name, args, targetFailureLimit) : undefined);
       if (reason) return { block: true, reason };
       if (worklistState && !isWorklistTool(name)) worklistState.recordWorkspaceTool();
@@ -234,14 +243,22 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
     let request: Record<string, unknown> = initial;
     // Apply identical Epoch / Worklist compaction for non-RWKV providers (e.g. Teacher data collection),
     // or whenever the caller passed explicit `options.historyMode` / `options.epoch` / `options.worklist` overrides.
-    const hasExplicitFoldOverride = options.historyMode !== undefined || options.epoch !== undefined || options.worklist !== undefined;
+    const hasExplicitFoldOverride = options.epoch !== undefined || options.worklist !== undefined;
     if (!rwkv.rwkvPiTransportFolded || hasExplicitFoldOverride) {
-      if (effectiveHistoryMode === "epoch") {
+      if (effectiveHistoryMode === "auto-fold") {
+        request = foldAutoFoldRequest(request).request;
+      } else if (effectiveHistoryMode === "epoch") {
         request = foldEpochRequest(request, effectiveEpochConfig).request;
       } else if (effectiveHistoryMode === "worklist") {
         request = foldWorklistRequest(request, effectiveWorklistConfig).request;
       } else if (effectiveHistoryMode === "working-set") {
         request = foldWorkingSetRequest(request).request;
+      }
+      if (Array.isArray(initial.messages) && Array.isArray(request.messages)) {
+        setFoldedUnreadPaths(
+          foldSessionKey,
+          computeFoldedUnreadPaths(initial.messages as Record<string, any>[], request.messages as Record<string, any>[]),
+        );
       }
     }
     let tokenBudget: TokenBudget | undefined;
@@ -304,6 +321,8 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
     record.status = interrupted ?? "error";
     record.error = error instanceof Error ? error.message : String(error);
   } finally {
+    rwkv.rwkvPiHistoryModeOverride = prevHistoryOverride;
+    setFoldedUnreadPaths(foldSessionKey, []);
     clearTimeout(timer);
     budgetController.abort();
     unsubscribe();
@@ -359,6 +378,6 @@ function hostTools(cwd: string, names: readonly string[]): ToolDefinition[] {
   return names.filter((name) => make[name]).map((name) => make[name]!()) as ToolDefinition[];
 }
 
-function tolerantTools(tools: ToolDefinition[], cwd: string, fs: typeof hostFs): ToolDefinition[] {
-  return tools.map((tool) => (TOLERANT_TOOL_NAMES.includes(tool.name) ? withTolerance(tool, cwd, fs) : tool));
+function tolerantTools(tools: ToolDefinition[], cwd: string, fs: typeof hostFs, options?: { foldSessionKey?: string; spillHostDir?: string }): ToolDefinition[] {
+  return tools.map((tool) => (TOLERANT_TOOL_NAMES.includes(tool.name) ? withTolerance(tool, cwd, fs, options) : tool));
 }
