@@ -1,0 +1,28 @@
+minimumLimaVersion: "2.3.0"
+base:
+  - template:_images/debian-12
+vmType: vz
+propagateProxyEnv: false
+cpus: 4
+memory: 4GiB
+disk: 8GiB
+mounts: []
+containerd:
+  system: false
+  user: false
+networkOpts:
+  hostLoopback: false
+portForwards:
+  - guestIP: 0.0.0.0
+    guestIPMustBeZero: false
+    proto: any
+    ignore: true
+provision:
+  - mode: system
+    script: |
+      #!/bin/sh
+      set -eu
+      export DEBIAN_FRONTEND=noninteractive
+      unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+      apt-get update
+      apt-get install -y --no-install-recommends bubblewrap ca-certificates curl g++ git ripgrep rsync xz-utils

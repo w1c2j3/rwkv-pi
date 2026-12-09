@@ -72,6 +72,10 @@ scripts/check-code-only.py
 scripts/conformance.mjs
 scripts/install-lightning.py
 scripts/install.sh
+scripts/harness-macos.sh
+scripts/harness-macos-guest.sh
+scripts/macos-lima.yaml
+scripts/irwkv-bridge.mjs
 scripts/quickstart-linux.sh
 scripts/quickstart-windows.ps1
 scripts/run-pi-source.mjs
@@ -154,6 +158,7 @@ test/harbor.test.mjs
 test/harness.test.mjs
 test/helpers/mock-server.mjs
 test/integration.test.mjs
+test/irwkv-bridge.test.mjs
 test/lightning.test.mjs
 test/line-edit.test.mjs
 test/loop-guard.test.mjs

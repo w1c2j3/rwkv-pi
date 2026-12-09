@@ -39,6 +39,8 @@
     "step": "node dist/step-cli.js",
     "pi:setup": "node scripts/setup-pi-source.mjs",
     "harness": "node dist/harness-cli.js",
+    "harness:mac": "bash scripts/harness-macos.sh",
+    "bridge:irwkv": "node --env-file-if-exists=.env scripts/irwkv-bridge.mjs",
     "harness:source": "node scripts/run-pi-source.mjs dist/harness-cli.js",
     "harbor": "node scripts/run-pi-source.mjs dist/harbor-cli.js",
     "collab": "node scripts/run-pi-source.mjs dist/collaboration-cli.js",

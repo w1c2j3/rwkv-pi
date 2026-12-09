@@ -54,6 +54,10 @@
 !/scripts/check-code-only.py
 !/scripts/install-lightning.py
 !/scripts/install.sh
+!/scripts/harness-macos.sh
+!/scripts/harness-macos-guest.sh
+!/scripts/macos-lima.yaml
+!/scripts/irwkv-bridge.mjs
 !/scripts/quickstart-linux.sh
 !/scripts/quickstart-windows.ps1
 !/scripts/run-pi-source.mjs
@@ -200,3 +204,4 @@
 !/conformance/rwkv-pi-xml-continuation-v3/tokens.json
 !/assets/
 !/assets/rwkv_vocab_v20230424.txt
+!/test/irwkv-bridge.test.mjs
