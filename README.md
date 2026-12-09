@@ -47,6 +47,56 @@ vocabulary hash, configuration, the data root, bubblewrap and, unless `--offline
 `/v1/tokens/count`. When both are available it requires the offline tokenizer and the engine to agree on a probe,
 so packed training data and served prompts tokenize identically. It exits non-zero on any failure.
 
+### macOS harness
+
+Install Lima 2.3 or newer (`brew install lima`), then run the mock smoke test:
+
+```bash
+npm run harness:mac -- --smoke
+```
+
+This starts a Debian VM with bubblewrap. It copies the project files into the
+guest and builds the pinned Pi client and CPU tokenizer there. The VM does
+not mount the host filesystem. The first run downloads the Linux image and
+dependencies.
+
+For a LAN iRWKV server, set its URL, model, and actual context window in the
+ignored `.env` (or export them in the shell):
+
+```dotenv
+RWKV_IRWKV_URL=http://rwkv-host:8104/v1
+RWKV_MODEL=your-served-model
+RWKV_CONTEXT_WINDOW=32768
+```
+
+```bash
+npm run harness:mac -- path/to/tasks.jsonl --thinking high
+```
+
+The runner starts an iRWKV bridge inside the VM and uses the original Lightning
+continuation parser and sandbox. For a native Lightning server, set
+`RWKV_BASE_URL` to a URL reachable from the VM and leave `RWKV_IRWKV_URL`
+unset. The launcher copies run records to `runs/macos/` and prints the location
+of the workspaces in the guest. To stop the VM, run
+`limactl stop rwkv-pi-macos`.
+
+### Interactive Pi with iRWKV
+
+Set the same iRWKV variables, then run `npm run bridge:irwkv` in one
+terminal. In another terminal, run:
+
+```bash
+RWKV_BACKEND=lightning RWKV_BASE_URL=http://127.0.0.1:17884/v1 \
+  npm run doctor
+RWKV_BACKEND=lightning RWKV_BASE_URL=http://127.0.0.1:17884/v1 \
+  npm run start:source -- --offline
+```
+
+The bridge listens on loopback, translates streams from iRWKV
+`/v1/completions`, and forwards token counts to its `/tokenize` endpoint.
+Use `RWKV_IRWKV_API_KEY` if the upstream requires a bearer token. Lightning
+adapters and preloaded state IDs require a native Lightning server.
+
 ### Tokenizer
 
 RWKV token counts come only from the Lightning-native tokenizer: by default via the pinned in-memory byte-trie
@@ -97,6 +147,8 @@ context is exhausted.
 | `npm run conformance` | Run the XML continuation v3 conformance suite (`conformance/`) |
 | `npm run orchestrate` | Teacher main agent that plans and reviews; RWKV subagents execute |
 | `npm run step` | Pi with the optional StepFun teacher provider |
+| `npm run harness:mac` | Start the macOS Linux VM and run the isolated harness or mock smoke test |
+| `npm run bridge:irwkv` | Adapt a LAN iRWKV server for the Lightning client |
 | `npm run harness -- --tasks T.jsonl --out DIR --backend rwkv` | Isolated batch runs with recorded requests and checks |
 | `npm run harbor` | Harbor benchmark / batch evaluation runner |
 | `npm run collab -- run --task T.jsonl` | RWKV first, teacher takeover on stall, with a comparison report |
