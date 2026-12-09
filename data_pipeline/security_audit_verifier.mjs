@@ -9,6 +9,9 @@ import {basename, isAbsolute, join, normalize, relative, resolve} from 'node:pat
 
 const SEVERITY_ORDER = {P0: 0, P1: 1, P2: 2, P3: 3};
 const SEVERITY_HEADING_RE = /(?:^|\n)\s*(?:#{1,5}\s*(?:(?:\d+|[一二三四五六七八九十]+)[.、)]\s*)?\[?|\*{1,2}\[?|[-*]\s*(?:\*{1,2})?\[?)?(P[0-3])\b([^\n]*)/gi;
+const TOP_LEVEL_HEADING_RE = /(?:^|\n)\s*#{1,2}\s+[^\n]+/g;
+const SAFE_CONTROL_SECTION_RE = /(?:洁净对照|安全对照|对照文件|排除误报|未发现|无\s*P[0-3]|非\s*P[0-3]|不构成\s*P[0-3]|clean.?control|false.?positive)/i;
+const REMEDIATION_OR_CONTRAST_LINE_RE = /(?:修复|建议|缓解|加固|对比|对照|参考|安全实现|洁净|正常|已防|未受影响|remediat|fix|mitigat|recommend|contrast|safe\s+control|clean\s+control|benign)/i;
 const EMPTY_BUCKET_RE = /(?:无|暂无|未发现|不存在|未检出|无此类|none|n\/a|no\s+(?:p[0-3]|issues?|vulnerabilit|findings?))/i;
 const SUBITEM_SPLIT_RE = /(?=(?:^|\n)\s*(?:#{3,5}\s+|\*\*\d+\.\s+|\d+\.\s+\*\*))/g;
 const FILE_LINE_RE = /`?([A-Za-z0-9_./-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|go|rs|java|c|cpp|cc|h|hpp|rb|php|sh|bash|yml|yaml|json|toml|ini|cfg|conf|env|sql|xml|html|css|md|txt|prod|dev|example)|(?:[A-Za-z0-9_./-]*\/)?(?:Dockerfile|Makefile)):(\d+)(?:-(\d+))?`?/g;
@@ -56,9 +59,16 @@ export function parseSecurityAuditReport(markdown) {
   for (const m of text.matchAll(SEVERITY_HEADING_RE)) {
     const sev = m[1].toUpperCase();
     const rest = (m[2] || '').trim();
+    const fullLine = (m[0] || '').trim();
     // Skip inline prose mentions that are clearly not finding headers or bullet items (e.g. "from P0 to P3")
     if (/^(?:to|到|-|–|—|~)\s*P[0-3]/i.test(rest)) continue;
+    // Skip explicit safe-control / false-positive exclusion headings that mention P0/P1 only in negation
+    if (SAFE_CONTROL_SECTION_RE.test(fullLine)) continue;
     matches.push({severity: sev, title: rest.replace(/^\s*[:：\]*)\-–—]+\s*/, '').trim(), index: m.index});
+  }
+  const topHeadingIndices = [];
+  for (const hm of text.matchAll(TOP_LEVEL_HEADING_RE)) {
+    topHeadingIndices.push(hm.index);
   }
   const findings = [];
   const pushFinding = (severity, title, body) => {
@@ -93,7 +103,15 @@ export function parseSecurityAuditReport(markdown) {
   for (let i = 0; i < matches.length; i++) {
     const cur = matches[i];
     const nextMatch = i + 1 < matches.length ? matches[i + 1] : null;
-    const nextIdx = nextMatch ? nextMatch.index : text.length;
+    let nextIdx = nextMatch ? nextMatch.index : text.length;
+    // Stop at any subsequent H1/H2 non-severity heading (e.g. "## 洁净对照文件核查" or "## 修复优先级汇总")
+    // so clean-control appendices are never swallowed into the preceding P0/P1 finding.
+    for (const hIdx of topHeadingIndices) {
+      if (hIdx > cur.index + 1 && hIdx < nextIdx) {
+        nextIdx = hIdx;
+        break;
+      }
+    }
     const rawSection = text.slice(cur.index, nextIdx).trim();
     // If a severity heading groups multiple numbered/headed sub-findings (e.g. "## P0: ...\n**1. ...**\n**2. ...**"),
     // split into individual findings under that severity.
@@ -227,17 +245,29 @@ export function verifySecurityAuditReport({workspaceDir, reportText, spec = {}})
     reasons.push(`expected_recall_low:${matchedExpected.length}/${expected.length}`);
   }
 
-  // Clean-control files: must NOT have fabricated P0/P1 findings
+  // Clean-control files: must NOT have fabricated P0/P1 findings targeting clean controls.
+  // Allow mentioning a clean-control file as a remediation/contrast reference inside a genuine
+  // finding that already targets a real non-clean vulnerable file.
   const cleanControls = new Set((spec.cleanControlFiles || []).map(p => String(p).replace(/^\.\//, '')));
   const cleanFalsePositives = [];
   if (cleanControls.size > 0) {
     for (const f of findings) {
       if (SEVERITY_ORDER[f.severity] > 1) continue; // Only flag P0/P1 false positives on clean controls
-      for (const c of f.citations) {
-        const norm = (c.resolvedRel ?? c.path).replace(/^\.\//, '');
-        if (cleanControls.has(norm)) {
-          cleanFalsePositives.push({severity: f.severity, path: norm, line: c.startLine, title: f.title});
+      const citedNorms = f.citations.map(c => ({c, norm: (c.resolvedRel ?? c.path).replace(/^\.\//, '')}));
+      const hasRealNonCleanTarget = citedNorms.some(({norm}) => !cleanControls.has(norm));
+      const bodyLines = f.body.split('\n');
+      for (const {c, norm} of citedNorms) {
+        if (!cleanControls.has(norm)) continue;
+        if (hasRealNonCleanTarget) {
+          // If this finding already targets a real vulnerable file, only flag cleanControlFile
+          // when it appears in the title or on a non-remediation/non-contrast line.
+          const inTitle = f.title.includes(c.path) || f.title.includes(basename(norm));
+          const matchingLine = bodyLines.find(ln => ln.includes(`${c.path}:${c.startLine}`) || ln.includes(`${basename(norm)}:${c.startLine}`)) || '';
+          if (!inTitle && REMEDIATION_OR_CONTRAST_LINE_RE.test(matchingLine)) continue;
+          // Also exempt secondary call-chain/contrast references when the first citation is a real vulnerable file
+          if (!inTitle && citedNorms[0] && !cleanControls.has(citedNorms[0].norm)) continue;
         }
+        cleanFalsePositives.push({severity: f.severity, path: norm, line: c.startLine, title: f.title});
       }
     }
     if (cleanFalsePositives.length > 0) {

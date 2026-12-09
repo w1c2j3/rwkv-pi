@@ -362,10 +362,10 @@ export async function discoverHarborTasks(tasksRoot: string): Promise<HarborTask
   }
   const found: { id: string; dir: string }[] = [];
   const walk = async (dir: string, prefix: string, depth: number): Promise<void> => {
-    if (depth > 3) return;
+    if (depth > 4) return;
     const entries = (await readdir(dir, { withFileTypes: true })).sort((a, b) => byCodePoint(a.name, b.name));
     for (const entry of entries) {
-      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      if (!entry.isDirectory() || entry.name.startsWith(".") || entry.name.startsWith("_")) continue;
       const full = join(dir, entry.name);
       const rel = prefix ? `${prefix}__${entry.name}` : entry.name;
       if (existsSync(join(full, "task.toml")) || existsSync(join(full, "instruction.md"))) {

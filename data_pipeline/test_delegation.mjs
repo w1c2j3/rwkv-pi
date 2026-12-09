@@ -193,6 +193,25 @@ test('security audit verifier validates P0-P3 grounding, recall, and clean-contr
     assert.equal(cleanCheck.passed, false);
     assert.ok(cleanCheck.cleanFalsePositives.length >= 1);
 
+    // Clean-control explanation appendix (after P0/P3) and remediation contrast reference must NOT trigger false positives
+    const withCleanAppendix = [
+      '## P0: SQL 注入导致认证绕过',
+      '- 位置: `src/auth.py:4-5`',
+      '- 根因与利用机理: `login` 直接拼接 SQL 语句导致注入绕过。',
+      '- 修复建议: 参考 `src/safe_util.py:2` 的安全输入校验风格并改为参数化查询。',
+      '',
+      '## P3: 缺少显式类型与错误处理',
+      '- 位置: `src/auth.py:2`',
+      '- 根因: 密码明文比对。',
+      '- 修复建议: 改为 Argon2 哈希。',
+      '',
+      '## 洁净对照文件核查（无 P0/P1 漏洞）',
+      '- `src/safe_util.py:2`: 仅对整数做显式 `int()` 转换后求和，确认安全，不构成 P0/P1。',
+    ].join('\n');
+    const appendixOk = verifySecurityAuditReport({workspaceDir: ws, reportText: withCleanAppendix, spec});
+    assert.equal(appendixOk.passed, true, JSON.stringify(appendixOk));
+    assert.equal(appendixOk.cleanFalsePositives.length, 0);
+
     // SSRF host filter blocks IPv6-mapped, link-local, unspecified, and trailing-dot localhost
     for (const bad of ['http://[::ffff:127.0.0.1]/', 'http://[::]/', 'http://[fe80::1]/', 'http://localhost./', 'http://sub.localhost/', 'http://0.1.2.3/']) {
       assert.throws(() => assertPublicHttpUrl(bad), /Public HTTP/);

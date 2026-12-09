@@ -140,7 +140,7 @@ context is exhausted.
 | `npm run step` | Pi with the optional StepFun teacher provider |
 | `npm run harness:mac` | Start the macOS Linux VM and run the isolated harness or mock smoke test |
 | `npm run harness -- --tasks T.jsonl --out DIR --backend rwkv` | Isolated batch runs with recorded requests and checks |
-| `npm run harbor` | Harbor benchmark / batch evaluation runner |
+| `npm run harbor` | Official Harbor benchmark runner (`RWKV-Agent-Lab/rwkv-agent-eval` `private-benchmark` / `RGI-Bench v1.1`) |
 | `npm run collab -- run --task T.jsonl` | RWKV first, teacher takeover on stall, with a comparison report |
 | `npm run dataset -- --runs DIR --out DIR` | Extract chat records from harness runs |
 | `npm run tokenize -- --dataset DIR --out DIR` | Pack records with the shared renderer and native tokenizer |
@@ -148,6 +148,18 @@ context is exhausted.
 | `npm run lightning:setup` | Clone the pinned Lightning source and build its native CPU tokenizer |
 
 See [harness and datasets](docs/harness.md) for the run and packing formats.
+
+## Official Benchmark (`RGI-Bench v1.1`)
+
+All model and harness evaluations use the frozen Harbor suite at https://huggingface.co/datasets/RWKV-Agent-Lab/rwkv-agent-eval/tree/main/private-benchmark (`RGI-Bench v1.1`: `core-offline-v1.1` / `release-full-v1.1` / `fast-v1.1`).
+
+```bash
+# Download the private benchmark locally (requires Hugging Face auth to RWKV-Agent-Lab)
+hf download RWKV-Agent-Lab/rwkv-agent-eval --repo-type dataset --include "private-benchmark/suites/**" --include "private-benchmark/profiles/**" --local-dir /path/to/rwkv-agent-eval
+
+# Run via rwkv-pi's Harbor runner (automatically skips _archive/ and discovers suites/*/tasks/*)
+npm run harbor -- --tasks /path/to/rwkv-agent-eval/private-benchmark/suites --out runs/rgi-bench-v1.1 --concurrency 8
+```
 
 ## Engine installation
 
