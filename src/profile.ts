@@ -15,6 +15,7 @@ export interface Profile {
   /** Engine API root, ending in /v1. */
   url: string;
   key: string;
+  backend?: "lightning" | "irwkv";
   model?: string;
   adapter?: { id: string; version?: string; scale?: number };
   contextWindow?: number;
@@ -37,6 +38,7 @@ function validate(value: unknown): Profile {
   try { url = new URL(p.url); } catch { fail("url is not an absolute URL"); }
   if (!["http:", "https:"].includes(url!.protocol) || url!.username || url!.password || url!.search || url!.hash) fail("url must be plain http(s)");
   if (typeof p.key !== "string" || !p.key.trim() || /[\r\n\0]/.test(p.key)) fail("key is missing or contains invalid characters");
+  if (p.backend !== undefined && p.backend !== "lightning" && p.backend !== "irwkv") fail("backend must be lightning or irwkv");
   if (p.model !== undefined && (typeof p.model !== "string" || !p.model)) fail("model must be a non-empty string");
   if (p.adapter !== undefined && (typeof p.adapter?.id !== "string" || !p.adapter.id)) fail("adapter.id is missing");
   if (p.adapter?.scale !== undefined && !Number.isFinite(p.adapter.scale)) fail("adapter.scale must be finite");
@@ -88,6 +90,7 @@ export function applyProfile(profile: Profile, env: NodeJS.ProcessEnv = process.
   const set = (name: string, value: string | number | undefined) => {
     if (value !== undefined && !env[name]?.trim()) env[name] = String(value);
   };
+  set("RWKV_BACKEND", profile.backend);
   set("RWKV_BASE_URL", profile.url);
   if (!env.RWKV_API_KEY?.trim() && !env.RWKV_API_KEY_FILE?.trim()) env.RWKV_API_KEY = profile.key;
   set("RWKV_MODEL", profile.model);

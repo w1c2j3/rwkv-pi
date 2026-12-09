@@ -26,12 +26,7 @@ esac
 mkdir -p "$cache/project" "$job/project"
 exec 9>"$cache/run.lock"
 flock 9
-bridge=
 cleanup() {
-  if [[ -n "$bridge" ]]; then
-    kill "$bridge" 2>/dev/null || true
-    wait "$bridge" 2>/dev/null || true
-  fi
   if [[ -f "$job/config.json" ]]; then unlink "$job/config.json"; fi
   rm -r -- "$job/project"
 }
@@ -91,17 +86,17 @@ done < <(node --input-type=module -e '
   }
 ' "$job/config.json")
 unlink "$job/config.json"
-export RWKV_BACKEND=lightning
+
+# Support both native RWKV_BACKEND=irwkv + RWKV_BASE_URL and the RWKV_IRWKV_URL shorthand.
 if [[ -n ${RWKV_IRWKV_URL:-} ]]; then
-  coproc IRWKV { exec env RWKV_IRWKV_PORT=0 node scripts/irwkv-bridge.mjs; }
-  bridge=${IRWKV_PID:-}
-  if [[ -z "$bridge" ]] || ! IFS= read -r -t 10 ready <&"${IRWKV[0]}" ||
-      [[ ! "$ready" =~ ^RWKV\ Pi\ protocol\ bridge\ listening\ on\ 127\.0\.0\.1:([0-9]+)$ ]]; then
-    echo 'iRWKV bridge failed to start.' >&2
-    exit 1
+  export RWKV_BACKEND=irwkv
+  export RWKV_BASE_URL="$RWKV_IRWKV_URL"
+  if [[ -n ${RWKV_IRWKV_API_KEY:-} ]]; then
+    export RWKV_API_KEY="$RWKV_IRWKV_API_KEY"
   fi
-  export RWKV_BASE_URL="http://127.0.0.1:${BASH_REMATCH[1]}/v1"
 fi
-# Direct Lightning URLs must be reachable from the guest; a host loopback URL is not forwarded.
+export RWKV_BACKEND="${RWKV_BACKEND:-lightning}"
+
+# Engine URLs must be reachable from the guest; a host loopback URL is not forwarded.
 npm run doctor </dev/null
 npm run harness:source -- "$@" --tasks "$job/tasks.jsonl" --out "$job/results" --backend rwkv --sandbox bubblewrap </dev/null

@@ -14,7 +14,7 @@ import { object, parseTask, taskPath, WEB_TOOL_NAMES, type Task } from "./tasks.
 import { WorkspaceSandbox } from "./sandbox.js";
 import { materializeEnvironment } from "./environment.js";
 import { parseToolList, PI_TOOL_NAMES, type PiToolName } from "./tools.js";
-import type { RwkvConfig } from "./config.js";
+import { isContinuationBackend, type RwkvConfig } from "./config.js";
 import { computeFoldedUnreadPaths, foldAutoFoldRequest, isFoldedUnreadPath, setFoldedUnreadPaths } from "./auto-fold.js";
 import { foldEpochRequest, type FoldOpenAIEpochOptions } from "./epoch.js";
 import { foldWorkingSetRequest } from "./working-set.js";
@@ -262,7 +262,7 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
       }
     }
     let tokenBudget: TokenBudget | undefined;
-    if (options.contextBudget && options.contextBudget.backend === "lightning") {
+    if (options.contextBudget && isContinuationBackend(options.contextBudget.backend)) {
       const prepared = await budgetRwkvRequest(request, options.contextBudget, budgetController.signal);
       request = prepared.request;
       tokenBudget = prepared.budget;

@@ -108,18 +108,29 @@ function mergeHeader(headers: HeadersInit | undefined, name: string, value: stri
   return out;
 }
 
+/** Strips an optional trailing `/v1` from an iRWKV API root so root-level routes like `/tokenize` resolve cleanly. */
+export function irwkvOriginUrl(baseUrl: string): string {
+  return baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
+}
+
 export async function countPrompt(prompt: string, config: RwkvConfig, fetcher: typeof fetch, signal?: AbortSignal | null): Promise<number> {
   const reqSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(120000)]) : AbortSignal.timeout(120000);
+  const isIrwkv = config.backend === "irwkv";
+  const url = isIrwkv ? irwkvOriginUrl(config.baseUrl) + "/tokenize" : config.baseUrl + "/tokens/count";
+  const payload = isIrwkv
+    ? { model: config.modelId, prompt, add_special_tokens: false }
+    : { text: prompt };
+  const label = isIrwkv ? "iRWKV" : "Lightning";
   const response = await fetchWithTransientRetry(
-    config.baseUrl + "/tokens/count",
-    { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${config.apiKey}` }, body: JSON.stringify({ text: prompt }), signal: reqSignal },
+    url,
+    { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${config.apiKey}` }, body: JSON.stringify(payload), signal: reqSignal },
     fetcher,
     reqSignal,
   );
-  if (!response.ok) throw new Error(`Lightning tokenizer returned HTTP ${response.status}.`);
+  if (!response.ok) throw new Error(`${label} tokenizer returned HTTP ${response.status}.`);
   const data = await response.json() as any;
-  const count = data.count ?? data.token_count ?? data.tokens;
-  if (!Number.isSafeInteger(count) || count < 1) throw new Error("Invalid Lightning token count.");
+  const count = data.count ?? data.token_count ?? (Array.isArray(data.tokens) ? data.tokens.length : data.tokens);
+  if (!Number.isSafeInteger(count) || count < 1) throw new Error(`Invalid ${label} token count.`);
   return count;
 }
 
@@ -173,15 +184,21 @@ export function trimLongThinking(thinkBody: string, maxChars = 2400): string {
   return `${head.trimEnd()}\n...\n${tail.trimStart()}`.trim();
 }
 
+// iRWKV accepts at most 4 server-side stop strings; scan the remainder locally with a lookbehind buffer.
+const IRWKV_SERVER_STOPS: readonly string[] = STOP_TEXTS.slice(0, 4);
+const IRWKV_STOP_HOLD = Math.max(...STOP_TEXTS.map(stop => stop.length)) - 1;
+
 interface SseStreamOutcome {
   abortedForLoop: boolean;
   abortReason?: "loop" | "budget" | "prose_loop";
+  localStopAborted?: boolean;
   requestId?: string;
   finish?: string;
   matchedStop?: string;
   thinkBody?: string;
   bufferedReasoning: string;
   reasoningFlushed: boolean;
+  usage?: { promptTokens?: number; completionTokens?: number };
 }
 
 interface SseStreamOptions {
@@ -192,11 +209,54 @@ interface SseStreamOptions {
   vocabPath?: string;
   streamIdleTimeoutMs: number;
   prefillTimeoutMs?: number;
+  engineLabel?: "Lightning" | "iRWKV";
+}
+
+interface LoopCheckState {
+  lastLoopCheckLen: number;
+  lastBudgetCheckLen: number;
+  lastProseLoopCheckLen: number;
+}
+
+function checkStreamLoopOrBudget(
+  parser: ContinuationParser,
+  options: SseStreamOptions,
+  state: LoopCheckState,
+): { abortReason: "loop" | "budget" | "prose_loop"; thinkBody?: string } | undefined {
+  if (options.detectThinkingLoop && parser.inThinking) {
+    const thinkBody = parser.raw.startsWith(">") ? parser.raw.slice(1) : parser.raw;
+    if (thinkBody.length >= 768 && thinkBody.length - state.lastLoopCheckLen >= 256) {
+      state.lastLoopCheckLen = thinkBody.length;
+      if (repeatedProse(thinkBody)) {
+        return { abortReason: "loop", thinkBody };
+      }
+    }
+    // Use a UTF-8-safe char floor (~1/3 of maxThinkingTokens) so CJK / 3-byte chars never overshoot by 2-3x.
+    const budgetCharFloor = Math.floor(options.maxThinkingTokens / 3);
+    if (options.maxThinkingTokens > 0 && thinkBody.length >= budgetCharFloor && thinkBody.length - state.lastBudgetCheckLen >= 256) {
+      state.lastBudgetCheckLen = thinkBody.length;
+      const thinkTokens = countTokensLocal(thinkBody, options.vocabPath) ?? estimateRwkvTokens(thinkBody);
+      if (thinkTokens >= options.maxThinkingTokens) {
+        return { abortReason: "budget", thinkBody };
+      }
+    }
+  } else if (options.detectProseLoop && !parser.inThinking) {
+    const closeIdx = parser.raw.indexOf("</think>");
+    const bodyText = closeIdx >= 0 ? parser.raw.slice(closeIdx + 8) : parser.raw;
+    if (bodyText.length >= 1024 && bodyText.length - state.lastProseLoopCheckLen >= 512) {
+      state.lastProseLoopCheckLen = bodyText.length;
+      if (repeatedProse(bodyText)) {
+        return { abortReason: "prose_loop" };
+      }
+    }
+  }
+  return undefined;
 }
 
 async function readChunkWithIdleTimeout(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   timeoutMs: number,
+  engineLabel = "Lightning",
 ): Promise<ReadableStreamReadResult<Uint8Array>> {
   if (timeoutMs <= 0) return reader.read();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -204,7 +264,7 @@ async function readChunkWithIdleTimeout(
     return await Promise.race([
       reader.read(),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`Lightning stream idle timeout after ${timeoutMs}ms; incomplete stream.`)), timeoutMs);
+        timer = setTimeout(() => reject(new Error(`${engineLabel} stream idle timeout after ${timeoutMs}ms; incomplete stream.`)), timeoutMs);
       }),
     ]);
   } finally {
@@ -221,9 +281,7 @@ async function consumeLightningSseStream(
 ): Promise<SseStreamOutcome> {
   const decoder = new TextDecoder();
   let buffer = "", requestId: string | undefined, finish: string | undefined, matchedStop: string | undefined, done = false;
-  let lastLoopCheckLen = 0;
-  let lastBudgetCheckLen = 0;
-  let lastProseLoopCheckLen = 0;
+  const loopState: LoopCheckState = { lastLoopCheckLen: 0, lastBudgetCheckLen: 0, lastProseLoopCheckLen: 0 };
   let receivedAnyChunk = false;
   let bufferedReasoning = "";
   let reasoningFlushed = !options.bufferThinking;
@@ -252,7 +310,7 @@ async function consumeLightningSseStream(
     const idleMs = receivedAnyChunk
       ? options.streamIdleTimeoutMs
       : (options.prefillTimeoutMs ?? options.streamIdleTimeoutMs);
-    const next = await readChunkWithIdleTimeout(reader, idleMs);
+    const next = await readChunkWithIdleTimeout(reader, idleMs, "Lightning");
     if (next.done) break;
     receivedAnyChunk = true;
     buffer = (buffer + decoder.decode(next.value, { stream: true })).replaceAll("\r\n", "\n");
@@ -277,31 +335,10 @@ async function consumeLightningSseStream(
         if (choice.finish_reason) { finish = choice.finish_reason; matchedStop = choice.matched_stop; }
       }
       if (!parser.inThinking && !reasoningFlushed) flushBufferedReasoning();
-      if (options.detectThinkingLoop && !done && !finish && parser.inThinking) {
-        const thinkBody = parser.raw.startsWith(">") ? parser.raw.slice(1) : parser.raw;
-        if (thinkBody.length >= 768 && thinkBody.length - lastLoopCheckLen >= 256) {
-          lastLoopCheckLen = thinkBody.length;
-          if (repeatedProse(thinkBody)) {
-            return { abortedForLoop: true, abortReason: "loop", requestId, thinkBody, bufferedReasoning, reasoningFlushed };
-          }
-        }
-        // Use a UTF-8-safe char floor (~1/3 of maxThinkingTokens) so CJK / 3-byte chars never overshoot by 2-3x.
-        const budgetCharFloor = Math.floor(options.maxThinkingTokens / 3);
-        if (options.maxThinkingTokens > 0 && thinkBody.length >= budgetCharFloor && thinkBody.length - lastBudgetCheckLen >= 256) {
-          lastBudgetCheckLen = thinkBody.length;
-          const thinkTokens = countTokensLocal(thinkBody, options.vocabPath) ?? estimateRwkvTokens(thinkBody);
-          if (thinkTokens >= options.maxThinkingTokens) {
-            return { abortedForLoop: true, abortReason: "budget", requestId, thinkBody, bufferedReasoning, reasoningFlushed };
-          }
-        }
-      } else if (options.detectProseLoop && !done && !finish && !parser.inThinking) {
-        const closeIdx = parser.raw.indexOf("</think>");
-        const bodyText = closeIdx >= 0 ? parser.raw.slice(closeIdx + 8) : parser.raw;
-        if (bodyText.length >= 1024 && bodyText.length - lastProseLoopCheckLen >= 512) {
-          lastProseLoopCheckLen = bodyText.length;
-          if (repeatedProse(bodyText)) {
-            return { abortedForLoop: true, abortReason: "prose_loop", requestId, bufferedReasoning, reasoningFlushed };
-          }
+      if (!done && !finish) {
+        const hit = checkStreamLoopOrBudget(parser, options, loopState);
+        if (hit) {
+          return { abortedForLoop: true, abortReason: hit.abortReason, requestId, thinkBody: hit.thinkBody, bufferedReasoning, reasoningFlushed };
         }
       }
     }
@@ -311,6 +348,174 @@ async function consumeLightningSseStream(
   // 'stop', but without matched_stop; it must not authorize tools.
   if (finish === "stop" && matchedStop === undefined) throw new Error("Lightning stopped without a configured text boundary; tool execution refused.");
   return { abortedForLoop: false, requestId, finish, matchedStop, bufferedReasoning, reasoningFlushed };
+}
+
+async function consumeIrwkvSseStream(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  parser: ContinuationParser,
+  options: SseStreamOptions,
+  onDelta: (delta: Record<string, unknown>) => void,
+  onRequestId: (id: string) => void,
+): Promise<SseStreamOutcome> {
+  const decoder = new TextDecoder();
+  let buffer = "", requestId: string | undefined, finish: string | undefined, matchedStop: string | undefined, done = false;
+  let pending = "";
+  let usage: { promptTokens?: number; completionTokens?: number } | undefined;
+  const loopState: LoopCheckState = { lastLoopCheckLen: 0, lastBudgetCheckLen: 0, lastProseLoopCheckLen: 0 };
+  let receivedAnyChunk = false;
+  let bufferedReasoning = "";
+  let reasoningFlushed = !options.bufferThinking;
+  const flushBufferedReasoning = () => {
+    if (!reasoningFlushed) {
+      reasoningFlushed = true;
+      if (bufferedReasoning) {
+        onDelta({ reasoning_content: bufferedReasoning });
+        bufferedReasoning = "";
+      }
+    }
+  };
+  const emitDelta = (delta: Record<string, unknown>) => {
+    if (options.bufferThinking && !reasoningFlushed) {
+      if (typeof delta.reasoning_content === "string") {
+        bufferedReasoning += delta.reasoning_content;
+        if (!parser.inThinking) flushBufferedReasoning();
+        return;
+      }
+      if (!parser.inThinking) flushBufferedReasoning();
+    }
+    onDelta(delta);
+  };
+  while (true) {
+    const idleMs = receivedAnyChunk
+      ? options.streamIdleTimeoutMs
+      : (options.prefillTimeoutMs ?? options.streamIdleTimeoutMs);
+    const next = await readChunkWithIdleTimeout(reader, idleMs, "iRWKV");
+    if (next.done) break;
+    receivedAnyChunk = true;
+    buffer = (buffer + decoder.decode(next.value, { stream: true })).replaceAll("\r\n", "\n");
+    let boundary: number;
+    while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+      const frame = buffer.slice(0, boundary); buffer = buffer.slice(boundary + 2);
+      const data = frame.split("\n").filter(l => l.startsWith("data:")).map(l => l.slice(5).trimStart()).join("\n");
+      if (!data) continue;
+      if (data === "[DONE]") { done = true; continue; }
+      let event: any;
+      try {
+        event = JSON.parse(data);
+      } catch {
+        throw new Error("Incomplete iRWKV stream; malformed SSE frame.");
+      }
+      if (event.error) throw new Error(typeof event.error === "string" ? event.error : event.error.message ?? "iRWKV generation error.");
+      if (done) throw new Error("Unexpected content after generation finished.");
+      if (event.id) { requestId = event.id; onRequestId(event.id); }
+      if (event.usage && typeof event.usage === "object") {
+        const promptTokens = Number.isSafeInteger(event.usage.prompt_tokens) && event.usage.prompt_tokens >= 0 ? event.usage.prompt_tokens : undefined;
+        const completionTokens = Number.isSafeInteger(event.usage.completion_tokens) && event.usage.completion_tokens >= 0 ? event.usage.completion_tokens : undefined;
+        if (promptTokens !== undefined || completionTokens !== undefined) usage = { promptTokens, completionTokens };
+      }
+      const choices = event.choices ?? [];
+      if (finish && choices.length > 0) throw new Error("Unexpected content after generation finished.");
+      for (const choice of choices) {
+        if (choice.index !== 0 || choice.delta?.tool_calls) throw new Error("Expected one raw text continuation.");
+        if (matchedStop === undefined && typeof choice.text === "string" && choice.text.length > 0) {
+          pending += choice.text;
+          let stopBoundary = pending.length;
+          for (const stop of STOP_TEXTS) {
+            const idx = pending.indexOf(stop);
+            if (idx >= 0 && idx < stopBoundary) {
+              stopBoundary = idx;
+              matchedStop = stop;
+            }
+          }
+          if (matchedStop !== undefined) {
+            pending = pending.slice(0, stopBoundary);
+            if (!IRWKV_SERVER_STOPS.includes(matchedStop)) {
+              for (const delta of parser.push(pending + matchedStop)) emitDelta(delta);
+              pending = "";
+              if (!parser.inThinking && !reasoningFlushed) flushBufferedReasoning();
+              return {
+                abortedForLoop: false,
+                localStopAborted: true,
+                requestId,
+                finish: "stop",
+                matchedStop,
+                bufferedReasoning,
+                reasoningFlushed,
+              };
+            }
+          }
+        }
+        if (choice.finish_reason) {
+          finish = choice.finish_reason;
+          if (choice.stop_reason === 0) matchedStop ??= "<EOD>";
+          else if (typeof choice.stop_reason === "string" && STOP_TEXTS.includes(choice.stop_reason)) matchedStop ??= choice.stop_reason;
+        }
+        if (!finish && matchedStop === undefined && pending.length > IRWKV_STOP_HOLD) {
+          const safe = pending.slice(0, -IRWKV_STOP_HOLD);
+          pending = pending.slice(-IRWKV_STOP_HOLD);
+          for (const delta of parser.push(safe)) emitDelta(delta);
+        }
+      }
+      if (!parser.inThinking && !reasoningFlushed) flushBufferedReasoning();
+      if (!done && !finish) {
+        const hit = checkStreamLoopOrBudget(parser, options, loopState);
+        if (hit) {
+          return { abortedForLoop: true, abortReason: hit.abortReason, requestId, thinkBody: hit.thinkBody, bufferedReasoning, reasoningFlushed };
+        }
+      }
+    }
+  }
+  if (!done || !finish || buffer.trim()) throw new Error("Incomplete iRWKV stream; tool execution refused.");
+  const validFinish = finish === "stop" ? matchedStop !== undefined : finish === "length" && matchedStop === undefined;
+  if (!validFinish) throw new Error("iRWKV stopped without a configured text boundary; tool execution refused.");
+  const tail = pending + (matchedStop ?? "");
+  if (tail) for (const delta of parser.push(tail)) emitDelta(delta);
+  if (!parser.inThinking && !reasoningFlushed) flushBufferedReasoning();
+  return { abortedForLoop: false, requestId, finish, matchedStop, bufferedReasoning, reasoningFlushed, usage };
+}
+
+function buildContinuationRequest(
+  config: RwkvConfig,
+  promptText: string,
+  maxTokens: number,
+  wire: Record<string, unknown>,
+): { url: string; body: Record<string, unknown> } {
+  if (config.backend === "irwkv") {
+    const presence = Number(wire.alpha_presence ?? 0);
+    const frequency = Number(wire.alpha_frequency ?? 0);
+    if (presence < -2 || presence > 2) throw new Error(`iRWKV presence_penalty must be in [-2, 2], got ${presence}.`);
+    if (frequency < -2 || frequency > 2) throw new Error(`iRWKV frequency_penalty must be in [-2, 2], got ${frequency}.`);
+    return {
+      url: config.baseUrl + "/completions",
+      body: {
+        model: config.modelId,
+        prompt: promptText,
+        stream: true,
+        stream_options: { include_usage: true },
+        max_tokens: maxTokens,
+        stop: IRWKV_SERVER_STOPS,
+        include_stop_str_in_output: true,
+        ignore_eos: true,
+        stop_token_ids: [0],
+        add_special_tokens: false,
+        temperature: wire.temperature,
+        top_p: wire.top_p,
+        top_k: wire.top_k,
+        presence_penalty: presence,
+        frequency_penalty: frequency,
+        penalty_decay: wire.alpha_decay,
+        ...(config.sessionId ? { session_id: config.sessionId } : {}),
+      },
+    };
+  }
+  return {
+    url: config.baseUrl + "/batch/completions",
+    body: {
+      ...wire,
+      contents: [promptText],
+      max_tokens: maxTokens,
+    },
+  };
 }
 
 /** Local fetch adapter: the remote server receives only raw continuation text. */
@@ -354,13 +559,19 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
     if (wire.temperature === 0) { wire.temperature = 1; wire.top_k = 1; wire.top_p = 1; wire.alpha_presence = 0; wire.alpha_frequency = 0; }
     let controller = new AbortController();
     let signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
-    const headers = config.sessionId ? mergeHeader(init.headers, "X-RWKV-Session-Id", config.sessionId) : init.headers;
-    // The pinned batch route enables the engine's native prefix cache, including
-    // for one prompt. Send full history: the engine restores a matching snapshot
-    // and prefills only its token suffix. Chat's compatibility route bypasses it.
+    const isIrwkv = config.backend === "irwkv";
+    const engineLabel: "Lightning" | "iRWKV" = isIrwkv ? "iRWKV" : "Lightning";
+    if (isIrwkv && ["adapter_id", "adapter_version", "adapter_scale", "state_id"].some(k => wire[k] !== undefined)) {
+      throw new Error("iRWKV does not support Lightning adapter or state IDs.");
+    }
+    const headers = !isIrwkv && config.sessionId ? mergeHeader(init.headers, "X-RWKV-Session-Id", config.sessionId) : init.headers;
+    const consumeSse = isIrwkv ? consumeIrwkvSseStream : consumeLightningSseStream;
+    // Lightning's batch route enables the native prefix cache even for a single prompt;
+    // iRWKV uses OpenAI-style raw `/v1/completions` with `add_special_tokens: false`.
+    const initialReq = buildContinuationRequest(config, prompt, max, wire);
     const response = await fetchWithTransientRetry(
-      config.baseUrl + "/batch/completions",
-      { ...init, headers, body: JSON.stringify(wire), signal },
+      initialReq.url,
+      { ...init, headers, body: JSON.stringify(initialReq.body), signal },
       fetcher,
       signal,
     );
@@ -371,8 +582,8 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
     let activeReader = response.body.getReader();
     async function cancelNative() {
       controller.abort();
-      // Never issue the server's global stop; cancel this request ID only.
-      if (requestId && !finished && !stopSent) {
+      // Never issue the server's global stop; cancel this request ID only (Lightning only; iRWKV aborts on socket close).
+      if (!isIrwkv && requestId && !finished && !stopSent) {
         stopSent = true;
         await fetcher(config.baseUrl + "/server/stop", { method: "POST", headers, body: JSON.stringify({ request_id: requestId }), signal: AbortSignal.timeout(5000) }).catch(() => {});
       }
@@ -393,7 +604,7 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
             if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) emittedToolCalls = true;
             send(chunk(delta));
           };
-          let outcome = await consumeLightningSseStream(
+          let outcome = await consumeSse(
             activeReader,
             activeParser,
             {
@@ -404,11 +615,16 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
               vocabPath: config.vocabPath,
               streamIdleTimeoutMs,
               prefillTimeoutMs,
+              engineLabel,
             },
             emitStreamDelta,
             id => { requestId = id; },
           );
           if (cancelled) return;
+          if (outcome.localStopAborted) {
+            controller.abort();
+            await activeReader.cancel().catch(() => {});
+          }
           let closedThink = "";
           let closedThinkTokens = 0;
           let salvagedProseLoop = false;
@@ -418,7 +634,7 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
             if (emittedToolCalls) {
               salvagedProseLoop = true;
             } else {
-              throw new Error("Lightning prose repetition loop aborted.");
+              throw new Error(`${engineLabel} prose repetition loop aborted.`);
             }
           }
           if (!salvagedProseLoop && outcome.abortedForLoop) {
@@ -426,12 +642,12 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
             await activeReader.cancel().catch(() => {});
             activeReader.releaseLock();
             if (cancelled || init.signal?.aborted) throw new Error("Request aborted.");
-            // On a non-looping budget hit, close in-place to preserve 100% of Lightning's prefix cache;
+            // On a non-looping budget hit, close in-place to preserve 100% of prefix cache;
             // on a repetition loop, excise the repeated tail so continuation does not re-enter the loop.
             const trimmedThink = outcome.abortReason === "budget"
               ? (outcome.thinkBody ?? "").replace(/<\/?think>/gi, "").trimEnd()
               : trimRepeatedThinking(outcome.thinkBody ?? "");
-            // Emit ONLY the finalized thinking so pi-ai history, StallDetector, and Lightning's prefix cache stay byte-identical.
+            // Emit ONLY the finalized thinking so pi-ai history, StallDetector, and prefix cache stay byte-identical.
             if (trimmedThink) send(chunk({ reasoning_content: trimmedThink }));
             closedThink = `>${trimmedThink}</think>\n`;
             closedThinkTokens = await countFast(closedThink, config, fetcher, init.signal);
@@ -448,14 +664,13 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
             // Post-</think> continuation generates structured actions/answers; lower repetition penalties to protect JSON/code verbatim accuracy.
             const contWire: Record<string, unknown> = {
               ...wire,
-              contents: [prompt + closedThink],
-              max_tokens: contMax,
               alpha_presence: Math.min(Number(wire.alpha_presence ?? 0), 0.1),
               alpha_frequency: 0,
             };
+            const contReq = buildContinuationRequest(config, prompt + closedThink, contMax, contWire);
             const contResp = await fetchWithTransientRetry(
-              config.baseUrl + "/batch/completions",
-              { ...init, headers, body: JSON.stringify(contWire), signal },
+              contReq.url,
+              { ...init, headers, body: JSON.stringify(contReq.body), signal },
               fetcher,
               signal,
             );
@@ -463,10 +678,10 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
               await contResp.body?.cancel().catch(() => {});
               throw new Error("Request aborted.");
             }
-            if (!contResp.ok || !contResp.body) throw new Error(`Lightning continuation returned HTTP ${contResp.status}.`);
+            if (!contResp.ok || !contResp.body) throw new Error(`${engineLabel} continuation returned HTTP ${contResp.status}.`);
             activeReader = contResp.body.getReader();
             activeParser = new ContinuationParser(false, chat.tools ?? [], chat.tool_choice ?? "auto", format, config.toolCallRecovery);
-            outcome = await consumeLightningSseStream(
+            outcome = await consumeSse(
               activeReader,
               activeParser,
               {
@@ -477,18 +692,23 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
                 vocabPath: config.vocabPath,
                 streamIdleTimeoutMs,
                 prefillTimeoutMs,
+                engineLabel,
               },
               emitStreamDelta,
               id => { requestId = id; },
             );
             if (cancelled) return;
+            if (outcome.localStopAborted) {
+              controller.abort();
+              await activeReader.cancel().catch(() => {});
+            }
             if (outcome.abortedForLoop && outcome.abortReason === "prose_loop") {
               await cancelNative();
               await activeReader.cancel().catch(() => {});
               if (emittedToolCalls) {
                 salvagedProseLoop = true;
               } else {
-                throw new Error("Lightning prose repetition loop aborted.");
+                throw new Error(`${engineLabel} prose repetition loop aborted.`);
               }
             }
           } else if (!salvagedProseLoop && !outcome.reasoningFlushed && outcome.bufferedReasoning) {
@@ -500,7 +720,9 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
             : activeParser.finish(outcome.finish!, outcome.matchedStop);
           // Text-stop tokens were generated and consumed by the native model,
           // even though their display suffix is removed by the client parser.
-          const tailTokens = generated ? await countFast(generated, config, fetcher, signal) : 0;
+          const tailTokens = outcome.usage?.completionTokens !== undefined
+            ? outcome.usage.completionTokens
+            : (generated ? await countFast(generated, config, fetcher, init.signal) : 0);
           if (cancelled) return;
           const completionTokens = closedThinkTokens + tailTokens;
           for (const delta of parsed.deltas) send(chunk(delta));

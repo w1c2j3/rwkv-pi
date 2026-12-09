@@ -57,8 +57,14 @@ trap 'rm -r -- "$transfer"' EXIT
 if [[ "$mode" == harness ]]; then
   node --env-file-if-exists="$root/.env" --input-type=module -e '
     import { writeFileSync } from "node:fs";
-    const names = ["RWKV_BASE_URL", "RWKV_MODEL", "RWKV_API_KEY", "RWKV_CONTEXT_WINDOW",
-      "RWKV_MAX_TOKENS", "RWKV_IRWKV_URL", "RWKV_IRWKV_API_KEY"];
+    const names = [
+      "RWKV_BACKEND", "RWKV_BASE_URL", "RWKV_MODEL", "RWKV_API_KEY",
+      "RWKV_CONTEXT_WINDOW", "RWKV_MAX_TOKENS", "RWKV_MAX_THINKING_TOKENS",
+      "RWKV_LOCAL_TOKENIZER", "RWKV_HISTORY_MODE", "RWKV_THINKING_HISTORY",
+      "RWKV_TEMPERATURE", "RWKV_TOP_P", "RWKV_TOP_K",
+      "RWKV_ALPHA_PRESENCE", "RWKV_ALPHA_FREQUENCY", "RWKV_ALPHA_DECAY",
+      "RWKV_IRWKV_URL", "RWKV_IRWKV_API_KEY",
+    ];
     writeFileSync(process.argv[1], JSON.stringify(Object.fromEntries(names.map(name => [name, process.env[name]]))), { mode: 0o600 });
   ' "$transfer/config.json"
 fi

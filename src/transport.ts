@@ -3,7 +3,7 @@ import { Agent, fetch as undiciFetch } from "undici";
 import type { ProviderStreams } from "@earendil-works/pi-ai";
 import { isToolErrorObservation, REPEAT_GUARD_PREFIX, repeatedToolFailure, TARGET_GUARD_PREFIX, WORKLIST_SPIN_PREFIX } from "./loop-guard.js";
 import { computeFoldedUnreadPaths, foldAutoFoldRequest, setFoldedUnreadPaths } from "./auto-fold.js";
-import type { RwkvConfig, ThinkingHistoryMode } from "./config.js";
+import { isContinuationBackend, type RwkvConfig, type ThinkingHistoryMode } from "./config.js";
 import { foldEpochRequest } from "./epoch.js";
 import { lightningFetch } from "./lightning.js";
 import { countTokensLocal } from "./local-tokenizer.js";
@@ -231,7 +231,7 @@ export function withRwkvTransport(
       : undefined;
     return api[method](model, context, {
       ...options, timeoutMs: options?.timeoutMs ?? timeoutMs,
-      fetch: effectiveConfig?.backend === "lightning" ? lightningFetch(effectiveConfig, options?.fetch ?? rwkvFetch) : options?.fetch ?? rwkvFetch,
+      fetch: effectiveConfig && isContinuationBackend(effectiveConfig.backend) ? lightningFetch(effectiveConfig, options?.fetch ?? rwkvFetch) : options?.fetch ?? rwkvFetch,
       onPayload: async (payload, requestModel) => {
         const failure = repeatedToolFailure(context.messages, repeatFailureLimit);
         // Throw inside pi-ai's stream error handling, before sending another request.

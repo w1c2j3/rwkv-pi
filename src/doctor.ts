@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { loadEnvFile } from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { readConfig, requireDataRoot, type RwkvConfig } from "./config.js";
+import { isContinuationBackend, readConfig, requireDataRoot, type RwkvConfig } from "./config.js";
 import { countPrompt } from "./lightning.js";
 import { sha256 } from "./provenance.js";
 import { applyProfile, configuredByEnv, readProfile } from "./profile.js";
@@ -104,17 +104,28 @@ async function engineChecks(config: RwkvConfig, root: string, fetcher: typeof fe
   try {
     const response = await fetcher(config.baseUrl + "/models", { headers, signal: AbortSignal.timeout(15000) });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const ids = ((await response.json() as { data?: { id?: string }[] }).data ?? []).map(model => model.id);
+    const models = (await response.json() as { data?: { id?: string; max_model_len?: number }[] }).data ?? [];
+    const ids = models.map(model => model.id);
     checks.push(ids.length === 0 || ids.includes(config.modelId)
       ? { name: "engine", status: "ok", detail: `${config.baseUrl} serves ${ids.join(", ") || "(unnamed)"}` }
       : { name: "engine", status: "warn", detail: `${config.baseUrl} serves ${ids.join(", ")}; RWKV_MODEL is ${config.modelId}` });
+    const matched = models.find(model => model.id === config.modelId) ?? (models.length === 1 ? models[0] : undefined);
+    const maxModelLen = matched?.max_model_len;
+    if (typeof maxModelLen === "number" && Number.isSafeInteger(maxModelLen) && maxModelLen > 0 && config.contextWindow > maxModelLen) {
+      checks.push({
+        name: "context window",
+        status: "warn",
+        detail: `RWKV_CONTEXT_WINDOW (${config.contextWindow}) exceeds served max_model_len (${maxModelLen}); set RWKV_CONTEXT_WINDOW=${maxModelLen}`,
+      });
+    }
   } catch (error) {
     checks.push({ name: "engine", status: "fail", detail: `${config.baseUrl}/models: ${(error as Error).message}` });
     return checks;
   }
   try {
     const served = await countPrompt(PROBE, config, fetcher);
-    let detail = `/v1/tokens/count = ${served}`, status: Status = "ok";
+    const route = config.backend === "irwkv" ? "/tokenize" : "/v1/tokens/count";
+    let detail = `${route} = ${served}`, status: Status = "ok";
     if (existsSync(nativeTokenizerPaths(root).binary)) {
       const local = nativeTokenize(PROBE, root).length;
       if (local !== served) { status = "fail"; detail += `, offline native build = ${local}: packing and serving disagree`; }
@@ -131,12 +142,12 @@ export async function runDoctor(options: { env?: NodeJS.ProcessEnv; offline?: bo
   let config: RwkvConfig | undefined;
   try {
     config = readConfig(env);
-    checks.push(config.backend === "lightning"
-      ? { name: "config", status: "ok", detail: `${config.modelId} @ ${config.baseUrl}, ${config.toolFormat}, ctx ${config.contextWindow}, out ${config.maxTokens}` }
-      : { name: "config", status: "fail", detail: "RWKV_BACKEND must be lightning for RWKV (Lightning-native tokenizer only)" });
+    checks.push(isContinuationBackend(config.backend)
+      ? { name: "config", status: "ok", detail: `${config.backend}: ${config.modelId} @ ${config.baseUrl}, ${config.toolFormat}, ctx ${config.contextWindow}, out ${config.maxTokens}` }
+      : { name: "config", status: "fail", detail: "RWKV_BACKEND must be lightning or irwkv for RWKV (Lightning-native tokenizer only)" });
   } catch (error) { checks.push({ name: "config", status: "fail", detail: (error as Error).message }); }
   checks.push(dataRootCheck(env), sandboxCheck());
-  if (!options.offline && config?.backend === "lightning") checks.push(...await engineChecks(config, root, options.fetch ?? fetch));
+  if (!options.offline && config && isContinuationBackend(config.backend)) checks.push(...await engineChecks(config, root, options.fetch ?? fetch));
   return checks;
 }
 

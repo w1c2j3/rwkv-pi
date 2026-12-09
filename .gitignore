@@ -52,12 +52,11 @@
 !/scripts/build-lightning-tokenizer.mjs
 !/scripts/build-stage1cde-6p5b.py
 !/scripts/check-code-only.py
+!/scripts/harness-macos-guest.sh
+!/scripts/harness-macos.sh
 !/scripts/install-lightning.py
 !/scripts/install.sh
-!/scripts/harness-macos.sh
-!/scripts/harness-macos-guest.sh
 !/scripts/macos-lima.yaml
-!/scripts/irwkv-bridge.mjs
 !/scripts/quickstart-linux.sh
 !/scripts/quickstart-windows.ps1
 !/scripts/run-pi-source.mjs
@@ -136,6 +135,7 @@
 !/test/harness.test.mjs
 !/test/helpers/mock-server.mjs
 !/test/integration.test.mjs
+!/test/irwkv.test.mjs
 !/test/lightning.test.mjs
 !/test/loop-guard.test.mjs
 !/test/online-rl.test.mjs
@@ -204,4 +204,3 @@
 !/conformance/rwkv-pi-xml-continuation-v3/tokens.json
 !/assets/
 !/assets/rwkv_vocab_v20230424.txt
-!/test/irwkv-bridge.test.mjs

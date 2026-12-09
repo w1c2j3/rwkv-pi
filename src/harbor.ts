@@ -11,7 +11,7 @@ import {
   type ResourceLoader, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { isFoldedUnreadPath, setFoldedUnreadPaths } from "./auto-fold.js";
-import { readConfig, type RwkvConfig } from "./config.js";
+import { isContinuationBackend, readConfig, type RwkvConfig } from "./config.js";
 import { repeatedIdenticalCall, repeatedTargetFailure, repeatedWorklistSpin } from "./loop-guard.js";
 import { promptVersion } from "./prompt.js";
 import { runtimeProvenance } from "./provenance.js";
@@ -1124,7 +1124,7 @@ export interface HarborBenchmarkOptions {
 }
 
 function isInfraTransportError(message: string): boolean {
-  return /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EPIPE|UND_ERR_CONNECT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|fetch failed|socket hang up|The operation was aborted due to timeout|Request timed out|Incomplete Lightning stream|Lightning stream idle timeout|Lightning (?:tokenizer|continuation) returned HTTP 5\d\d|\bHTTP 5\d\d\b|^(?:502|503|504)\b|\b(?:502|503|504)\b.*(?:Bad Gateway|Service Unavailable|Gateway Timeout|status|error)/i.test(message);
+  return /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EPIPE|UND_ERR_CONNECT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|fetch failed|socket hang up|The operation was aborted due to timeout|Request timed out|Incomplete (?:Lightning|iRWKV) stream|(?:Lightning|iRWKV) stream idle timeout|(?:Lightning|iRWKV) (?:tokenizer|continuation) returned HTTP 5\d\d|\bHTTP 5\d\d\b|^(?:502|503|504)\b|\b(?:502|503|504)\b.*(?:Bad Gateway|Service Unavailable|Gateway Timeout|status|error)/i.test(message);
 }
 
 function assistantText(msg: AssistantMessage | undefined): string {
@@ -1348,7 +1348,7 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
   const effectiveHistoryMode = options.historyMode ?? baseConfig.historyMode;
   const piTools = parseToolList(options.tools ?? DEFAULT_PI_TOOLS);
   const endpointsList = options.endpoints?.length ? [...options.endpoints] : [baseConfig.baseUrl];
-  const pool = new EndpointPool(endpointsList);
+  const pool = new EndpointPool(endpointsList, { ...process.env, RWKV_BACKEND: baseConfig.backend });
   const outputDir = resolve(options.outputDir);
   await mkdir(join(outputDir, "trials"), { recursive: true });
 
@@ -1582,7 +1582,7 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
         }
         const updated = await prevPayload?.(payload, reqModel);
         const request: Record<string, unknown> = (updated ?? payload) as Record<string, unknown>;
-        const preparedRequest = trialConfig.backend === "lightning"
+        const preparedRequest = isContinuationBackend(trialConfig.backend)
           ? (await budgetRwkvRequest(request, trialConfig, stepBudgetController.signal)).request
           : request;
         turnRequests++;

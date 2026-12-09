@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createProvider, type Model, type Provider } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
-import { readConfig, type RwkvConfig } from "./config.js";
+import { isContinuationBackend, readConfig, type RwkvConfig } from "./config.js";
 import { withRwkvTransport } from "./transport.js";
 
 export { readConfig, type RwkvConfig } from "./config.js";
@@ -67,7 +67,7 @@ export function createRwkvProvider(
   );
   const built = Object.assign(createProvider({
     id: "rwkv",
-    name: config.backend === "lightning" ? "RWKV / Lightning CUDA" : "RWKV / OpenAI compatibility",
+    name: config.backend === "lightning" ? "RWKV / Lightning CUDA" : config.backend === "irwkv" ? "RWKV / iRWKV" : "RWKV / OpenAI compatibility",
     baseUrl: config.baseUrl,
     auth: {
       apiKey: {
@@ -84,7 +84,7 @@ export function createRwkvProvider(
     models: [createRwkvModel(config)],
     api,
   }), { rwkvPiSessionId: sessionId, rwkvPiToolFormat: config.toolFormat, rwkvPiRepeatFailureLimit: config.repeatFailureLimit,
-    rwkvPiToolCallRecovery: config.backend === "lightning" && config.toolCallRecovery, rwkvPiIdenticalCallLimit: config.identicalCallLimit,
+    rwkvPiToolCallRecovery: isContinuationBackend(config.backend) && config.toolCallRecovery, rwkvPiIdenticalCallLimit: config.identicalCallLimit,
     rwkvPiTargetFailureLimit: config.targetFailureLimit, rwkvPiToolTolerance: config.toolTolerance,
     rwkvPiHistoryMode: config.historyMode, rwkvPiTransportFolded: true,
     rwkvPiHistoryModeOverride: undefined as RwkvConfig["historyMode"] | undefined,

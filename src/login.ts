@@ -58,18 +58,21 @@ export async function runAccountCommand(command: string, args: string[]): Promis
     return;
   }
   const { values: v } = parseArgs({ args, options: {
-    url: { type: "string" }, key: { type: "string" }, "key-file": { type: "string" }, model: { type: "string" },
+    url: { type: "string" }, key: { type: "string" }, "key-file": { type: "string" }, backend: { type: "string" }, model: { type: "string" },
     "adapter-id": { type: "string" }, "adapter-version": { type: "string" }, "adapter-scale": { type: "string" },
     "context-window": { type: "string" }, "max-tokens": { type: "string" }, name: { type: "string" },
   } });
   const key = v.key ?? (v["key-file"] ? readFileSync(v["key-file"], "utf8").trim() : undefined);
   if (!v.url || !key) throw new Error("rwkv-pi token needs --url and --key or --key-file.");
+  if (v.backend !== undefined && v.backend !== "lightning" && v.backend !== "irwkv") {
+    throw new Error("--backend must be lightning or irwkv.");
+  }
   if ((v["adapter-version"] !== undefined || v["adapter-scale"] !== undefined) && !v["adapter-id"]) {
     throw new Error("--adapter-id is required when --adapter-version or --adapter-scale is set.");
   }
   const numOpt = (s?: string) => (s === undefined ? undefined : (s.trim() ? Number(s) : Number.NaN));
   console.log(encodeToken({
-    url: v.url, key, model: v.model, name: v.name,
+    url: v.url, key, ...(v.backend ? { backend: v.backend } : {}), model: v.model, name: v.name,
     contextWindow: numOpt(v["context-window"]), maxTokens: numOpt(v["max-tokens"]),
     adapter: v["adapter-id"] ? { id: v["adapter-id"], version: v["adapter-version"], scale: numOpt(v["adapter-scale"]) } : undefined,
   }));

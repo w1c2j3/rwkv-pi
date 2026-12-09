@@ -3,6 +3,12 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
 export type ThinkingHistoryMode = "strip-all" | "keep-last-1" | "full";
+export type RwkvBackend = "lightning" | "irwkv" | "openai";
+
+/** True for raw text-continuation RWKV engines that use the shared client renderer and parser. */
+export function isContinuationBackend(backend: RwkvBackend): backend is "lightning" | "irwkv" {
+  return backend === "lightning" || backend === "irwkv";
+}
 
 export interface RwkvSamplingConfig {
   temperature?: number;
@@ -14,7 +20,7 @@ export interface RwkvSamplingConfig {
 }
 
 export interface RwkvConfig {
-  backend: "lightning" | "openai";
+  backend: RwkvBackend;
   baseUrl: string;
   modelId: string;
   apiKey: string;
@@ -139,19 +145,21 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw new Error("RWKV_BASE_URL must use http(s) without credentials, query parameters, or fragments.");
   }
-  if (url.pathname.replace(/\/+$/, "").endsWith("/chat/completions")) {
-    throw new Error("RWKV_BASE_URL must point to the API root (for example /v1), not /chat/completions.");
+  const trimmedPath = url.pathname.replace(/\/+$/, "");
+  if (trimmedPath.endsWith("/chat/completions") || trimmedPath.endsWith("/completions") || trimmedPath.endsWith("/responses")) {
+    throw new Error("RWKV_BASE_URL must point to the API root (for example /v1), not an endpoint path.");
   }
 
   const positiveInteger = (name: string, fallback: number) => envInteger(env, name, fallback, 1);
   const contextWindow = positiveInteger("RWKV_CONTEXT_WINDOW", 131072);
   const backend = env.RWKV_BACKEND?.trim() || "lightning";
-  if (!["lightning", "openai"].includes(backend)) throw new Error("RWKV_BACKEND must be lightning or openai.");
-  const toolFormat = env.RWKV_TOOL_FORMAT?.trim() || (backend === "lightning" ? "xml" : "native");
-  if (backend === "lightning" ? !["xml", "json"].includes(toolFormat) : toolFormat !== "native") throw new Error("Lightning requires client XML or JSON parsing; legacy OpenAI requires native tool calls.");
+  if (!["lightning", "irwkv", "openai"].includes(backend)) throw new Error("RWKV_BACKEND must be lightning, irwkv, or openai.");
+  const continuation = isContinuationBackend(backend as RwkvBackend);
+  const toolFormat = env.RWKV_TOOL_FORMAT?.trim() || (continuation ? "xml" : "native");
+  if (continuation ? !["xml", "json"].includes(toolFormat) : toolFormat !== "native") throw new Error("Lightning and iRWKV require client XML or JSON parsing; legacy OpenAI requires native tool calls.");
   const promptTemplate = env.RWKV_PROMPT_TEMPLATE?.trim() || (toolFormat === "json" ? "json" : "xml");
   if (!["xml", "json", "g1"].includes(promptTemplate)) throw new Error("RWKV_PROMPT_TEMPLATE must be xml, json or g1.");
-  if (backend === "lightning" && promptTemplate !== toolFormat) throw new Error("Lightning prompt template must match its tool format.");
+  if (continuation && promptTemplate !== toolFormat) throw new Error("Lightning and iRWKV prompt template must match tool format.");
   const maxTokens = positiveInteger("RWKV_MAX_TOKENS", 16384);
   const repeatFailureLimit = envInteger(env, "RWKV_REPEAT_FAILURE_LIMIT", 3, 0);
   if (repeatFailureLimit === 1) throw new Error("RWKV_REPEAT_FAILURE_LIMIT must be 0 (disabled) or an integer >= 2.");
@@ -184,6 +192,10 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
     throw new Error("RWKV_MAX_TOKENS must be smaller than RWKV_CONTEXT_WINDOW to leave room for the prompt.");
   }
   const sampling = readSamplingConfig(env);
+  if (backend === "irwkv") {
+    if (sampling?.alphaPresence !== undefined && sampling.alphaPresence > 2) throw new Error("RWKV_ALPHA_PRESENCE must be <= 2 for iRWKV.");
+    if (sampling?.alphaFrequency !== undefined && sampling.alphaFrequency > 2) throw new Error("RWKV_ALPHA_FREQUENCY must be <= 2 for iRWKV.");
+  }
   const sessionId = env.RWKV_SESSION_ID?.trim() || undefined;
   if (sessionId && /[\r\n\0]/.test(sessionId)) throw new Error("RWKV_SESSION_ID must not contain control characters.");
   const localTokRaw = env.RWKV_LOCAL_TOKENIZER?.trim() || "1";
@@ -206,9 +218,11 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
     || (keyFile ? readFileSync(keyFile, "utf8").trim() : "rwkv-local");
   if (!apiKey) throw new Error(`RWKV_API_KEY_FILE is empty: ${keyFile}`);
   if (/[\r\n\0]/.test(apiKey)) throw new Error("RWKV_API_KEY must not contain control characters.");
+  const normalizedBaseUrl = url.toString().replace(/\/+$/, "");
+  const baseUrl = backend === "irwkv" && trimmedPath === "" ? `${normalizedBaseUrl}/v1` : normalizedBaseUrl;
   return {
     backend: backend as RwkvConfig["backend"],
-    baseUrl: url.toString().replace(/\/+$/, ""),
+    baseUrl,
     modelId: env.RWKV_MODEL?.trim() || "rwkv7",
     apiKey,
     contextWindow,
