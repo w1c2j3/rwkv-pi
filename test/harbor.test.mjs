@@ -13,8 +13,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "../dist/config.js";
 import {
-  discoverHarborTasks, EndpointPool, loadHarborProfileTasks, loadHarborTask, parseHarborToml,
-  parseIrwkvMetricsText, runHarborBenchmark, splitReusableDockerfile,
+  discoverHarborTasks, dockerProxyBuildArgs, EndpointPool, loadHarborProfileTasks, loadHarborTask,
+  parseHarborToml, parseIrwkvMetricsText, runHarborBenchmark, splitReusableDockerfile,
 } from "../dist/harbor.js";
 import { hostFs } from "../dist/tolerant-tools.js";
 
@@ -150,6 +150,46 @@ test("splitReusableDockerfile deduplicates base layers across workspace-only tas
 
   const customContext = "FROM ubuntu:24.04\nCOPY fixture.db /opt/fixture.db\nWORKDIR /app\n";
   assert.equal(splitReusableDockerfile(customContext), undefined);
+
+  const humanevalFixStyle = [
+    "FROM python:3.12-bookworm",
+    "WORKDIR /workspace",
+    "RUN pip install --no-cache-dir pytest numpy",
+    "COPY workspace/ ./",
+    "RUN mkdir -p /tests /logs/verifier",
+  ].join("\n");
+  const hefSplit = splitReusableDockerfile(humanevalFixStyle);
+  assert.equal(hefSplit?.copiesWorkspaceOnly, true);
+  assert.ok(!hefSplit?.baseDockerfile.includes("COPY workspace/"));
+  assert.ok(hefSplit?.baseDockerfile.includes("WORKDIR /workspace"));
+
+  const mismatchedDest = "FROM ubuntu:24.04\nWORKDIR /app\nCOPY workspace/ /opt/other/\n";
+  assert.equal(splitReusableDockerfile(mismatchedDest), undefined);
+
+  const aiderStyle = [
+    "FROM buildpack-deps:jammy",
+    "WORKDIR /app",
+    "COPY workspace/ ./",
+    "ENV TEST_DIR=/tests",
+    "ENV LANG=C.UTF-8",
+  ].join("\n");
+  const aiderSplit = splitReusableDockerfile(aiderStyle);
+  assert.equal(aiderSplit?.copiesWorkspaceOnly, true);
+  assert.ok(!aiderSplit?.baseDockerfile.includes("COPY workspace/"));
+  assert.ok(aiderSplit?.baseDockerfile.includes("ENV TEST_DIR=/tests"));
+});
+
+test("dockerProxyBuildArgs forwards and mirrors HTTP/HTTPS/NO_PROXY variables", () => {
+  assert.deepEqual(dockerProxyBuildArgs({}), []);
+  assert.deepEqual(
+    dockerProxyBuildArgs({ http_proxy: "http://127.0.0.1:10808", NO_PROXY: "localhost,127.0.0.1" }),
+    [
+      "--build-arg", "HTTP_PROXY=http://127.0.0.1:10808",
+      "--build-arg", "http_proxy=http://127.0.0.1:10808",
+      "--build-arg", "NO_PROXY=localhost,127.0.0.1",
+      "--build-arg", "no_proxy=localhost,127.0.0.1",
+    ],
+  );
 });
 
 test("EndpointPool assigns trials least-in-flight with sticky session IDs", () => {

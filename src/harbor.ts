@@ -608,27 +608,47 @@ function logicalDockerfileInstructions(normalized: string): { rawLines: string[]
 }
 
 const IGNORABLE_RAE_METADATA_COPY = /^COPY(?:\s+--chown=\S+)?\s+(?:turns\.json|web\.json)\s+\/rae\/(?:turns\.json|web\.json)\s*$/i;
+const IGNORABLE_HARBOR_MKDIR = /^RUN\s+mkdir\s+-p(?:\s+(?:\/tests|\/logs(?:\/(?:agent|verifier))?))+\s*$/i;
+
+function isWorkspaceCopyInstruction(joined: string, workdir: string): boolean {
+  const m = /^COPY(?:\s+--chown=\S+)?\s+workspace\/?\s+(\S+)\s*$/i.exec(joined);
+  if (!m) return false;
+  const dest = m[1]!;
+  if (dest === "." || dest === "./") return true;
+  const norm = (p: string) => p.replace(/\/+$/, "") || "/";
+  return norm(dest) === norm(workdir);
+}
 
 /**
  * Identifies Dockerfiles that either have zero COPY/ADD instructions or only a trailing
- * `COPY workspace/ /app/` (plus optional `/rae/{turns,web}.json` harness metadata copies),
- * allowing hundreds of tasks to share a single cached base image while seeding `/app` at startup.
+ * `COPY workspace/ /app/` (or `COPY workspace/ ./` matching `WORKDIR`, plus optional
+ * `/rae/{turns,web}.json` copies and harmless `RUN mkdir -p /tests /logs/verifier`),
+ * allowing hundreds of tasks to share a single cached base image while seeding cwd at startup.
  */
 export function splitReusableDockerfile(dockerfileText: string): SplitDockerfileResult | undefined {
   const normalized = dockerfileText.replaceAll("\r\n", "\n");
   const instructions = logicalDockerfileInstructions(normalized).filter((inst) => !IGNORABLE_RAE_METADATA_COPY.test(inst.joined));
+  while (instructions.length > 0 && IGNORABLE_HARBOR_MKDIR.test(instructions.at(-1)!.joined)) {
+    instructions.pop();
+  }
   const copyIndices: number[] = [];
+  let workdir = "/app";
   for (let i = 0; i < instructions.length; i++) {
-    if (/^(?:COPY|ADD)\s+/i.test(instructions[i]!.joined)) copyIndices.push(i);
+    const joined = instructions[i]!.joined;
+    const wd = /^WORKDIR\s+(\S+)\s*$/i.exec(joined);
+    if (wd) workdir = wd[1]!;
+    if (/^(?:COPY|ADD)\s+/i.test(joined)) copyIndices.push(i);
   }
   if (copyIndices.length === 0) {
     const kept = instructions.flatMap((inst) => inst.rawLines).join("\n").trimEnd() + "\n";
     return { baseDockerfile: kept, copiesWorkspaceOnly: false };
   }
-  if (copyIndices.length === 1 && copyIndices[0] === instructions.length - 1) {
-    const last = instructions[copyIndices[0]!]!;
-    if (/^COPY(?:\s+--chown=\S+)?\s+workspace\/?\s+\/app\/?\s*$/i.test(last.joined)) {
-      const kept = instructions.slice(0, -1).flatMap((inst) => inst.rawLines).join("\n").trimEnd() + "\n";
+  if (copyIndices.length === 1) {
+    const ci = copyIndices[0]!;
+    const trailing = instructions.slice(ci + 1);
+    const trailingPureMeta = trailing.every((inst) => /^(?:ENV|LABEL)\s+/i.test(inst.joined));
+    if (trailingPureMeta && isWorkspaceCopyInstruction(instructions[ci]!.joined, workdir)) {
+      const kept = [...instructions.slice(0, ci), ...trailing].flatMap((inst) => inst.rawLines).join("\n").trimEnd() + "\n";
       return { baseDockerfile: kept, copiesWorkspaceOnly: true };
     }
   }
@@ -636,7 +656,7 @@ export function splitReusableDockerfile(dockerfileText: string): SplitDockerfile
     copyIndices.length === 2
     && copyIndices[0] === instructions.length - 3
     && copyIndices[1] === instructions.length - 2
-    && /^COPY(?:\s+--chown=\S+)?\s+workspace\/?\s+\/app\/?\s*$/i.test(instructions[copyIndices[0]!]!.joined)
+    && isWorkspaceCopyInstruction(instructions[copyIndices[0]!]!.joined, workdir)
     && /^COPY(?:\s+--chown=\S+)?\s+init\.sh\s+\/tmp\/_?init\.sh\s*$/i.test(instructions[copyIndices[1]!]!.joined)
     && /^RUN\s+bash\s+\/tmp\/_?init\.sh\s*&&\s*rm\s+-f\s+\/tmp\/_?init\.sh\s*$/i.test(instructions.at(-1)!.joined)
   ) {
@@ -644,6 +664,24 @@ export function splitReusableDockerfile(dockerfileText: string): SplitDockerfile
     return { baseDockerfile: kept, copiesWorkspaceOnly: true, runsInitScript: true };
   }
   return undefined;
+}
+
+export function dockerProxyBuildArgs(env: NodeJS.ProcessEnv = process.env): string[] {
+  const args: string[] = [];
+  const pairs: readonly [string, string][] = [
+    ["HTTP_PROXY", "http_proxy"],
+    ["HTTPS_PROXY", "https_proxy"],
+    ["NO_PROXY", "no_proxy"],
+  ];
+  for (const [upper, lower] of pairs) {
+    const uVal = env[upper]?.trim();
+    const lVal = env[lower]?.trim();
+    const resolvedUpper = uVal || lVal;
+    const resolvedLower = lVal || uVal;
+    if (resolvedUpper) args.push("--build-arg", `${upper}=${resolvedUpper}`);
+    if (resolvedLower) args.push("--build-arg", `${lower}=${resolvedLower}`);
+  }
+  return args;
 }
 
 async function hashDirectoryManifest(dir: string): Promise<string> {
@@ -739,9 +777,12 @@ export class HarborImageCache {
   }
 
   async prepare(task: HarborTaskSpec): Promise<PreparedTaskImage> {
-    if (task.environment.dockerImage && !task.environment.dockerfilePath) {
+    const wsCandidate = join(task.environment.contextDir, "workspace");
+    const hasWorkspaceDir = existsSync(wsCandidate);
+
+    if (task.environment.dockerImage && (!task.environment.dockerfilePath || !hasWorkspaceDir)) {
       const imageTag = task.environment.dockerImage;
-      await this.once(imageTag, async () => {
+      const pullOrInspect = () => this.once(imageTag, async () => {
         const inspect = await runProcess("docker", ["image", "inspect", imageTag], { timeoutMs: 30_000 });
         if (inspect.exitCode !== 0) {
           const pull = await runProcess("docker", ["pull", imageTag], { timeoutMs: task.environment.buildTimeoutSec * 1000 });
@@ -749,16 +790,26 @@ export class HarborImageCache {
         }
         return imageTag;
       });
-      return { imageTag, isContextSpecific: false };
+      if (!task.environment.dockerfilePath) {
+        await pullOrInspect();
+        return { imageTag, isContextSpecific: false };
+      }
+      // Official Harbor v1.0 tasks (e.g. Terminal-Bench 2.0, SWE-bench Verified) declare a prebuilt
+      // docker_image alongside the archival Dockerfile. Prefer inspecting/pulling docker_image first,
+      // and fall back to building the Dockerfile only if the image tag is unavailable remotely.
+      const prebuiltOk = await pullOrInspect().then(() => true, () => false);
+      if (prebuiltOk) {
+        return { imageTag, isContextSpecific: false };
+      }
     }
 
+    const proxyBuildArgs = dockerProxyBuildArgs();
     const dockerfileRaw = await readFile(task.environment.dockerfilePath!, "utf8");
     const split = splitReusableDockerfile(dockerfileRaw);
     if (split) {
-      const wsCandidate = join(task.environment.contextDir, "workspace");
       const initCandidate = join(task.environment.contextDir, "init.sh");
       const seed = {
-        ...(split.copiesWorkspaceOnly && existsSync(wsCandidate) ? { seedWorkspaceDir: wsCandidate } : {}),
+        ...(split.copiesWorkspaceOnly && hasWorkspaceDir ? { seedWorkspaceDir: wsCandidate } : {}),
         ...(split.runsInitScript && existsSync(initCandidate) ? { seedInitScriptPath: initCandidate } : {}),
       };
       if (task.environment.dockerImage) {
@@ -783,7 +834,7 @@ export class HarborImageCache {
           await writeFile(dfPath, split.baseDockerfile, "utf8");
           const build = await runProcess(
             "docker",
-            ["build", "--network", "host", "-t", imageTag, "-f", dfPath, emptyCtx],
+            ["build", "--network", "host", ...proxyBuildArgs, "-t", imageTag, "-f", dfPath, emptyCtx],
             { timeoutMs: task.environment.buildTimeoutSec * 1000 },
           );
           if (build.exitCode !== 0) {
@@ -809,7 +860,7 @@ export class HarborImageCache {
       if (inspect.exitCode === 0) return imageTag;
       const build = await runProcess(
         "docker",
-        ["build", "--network", "host", "-t", imageTag, "-f", task.environment.dockerfilePath!, task.environment.contextDir],
+        ["build", "--network", "host", ...proxyBuildArgs, "-t", imageTag, "-f", task.environment.dockerfilePath!, task.environment.contextDir],
         { timeoutMs: task.environment.buildTimeoutSec * 1000 },
       );
       if (build.exitCode !== 0) {
@@ -974,13 +1025,33 @@ done`;
 const POSIX_LIST_FILES_SH = `cd -- "$1" 2>/dev/null || exit 0
 find . \\( -name .git -o -name node_modules -o -name .venv -o -name venv -o -name __pycache__ -o -name .pytest_cache -o -name .mypy_cache \\) -prune -o -type f -print 2>/dev/null`;
 
-const POSIX_KILL_EXEC_SH = `for p in /proc/[0-9]*; do
-  [ -r "$p/environ" ] || continue
-  if tr '\\0' '\\n' < "$p/environ" 2>/dev/null | grep -qxF "RWKV_EXEC_ID=$1"; then
-    pid="\${p#/proc/}"
-    [ "$pid" != "$$" ] && kill -9 "$pid" 2>/dev/null || true
-  fi
+const POSIX_KILL_EXEC_SH = `for pass in 1 2; do
+  for p in /proc/[0-9]*; do
+    [ -r "$p/environ" ] || continue
+    if tr '\\0' '\\n' < "$p/environ" 2>/dev/null | grep -qxF "RWKV_EXEC_ID=$1"; then
+      pid="\${p#/proc/}"
+      [ "$pid" != "$$" ] && kill -9 "$pid" 2>/dev/null || true
+    fi
+  done
+  [ "$pass" = "1" ] && sleep 0.2
 done`;
+
+const POSIX_CLEAN_DPKG_LOCK_SH = `if [ -e /var/lib/dpkg/lock-frontend ] || [ -e /var/lib/dpkg/lock ]; then
+  for p in /proc/[0-9]*; do
+    [ -r "$p/comm" ] || continue
+    comm="$(cat "$p/comm" 2>/dev/null || true)"
+    case "$comm" in
+      apt|apt-get|dpkg|dpkg-deb|debconf*|frontend)
+        pid="\${p#/proc/}"
+        [ "$pid" != "$$" ] && kill -9 "$pid" 2>/dev/null || true
+        ;;
+    esac
+  done
+  rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock /var/lib/apt/lists/lock 2>/dev/null || true
+  if command -v dpkg >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true
+  fi
+fi`;
 
 export interface DockerSandboxStartOptions {
   imageTag: string;
@@ -1038,6 +1109,7 @@ export class PersistentDockerSandbox implements HarborSandbox {
       "--cpus", String(options.cpus),
       "--memory", `${options.memoryMb}m`,
       "--pids-limit", "1024",
+      "-e", "DEBIAN_FRONTEND=noninteractive",
     ];
     for (const [k, v] of Object.entries(options.env)) {
       args.push("-e", `${k}=${v}`);
@@ -2214,6 +2286,7 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
         if (stepTests.length > 0) {
           const stepScores: number[] = [];
           for (const stepSpec of stepTests) {
+            await sandbox.exec(["/bin/sh", "-c", POSIX_CLEAN_DPKG_LOCK_SH], { timeoutMs: 30_000 }).catch(() => {});
             await sandbox.exec(["/bin/sh", "-c", "rm -rf /tests /logs/verifier && mkdir -p /logs/verifier"], { timeoutMs: 15_000 });
             await sandbox.uploadDir(stepSpec.testsDir!, "/tests");
             const vTimeoutMs = Math.min(stepSpec.verifierTimeoutSec ?? job.task.verifierTimeoutSec, options.maxVerifierTimeoutSec ?? Infinity) * 1000;
