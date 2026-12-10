@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, posix, resolve } from "node:path";
+import { basename, dirname, join, posix, relative, resolve } from "node:path";
 import { InMemoryCredentialStore, InMemoryModelsStore, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
 import {
   createAgentSession, createBashToolDefinition, createEditToolDefinition, createExtensionRuntime, createLsToolDefinition,
@@ -12,6 +12,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { isFoldedUnreadPath, setFoldedUnreadPaths } from "./auto-fold.js";
 import { isContinuationBackend, readConfig, type RwkvConfig } from "./config.js";
+import { irwkvOriginUrl } from "./lightning.js";
 import { repeatedIdenticalCall, repeatedTargetFailure, repeatedWorklistSpin } from "./loop-guard.js";
 import { promptVersion } from "./prompt.js";
 import { runtimeProvenance } from "./provenance.js";
@@ -353,6 +354,199 @@ export async function loadHarborTask(taskDir: string, idOverride?: string): Prom
       buildTimeoutSec: positiveNum(envTbl.build_timeout_sec, 900),
     },
   };
+}
+
+export interface HarborTaskMeta {
+  suiteId?: string;
+  radarAxis?: string;
+}
+
+export const HARBOR_RADAR_AXES: readonly { id: string; labelZh: string; labelEn: string }[] = [
+  { id: "swe-e2e", labelZh: "端到端工程", labelEn: "SWE E2E" },
+  { id: "refactor-perf", labelZh: "重构与性能", labelEn: "Refactor & Perf" },
+  { id: "edit-precision", labelZh: "精确编辑", labelEn: "Edit Precision" },
+  { id: "terminal-ops", labelZh: "终端与运维", labelEn: "Terminal & Ops" },
+  { id: "data-db", labelZh: "数据与数据库", labelEn: "Data & DB" },
+  { id: "security-policy", labelZh: "安全与合规", labelEn: "Security & Policy" },
+  { id: "search-longctx", labelZh: "检索与联网", labelEn: "Search & LongCtx" },
+  { id: "wish-create", labelZh: "许愿与创造", labelEn: "Wish & Create" },
+];
+
+export interface LoadedHarborProfile {
+  profileId: string;
+  description?: string;
+  defaultK?: number;
+  defaultMaxSteps?: number;
+  tasks: HarborTaskSpec[];
+  taskMeta: Map<string, HarborTaskMeta>;
+  suiteOrder: string[];
+  suiteAxes: Map<string, string>;
+}
+
+async function readSuiteRadarAxis(suiteDir: string): Promise<string | undefined> {
+  const suiteJsonPath = join(suiteDir, "SUITE.json");
+  if (!existsSync(suiteJsonPath)) return undefined;
+  try {
+    const parsed = JSON.parse(await readFile(suiteJsonPath, "utf8")) as { radar_axis?: unknown };
+    return typeof parsed.radar_axis === "string" && parsed.radar_axis.trim() ? parsed.radar_axis.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function loadHarborProfileTasks(
+  profilePath: string,
+  tasksRoot?: string,
+  options?: { includeExternalAnchors?: boolean; suites?: readonly string[] },
+): Promise<LoadedHarborProfile> {
+  const absProfile = resolve(profilePath);
+  const raw = JSON.parse(await readFile(absProfile, "utf8")) as {
+    id?: string;
+    description?: string;
+    default_k?: number;
+    default_max_steps?: number;
+    suites?: Array<{ ref?: string; weight?: number; task_ids?: string[]; external_anchor?: boolean; optional?: boolean }>;
+  };
+  if (!Array.isArray(raw.suites) || raw.suites.length === 0) {
+    throw new Error(`Harbor profile ${absProfile} contains no suites.`);
+  }
+  const suitesRoot = resolve(tasksRoot ?? join(dirname(absProfile), "..", "suites"));
+  const allowSuites = options?.suites?.length ? new Set(options.suites.map((s) => s.trim()).filter(Boolean)) : undefined;
+  const tasks: HarborTaskSpec[] = [];
+  const taskMeta = new Map<string, HarborTaskMeta>();
+  const suiteOrder: string[] = [];
+  const suiteAxes = new Map<string, string>();
+
+  for (const entry of raw.suites) {
+    if (entry.external_anchor && !options?.includeExternalAnchors) continue;
+    const ref = String(entry.ref ?? "").trim();
+    if (!ref) continue;
+    const suiteId = ref.includes(":") ? ref.slice(ref.indexOf(":") + 1) : ref;
+    if (allowSuites && !allowSuites.has(suiteId)) continue;
+    const suiteDir = join(suitesRoot, suiteId);
+    const suiteTasksDir = existsSync(join(suiteDir, "tasks")) ? join(suiteDir, "tasks") : suiteDir;
+    if (!existsSync(suiteTasksDir)) {
+      if (entry.optional) continue;
+      throw new Error(`Suite "${suiteId}" from profile ${absProfile} not found at ${suiteTasksDir}.`);
+    }
+    const radarAxis = await readSuiteRadarAxis(suiteDir);
+    suiteOrder.push(suiteId);
+    if (radarAxis) suiteAxes.set(suiteId, radarAxis);
+
+    const discovered = await discoverHarborTasks(suiteTasksDir);
+    const byShortName = new Map<string, HarborTaskSpec>();
+    for (const spec of discovered) {
+      const shortName = basename(spec.taskDir);
+      byShortName.set(shortName, spec);
+      byShortName.set(spec.id, spec);
+    }
+
+    const selected = Array.isArray(entry.task_ids) && entry.task_ids.length > 0
+      ? entry.task_ids.map((tid) => {
+          const hit = byShortName.get(tid);
+          if (!hit) throw new Error(`Task "${tid}" in suite "${suiteId}" not found under ${suiteTasksDir}.`);
+          return { shortName: tid, spec: hit };
+        })
+      : discovered.map((spec) => ({ shortName: basename(spec.taskDir), spec }));
+
+    for (const { shortName, spec } of selected) {
+      const canonicalId = `${suiteId}__${shortName}`;
+      const normalizedSpec: HarborTaskSpec = { ...spec, id: canonicalId };
+      tasks.push(normalizedSpec);
+      taskMeta.set(canonicalId, { suiteId, ...(radarAxis ? { radarAxis } : {}) });
+    }
+  }
+
+  return {
+    profileId: typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : basename(absProfile, ".json"),
+    description: typeof raw.description === "string" ? raw.description : undefined,
+    defaultK: typeof raw.default_k === "number" ? raw.default_k : undefined,
+    defaultMaxSteps: typeof raw.default_max_steps === "number" ? raw.default_max_steps : undefined,
+    tasks,
+    taskMeta,
+    suiteOrder,
+    suiteAxes,
+  };
+}
+
+async function inferTaskSuiteMetadata(
+  tasksRoot: string,
+  tasks: readonly HarborTaskSpec[],
+): Promise<{ taskMeta: Map<string, HarborTaskMeta>; suiteOrder: string[]; suiteAxes: Map<string, string> }> {
+  const root = resolve(tasksRoot);
+  const taskMeta = new Map<string, HarborTaskMeta>();
+  const suiteOrder: string[] = [];
+  const suiteSeen = new Set<string>();
+  const suiteAxes = new Map<string, string>();
+  const axisCache = new Map<string, string | undefined>();
+
+  for (const task of tasks) {
+    const rel = relative(root, task.taskDir).split("/").filter(Boolean);
+    const maybeSuite = rel.length >= 2 && (rel[1] === "tasks" || existsSync(join(root, rel[0]!, "SUITE.json")))
+      ? rel[0]!
+      : (existsSync(join(root, "SUITE.json")) ? basename(root) : undefined);
+    if (!maybeSuite) continue;
+    if (!suiteSeen.has(maybeSuite)) {
+      suiteSeen.add(maybeSuite);
+      suiteOrder.push(maybeSuite);
+    }
+    if (!axisCache.has(maybeSuite)) {
+      const suiteDir = existsSync(join(root, maybeSuite, "SUITE.json")) ? join(root, maybeSuite) : root;
+      const axis = await readSuiteRadarAxis(suiteDir);
+      axisCache.set(maybeSuite, axis);
+      if (axis) suiteAxes.set(maybeSuite, axis);
+    }
+    const radarAxis = axisCache.get(maybeSuite);
+    taskMeta.set(task.id, { suiteId: maybeSuite, ...(radarAxis ? { radarAxis } : {}) });
+  }
+  return { taskMeta, suiteOrder, suiteAxes };
+}
+
+export function parseIrwkvMetricsText(
+  metricsText: string,
+  modelName: string,
+): { promptTokens: number; generationTokens: number } | undefined {
+  const needle = `model_name="${modelName}"`;
+  let promptTokens = 0;
+  let generationTokens = 0;
+  let matched = false;
+  for (const rawLine of metricsText.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || !line.includes(needle)) continue;
+    const isPrompt = line.startsWith("irwkv:prompt_tokens_total{");
+    const isGen = line.startsWith("irwkv:generation_tokens_total{");
+    if (!isPrompt && !isGen) continue;
+    const parts = line.split(/\s+/);
+    const val = Number(parts.at(-1));
+    if (!Number.isFinite(val)) continue;
+    matched = true;
+    if (isPrompt) promptTokens += val;
+    else generationTokens += val;
+  }
+  return matched ? { promptTokens, generationTokens } : undefined;
+}
+
+async function sampleIrwkvMetrics(
+  endpoints: readonly string[],
+  modelName: string,
+  fetcher: typeof fetch = fetch,
+): Promise<{ timestampMs: number; promptTokens: number; generationTokens: number } | undefined> {
+  const origins = [...new Set(endpoints.map((ep) => irwkvOriginUrl(ep)))];
+  let promptTokens = 0;
+  let generationTokens = 0;
+  let anyMatched = false;
+  for (const origin of origins) {
+    try {
+      const resp = await fetcher(`${origin}/metrics`, { signal: AbortSignal.timeout(5000) });
+      if (!resp.ok) continue;
+      const parsed = parseIrwkvMetricsText(await resp.text(), modelName);
+      if (!parsed) continue;
+      anyMatched = true;
+      promptTokens += parsed.promptTokens;
+      generationTokens += parsed.generationTokens;
+    } catch { /* metrics sampling is best-effort */ }
+  }
+  return anyMatched ? { timestampMs: Date.now(), promptTokens, generationTokens } : undefined;
 }
 
 export async function discoverHarborTasks(tasksRoot: string): Promise<HarborTaskSpec[]> {
@@ -1064,11 +1258,52 @@ export interface HarborTrialRecord {
   durationSec: number;
 }
 
+export interface HarborSuiteSummary {
+  suiteId: string;
+  radarAxis?: string;
+  planned: number;
+  finished: number;
+  valid: number;
+  infraErrors: number;
+  passed: number;
+  nonZero: number;
+  totalPoints: number;
+  maxPoints: number;
+  scorePct: number;
+  passAtK: number;
+  avgRequests: number;
+}
+
+export interface HarborAxisSummary {
+  axisId: string;
+  labelZh: string;
+  labelEn: string;
+  planned: number;
+  finished: number;
+  valid: number;
+  passed: number;
+  nonZero: number;
+  totalPoints: number;
+  maxPoints: number;
+  scorePct: number;
+  suites: string[];
+}
+
+export interface HarborThroughputSummary {
+  elapsedSec: number;
+  promptTokensDelta: number;
+  generationTokensDelta: number;
+  inputTokensPerSec: number;
+  outputTokensPerSec: number;
+}
+
 export interface HarborSummary {
   schemaVersion: 1;
   updatedAt: string;
   provenance: ReturnType<typeof runtimeProvenance>;
   model: string;
+  backend?: RwkvConfig["backend"];
+  profile?: string;
   concurrency: number;
   endpoints: string[];
   repetitions: number;
@@ -1080,15 +1315,22 @@ export interface HarborSummary {
     valid: number;
     infraErrors: number;
     passed: number;
+    nonZero?: number;
     meanReward: number;
+    macroEqualPct?: number;
     totalPoints: number;
     maxPoints: number;
     passAtK: number;
     avgRequests: number;
   };
+  throughput?: HarborThroughputSummary;
+  byAxis?: HarborAxisSummary[];
+  bySuite?: HarborSuiteSummary[];
   byStatus: Record<string, number>;
   tasks: {
     taskId: string;
+    suiteId?: string;
+    radarAxis?: string;
     trials: number;
     meanReward: number;
     maxReward: number;
@@ -1099,6 +1341,8 @@ export interface HarborSummary {
 
 export interface HarborBenchmarkOptions {
   tasksPath: string;
+  profilePath?: string;
+  suites?: readonly string[];
   outputDir: string;
   baseConfig?: RwkvConfig;
   endpoints?: readonly string[];
@@ -1245,11 +1489,18 @@ function buildSummary(
   plannedTotal: number,
   meta: {
     model: string;
+    backend?: RwkvConfig["backend"];
+    profile?: string;
     concurrency: number;
     endpoints: string[];
     repetitions: number;
     historyMode: "auto-fold" | "full" | "epoch" | "worklist" | "working-set";
     thinkingLevel: "high" | "off";
+    plannedTasks?: readonly HarborTaskSpec[];
+    taskMeta?: ReadonlyMap<string, HarborTaskMeta>;
+    suiteOrder?: readonly string[];
+    suiteAxes?: ReadonlyMap<string, string>;
+    throughput?: HarborThroughputSummary;
   },
 ): HarborSummary {
   const byStatus: Record<string, number> = {};
@@ -1273,8 +1524,11 @@ function buildSummary(
       const denom = nonInfra.length || 1;
       const meanReward = nonInfra.reduce((s, r) => s + r.reward, 0) / denom;
       const maxReward = nonInfra.reduce((m, r) => Math.max(m, r.reward), 0);
+      const tm = meta.taskMeta?.get(taskId);
       return {
         taskId,
+        ...(tm?.suiteId ? { suiteId: tm.suiteId } : {}),
+        ...(tm?.radarAxis ? { radarAxis: tm.radarAxis } : {}),
         trials: list.length,
         meanReward: Number(meanReward.toFixed(6)),
         maxReward: Number(maxReward.toFixed(6)),
@@ -1290,12 +1544,111 @@ function buildSummary(
   const maxPoints = valid.length * 10;
   const passAtK = validTasks.length ? validTasks.filter((t) => t.passedAny).length / validTasks.length : 0;
   const avgRequests = valid.length ? valid.reduce((s, r) => s + r.requests, 0) / valid.length : 0;
+  const nonZero = valid.filter((r) => r.reward > 0).length;
+
+  let bySuite: HarborSuiteSummary[] | undefined;
+  let byAxis: HarborAxisSummary[] | undefined;
+  let macroEqualPct: number | undefined;
+
+  if (meta.taskMeta && meta.taskMeta.size > 0) {
+    const plannedBySuite = new Map<string, number>();
+    for (const pt of meta.plannedTasks ?? []) {
+      const sid = meta.taskMeta.get(pt.id)?.suiteId;
+      if (sid) plannedBySuite.set(sid, (plannedBySuite.get(sid) ?? 0) + meta.repetitions);
+    }
+    const recsBySuite = new Map<string, HarborTrialRecord[]>();
+    for (const rec of records) {
+      const sid = meta.taskMeta.get(rec.taskId)?.suiteId;
+      if (!sid) continue;
+      const list = recsBySuite.get(sid) ?? [];
+      list.push(rec);
+      recsBySuite.set(sid, list);
+    }
+    const orderedSuites = meta.suiteOrder?.length
+      ? [...meta.suiteOrder]
+      : [...new Set([...plannedBySuite.keys(), ...recsBySuite.keys()])].sort(byCodePoint);
+
+    bySuite = orderedSuites.map((suiteId) => {
+      const list = recsBySuite.get(suiteId) ?? [];
+      const suiteValid = list.filter((r) => r.status !== "infra_error");
+      const suiteInfra = list.length - suiteValid.length;
+      const suiteRewardSum = suiteValid.reduce((s, r) => s + r.reward, 0);
+      const suiteMaxPts = suiteValid.length * 10;
+      const suitePts = Number((suiteRewardSum * 10).toFixed(2));
+      const suiteTasksMap = new Map<string, HarborTrialRecord[]>();
+      for (const r of suiteValid) {
+        const tl = suiteTasksMap.get(r.taskId) ?? [];
+        tl.push(r);
+        suiteTasksMap.set(r.taskId, tl);
+      }
+      const suitePassedTasks = [...suiteTasksMap.values()].filter((tl) => tl.some((r) => r.reward >= 1)).length;
+      const suiteAvgReq = suiteValid.length ? suiteValid.reduce((s, r) => s + r.requests, 0) / suiteValid.length : 0;
+      const axis = meta.suiteAxes?.get(suiteId);
+      return {
+        suiteId,
+        ...(axis ? { radarAxis: axis } : {}),
+        planned: plannedBySuite.get(suiteId) ?? list.length,
+        finished: list.length,
+        valid: suiteValid.length,
+        infraErrors: suiteInfra,
+        passed: suiteValid.filter((r) => r.reward >= 1).length,
+        nonZero: suiteValid.filter((r) => r.reward > 0).length,
+        totalPoints: suitePts,
+        maxPoints: suiteMaxPts,
+        scorePct: suiteMaxPts > 0 ? Number(((suitePts / suiteMaxPts) * 100).toFixed(2)) : 0,
+        passAtK: suiteTasksMap.size > 0 ? Number((suitePassedTasks / suiteTasksMap.size).toFixed(6)) : 0,
+        avgRequests: Number(suiteAvgReq.toFixed(2)),
+      };
+    });
+
+    const scoredSuites = bySuite.filter((s) => s.valid > 0);
+    if (scoredSuites.length > 0) {
+      macroEqualPct = Number((scoredSuites.reduce((sum, s) => sum + s.scorePct, 0) / scoredSuites.length).toFixed(2));
+    }
+
+    const suitesByAxis = new Map<string, HarborSuiteSummary[]>();
+    for (const s of bySuite) {
+      if (!s.radarAxis) continue;
+      const list = suitesByAxis.get(s.radarAxis) ?? [];
+      list.push(s);
+      suitesByAxis.set(s.radarAxis, list);
+    }
+    if (suitesByAxis.size > 0) {
+      const knownOrder = HARBOR_RADAR_AXES.filter((a) => suitesByAxis.has(a.id));
+      const extraIds = [...suitesByAxis.keys()].filter((id) => !HARBOR_RADAR_AXES.some((a) => a.id === id)).sort(byCodePoint);
+      const allAxes = [
+        ...knownOrder,
+        ...extraIds.map((id) => ({ id, labelZh: id, labelEn: id })),
+      ];
+      byAxis = allAxes.map((axis) => {
+        const items = suitesByAxis.get(axis.id) ?? [];
+        const pts = Number(items.reduce((sum, s) => sum + s.totalPoints, 0).toFixed(2));
+        const maxPts = items.reduce((sum, s) => sum + s.maxPoints, 0);
+        return {
+          axisId: axis.id,
+          labelZh: axis.labelZh,
+          labelEn: axis.labelEn,
+          planned: items.reduce((sum, s) => sum + s.planned, 0),
+          finished: items.reduce((sum, s) => sum + s.finished, 0),
+          valid: items.reduce((sum, s) => sum + s.valid, 0),
+          passed: items.reduce((sum, s) => sum + s.passed, 0),
+          nonZero: items.reduce((sum, s) => sum + s.nonZero, 0),
+          totalPoints: pts,
+          maxPoints: maxPts,
+          scorePct: maxPts > 0 ? Number(((pts / maxPts) * 100).toFixed(2)) : 0,
+          suites: items.map((s) => s.suiteId),
+        };
+      });
+    }
+  }
 
   return {
     schemaVersion: 1,
     updatedAt: new Date().toISOString(),
     provenance: runtimeProvenance(),
     model: meta.model,
+    ...(meta.backend ? { backend: meta.backend } : {}),
+    ...(meta.profile ? { profile: meta.profile } : {}),
     concurrency: meta.concurrency,
     endpoints: meta.endpoints,
     repetitions: meta.repetitions,
@@ -1307,12 +1660,17 @@ function buildSummary(
       valid: valid.length,
       infraErrors,
       passed: valid.filter((r) => r.reward >= 1).length,
+      nonZero,
       meanReward: Number(meanReward.toFixed(6)),
+      ...(macroEqualPct !== undefined ? { macroEqualPct } : {}),
       totalPoints,
       maxPoints,
       passAtK: Number(passAtK.toFixed(6)),
       avgRequests: Number(avgRequests.toFixed(2)),
     },
+    ...(meta.throughput ? { throughput: meta.throughput } : {}),
+    ...(byAxis ? { byAxis } : {}),
+    ...(bySuite ? { bySuite } : {}),
     byStatus,
     tasks,
   };
@@ -1323,19 +1681,46 @@ function renderScoreboardMarkdown(summary: HarborSummary): string {
   const lines = [
     `# RWKV-Pi Native Harbor Scoreboard`,
     ``,
-    `- **Model**: \`${summary.model}\``,
+    `- **Model**: \`${summary.model}\`${summary.backend ? ` (\`${summary.backend}\`)` : ""}${summary.profile ? ` — Profile: \`${summary.profile}\`` : ""}`,
     `- **Progress**: \`${summary.totals.finished} / ${summary.totals.planned}\` (Valid: \`${summary.totals.valid}\`, Infra Errors: \`${summary.totals.infraErrors}\`)`,
-    `- **Score**: **${summary.totals.totalPoints.toFixed(2)} / ${summary.totals.maxPoints}** (**${pct(summary.totals.meanReward)}** mean reward)`,
-    `- **Pass@${summary.repetitions} (reward = 1.0)**: **${pct(summary.totals.passAtK)}** (\`${summary.totals.passed}/${summary.totals.valid}\` trials)`,
+    `- **Micro Score**: **${summary.totals.totalPoints.toFixed(2)} / ${summary.totals.maxPoints}** (**${pct(summary.totals.meanReward)}** mean reward)${summary.totals.macroEqualPct !== undefined ? ` | **Macro-Equal**: **${summary.totals.macroEqualPct.toFixed(2)}%**` : ""}`,
+    `- **Pass@${summary.repetitions} (reward = 1.0)**: **${pct(summary.totals.passAtK)}** (\`${summary.totals.passed}/${summary.totals.valid}\` trials)${summary.totals.nonZero !== undefined ? ` | **NonZero (>0)**: \`${summary.totals.nonZero}/${summary.totals.valid}\`` : ""}`,
     `- **Avg Requests / Trial**: \`${summary.totals.avgRequests}\``,
     `- **Config**: concurrency=\`${summary.concurrency}\`, endpoints=\`${summary.endpoints.length}\`, history=\`${summary.historyMode}\`, thinking=\`${summary.thinkingLevel}\``,
+    ...(summary.throughput
+      ? [`- **iRWKV Throughput**: input **${summary.throughput.inputTokensPerSec.toFixed(1)} tok/s** (+${summary.throughput.promptTokensDelta}), output **${summary.throughput.outputTokensPerSec.toFixed(1)} tok/s** (+${summary.throughput.generationTokensDelta}) over ${summary.throughput.elapsedSec.toFixed(1)}s`]
+      : []),
     `- **Updated**: \`${summary.updatedAt}\``,
+    ``,
+  ];
+  if (summary.byAxis?.length) {
+    lines.push(
+      `## Agent Domain Radar (${summary.byAxis.length} Axes)`,
+      ``,
+      `| Axis | Progress | Points / Max | Score % | Pass@${summary.repetitions} | NonZero | Suites |`,
+      `| :--- | ---: | ---: | ---: | ---: | ---: | :--- |`,
+      ...summary.byAxis.map((a) => `| ${a.labelZh} (\`${a.axisId}\`) | ${a.finished}/${a.planned} | ${a.totalPoints.toFixed(2)} / ${a.maxPoints} | **${a.scorePct.toFixed(2)}%** | ${a.passed} | ${a.nonZero} | ${a.suites.join(", ")} |`),
+      ``,
+    );
+  }
+  if (summary.bySuite?.length) {
+    lines.push(
+      `## Suite Breakdown (${summary.bySuite.length} Suites)`,
+      ``,
+      `| Suite | Axis | Progress | Points / Max | Score % | Pass@${summary.repetitions} | NonZero | AvgReq | Infra |`,
+      `| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |`,
+      ...summary.bySuite.map((s) => `| \`${s.suiteId}\` | \`${s.radarAxis ?? "-"}\` | ${s.finished}/${s.planned} | ${s.totalPoints.toFixed(2)} / ${s.maxPoints} | ${s.scorePct.toFixed(2)}% | ${s.passed} | ${s.nonZero} | ${s.avgRequests.toFixed(1)} | ${s.infraErrors} |`),
+      ``,
+    );
+  }
+  lines.push(
+    `## Task Details`,
     ``,
     `| Task | Trials | Mean Reward | Max Reward | Statuses |`,
     `| :--- | ---: | ---: | ---: | :--- |`,
     ...summary.tasks.map((t) => `| \`${t.taskId}\` | ${t.trials} | ${t.meanReward.toFixed(3)} | ${t.maxReward.toFixed(3)} | ${t.statuses.join(", ")} |`),
     ``,
-  ];
+  );
   return lines.join("\n");
 }
 
@@ -1352,7 +1737,36 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
   const outputDir = resolve(options.outputDir);
   await mkdir(join(outputDir, "trials"), { recursive: true });
 
-  let tasks = await discoverHarborTasks(options.tasksPath);
+  let tasks: HarborTaskSpec[];
+  let profileId: string | undefined;
+  let taskMeta: Map<string, HarborTaskMeta>;
+  let suiteOrder: string[];
+  let suiteAxes: Map<string, string>;
+
+  if (options.profilePath) {
+    const loaded = await loadHarborProfileTasks(options.profilePath, options.tasksPath || undefined, {
+      suites: options.suites,
+    });
+    tasks = loaded.tasks;
+    profileId = loaded.profileId;
+    taskMeta = loaded.taskMeta;
+    suiteOrder = loaded.suiteOrder;
+    suiteAxes = loaded.suiteAxes;
+  } else {
+    tasks = await discoverHarborTasks(options.tasksPath);
+    const inferred = await inferTaskSuiteMetadata(options.tasksPath, tasks);
+    taskMeta = inferred.taskMeta;
+    suiteOrder = inferred.suiteOrder;
+    suiteAxes = inferred.suiteAxes;
+    if (options.suites?.length) {
+      const allowSuites = new Set(options.suites.map((s) => s.trim()).filter(Boolean));
+      tasks = tasks.filter((t) => {
+        const sid = taskMeta.get(t.id)?.suiteId;
+        return sid !== undefined && allowSuites.has(sid);
+      });
+      suiteOrder = suiteOrder.filter((sid) => allowSuites.has(sid));
+    }
+  }
   if (options.filter) {
     const needle = options.filter.toLowerCase();
     tasks = tasks.filter((t) => t.id.toLowerCase().includes(needle));
@@ -1360,7 +1774,7 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
   if (options.limit !== undefined && options.limit > 0) {
     tasks = tasks.slice(0, options.limit);
   }
-  if (!tasks.length) throw new Error(`No Harbor tasks matched in ${options.tasksPath}.`);
+  if (!tasks.length) throw new Error(`No Harbor tasks matched in ${options.profilePath ?? options.tasksPath}.`);
 
   const imageCache = new HarborImageCache();
   const jobs: { trialId: string; task: HarborTaskSpec; repetition: number }[] = [];
@@ -1390,23 +1804,52 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
     if (pendingForTask > 0) imageCache.registerPlannedTasks([{ task, count: pendingForTask }]);
   }
 
+  const metricsStart = baseConfig.backend === "irwkv" && jobs.length > 0
+    ? await sampleIrwkvMetrics(endpointsList, baseConfig.modelId)
+    : undefined;
+  let lastThroughput: HarborThroughputSummary | undefined;
+  let lastMetricsSampleMs = metricsStart?.timestampMs ?? 0;
+
   const totalPlanned = tasks.length * repetitions;
   let flushChain = Promise.resolve();
-  const persistSummary = async (): Promise<HarborSummary> => {
+  const persistSummary = async (forceMetrics = false): Promise<HarborSummary> => {
+    if (metricsStart && (forceMetrics || Date.now() - lastMetricsSampleMs >= 10_000)) {
+      const nowSample = await sampleIrwkvMetrics(endpointsList, baseConfig.modelId);
+      if (nowSample && nowSample.timestampMs > metricsStart.timestampMs) {
+        lastMetricsSampleMs = nowSample.timestampMs;
+        const elapsedSec = (nowSample.timestampMs - metricsStart.timestampMs) / 1000;
+        const promptTokensDelta = Math.max(0, Math.round(nowSample.promptTokens - metricsStart.promptTokens));
+        const generationTokensDelta = Math.max(0, Math.round(nowSample.generationTokens - metricsStart.generationTokens));
+        lastThroughput = {
+          elapsedSec: Number(elapsedSec.toFixed(2)),
+          promptTokensDelta,
+          generationTokensDelta,
+          inputTokensPerSec: Number((promptTokensDelta / elapsedSec).toFixed(2)),
+          outputTokensPerSec: Number((generationTokensDelta / elapsedSec).toFixed(2)),
+        };
+      }
+    }
     const summary = buildSummary([...completedRecords.values()], totalPlanned, {
       model: baseConfig.modelId,
+      backend: baseConfig.backend,
+      profile: profileId,
       concurrency,
       endpoints: endpointsList,
       repetitions,
       historyMode: effectiveHistoryMode,
       thinkingLevel,
+      plannedTasks: tasks,
+      taskMeta,
+      suiteOrder,
+      suiteAxes,
+      throughput: lastThroughput,
     });
     await atomicWriteJson(join(outputDir, "summary.json"), summary);
     await atomicWriteText(join(outputDir, "SCOREBOARD.md"), renderScoreboardMarkdown(summary));
     return summary;
   };
 
-  if (jobs.length === 0) return persistSummary();
+  if (jobs.length === 0) return persistSummary(true);
 
   let jobIndex = 0;
   const runOneTrial = async (job: { trialId: string; task: HarborTaskSpec; repetition: number }): Promise<void> => {
@@ -1857,5 +2300,5 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
     }
   });
   await Promise.all(workers);
-  return persistSummary();
+  return persistSummary(true);
 }

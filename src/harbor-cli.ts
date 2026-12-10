@@ -21,6 +21,8 @@ try {
   const { values } = parseArgs({
     options: {
       tasks: { type: "string" },
+      profile: { type: "string" },
+      suites: { type: "string" },
       out: { type: "string" },
       endpoints: { type: "string" },
       concurrency: { type: "string", default: "4" },
@@ -45,14 +47,17 @@ try {
 
   if (values.help) {
     console.log(
-      "Usage: npm run harbor -- --tasks <harbor-tasks-dir> --out <output-dir> " +
-      "[--endpoints http://127.0.0.1:8000/v1,http://127.0.0.1:8001/v1] [--concurrency 16] [--k 1] " +
+      "Usage: npm run harbor -- (--tasks <harbor-tasks-dir> | --profile <profile.json>) --out <output-dir> " +
+      "[--suites suite1,suite2] [--endpoints http://127.0.0.1:8000/v1,http://127.0.0.1:8001/v1] [--concurrency 16] [--k 1] " +
       "[--filter substr] [--limit N] [--tools read,write,edit,bash,ls] [--web] " +
       "[--history-mode auto-fold|epoch|full|worklist|working-set] [--thinking high|off] [--max-requests 48] " +
       "[--container-network auto|bridge|none|host] [--verifier-env KEY=VAL] [--no-resume]",
     );
   } else {
-    if (!values.tasks || !values.out) throw new Error("--tasks and --out are required.");
+    if ((!values.tasks && !values.profile) || !values.out) throw new Error("(--tasks or --profile) and --out are required.");
+    const suites = values.suites !== undefined
+      ? values.suites.split(",").map((s) => s.trim()).filter(Boolean)
+      : undefined;
     if (values.thinking !== "high" && values.thinking !== "off") throw new Error("--thinking must be high or off.");
     const historyRaw = values["history-mode"] ?? (process.env.RWKV_HISTORY_MODE?.trim() || "auto-fold");
     if (historyRaw !== "auto-fold" && historyRaw !== "full" && historyRaw !== "epoch" && historyRaw !== "worklist" && historyRaw !== "working-set") {
@@ -85,7 +90,9 @@ try {
     const maxVerifierTimeoutSec = posNum(values["max-verifier-timeout-sec"], "max-verifier-timeout-sec");
 
     const summary = await runHarborBenchmark({
-      tasksPath: values.tasks,
+      tasksPath: values.tasks ?? "",
+      profilePath: values.profile,
+      suites,
       outputDir: values.out,
       baseConfig,
       endpoints,
@@ -119,7 +126,12 @@ try {
         }));
       },
     });
-    console.log(JSON.stringify({ summary: summary.totals, byStatus: summary.byStatus }));
+    console.log(JSON.stringify({
+      summary: summary.totals,
+      ...(summary.throughput ? { throughput: summary.throughput } : {}),
+      ...(summary.byAxis ? { byAxis: summary.byAxis.map((a) => ({ axis: a.axisId, scorePct: a.scorePct, points: a.totalPoints, maxPoints: a.maxPoints, passed: a.passed, nonZero: a.nonZero })) } : {}),
+      byStatus: summary.byStatus,
+    }));
     if (summary.totals.infraErrors > 0) process.exitCode = 2;
   }
 } catch (error) {

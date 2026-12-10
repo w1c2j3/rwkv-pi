@@ -13,8 +13,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "../dist/config.js";
 import {
-  discoverHarborTasks, EndpointPool, loadHarborTask, parseHarborToml,
-  runHarborBenchmark, splitReusableDockerfile,
+  discoverHarborTasks, EndpointPool, loadHarborProfileTasks, loadHarborTask, parseHarborToml,
+  parseIrwkvMetricsText, runHarborBenchmark, splitReusableDockerfile,
 } from "../dist/harbor.js";
 import { hostFs } from "../dist/tolerant-tools.js";
 
@@ -398,4 +398,124 @@ test("runHarborBenchmark executes concurrent multi-step trials, enforces anti-le
   assert.equal(summary2.totals.maxPoints, 20);
   assert.ok(existsSync(join(outDir, "SCOREBOARD.md")));
   assert.match(await readFile(join(outDir, "SCOREBOARD.md"), "utf8"), /100\.00%/);
+});
+
+test("harbor profile loader aggregates 8-axis agent domains and iRWKV /metrics throughput", async (t) => {
+  const tmp = await mkdtemp(join(tmpdir(), "rwkv-harbor-profile-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+
+  const suitesRoot = join(tmp, "suites");
+  const profilesDir = join(tmp, "profiles");
+  await mkdir(profilesDir, { recursive: true });
+
+  const makeSuiteTask = async (suiteId, axis, taskName, prompt) => {
+    const suiteDir = join(suitesRoot, suiteId);
+    const taskDir = join(suiteDir, "tasks", taskName);
+    await mkdir(join(taskDir, "tests"), { recursive: true });
+    await writeFile(join(suiteDir, "SUITE.json"), JSON.stringify({ id: suiteId, radar_axis: axis }), "utf8");
+    await writeFile(join(taskDir, "task.toml"), 'schema_version = "1.4"\n[agent]\ntimeout_sec = 30\n[verifier]\ntimeout_sec = 10\n[environment]\ndocker_image = "mock:latest"\n', "utf8");
+    await writeFile(join(taskDir, "instruction.md"), prompt, "utf8");
+    await writeFile(
+      join(taskDir, "tests", "test.sh"),
+      '#!/usr/bin/env bash\nmkdir -p /logs/verifier\nif [ -f /app/ok.txt ]; then echo 1.0 > /logs/verifier/reward.txt; else echo 0.5 > /logs/verifier/reward.txt; fi\n',
+      { mode: 0o755 },
+    );
+  };
+
+  await makeSuiteTask("edit-core-v1", "edit-precision", "t1", "Write ok.txt");
+  await makeSuiteTask("edit-core-v1", "edit-precision", "t2", "Skipped by task_ids");
+  await makeSuiteTask("codefix-v1", "swe-e2e", "cf1", "Fix bug");
+
+  const profilePath = join(profilesDir, "mini-v1.1.json");
+  await writeFile(profilePath, JSON.stringify({
+    id: "mini-v1.1",
+    suites: [
+      { ref: "private:edit-core-v1", weight: 1.0, task_ids: ["t1"] },
+      { ref: "private:codefix-v1", weight: 1.0 },
+      { ref: "oss:ignored-anchor", weight: 0.0, external_anchor: true },
+    ],
+  }), "utf8");
+
+  const loaded = await loadHarborProfileTasks(profilePath);
+  assert.equal(loaded.profileId, "mini-v1.1");
+  assert.deepEqual(loaded.tasks.map((task) => task.id), ["edit-core-v1__t1", "codefix-v1__cf1"]);
+  assert.equal(loaded.taskMeta.get("edit-core-v1__t1")?.radarAxis, "edit-precision");
+  assert.equal(loaded.taskMeta.get("codefix-v1__cf1")?.radarAxis, "swe-e2e");
+
+  const parsedMetrics = parseIrwkvMetricsText([
+    '# HELP irwkv:prompt_tokens_total total',
+    'irwkv:prompt_tokens_total{engine="0",model_name="rwkv7-g1m-7.2b"} 1200.0',
+    'irwkv:prompt_tokens_total{engine="0",model_name="other-model"} 9999.0',
+    'irwkv:generation_tokens_total{engine="0",model_name="rwkv7-g1m-7.2b"} 350.0',
+  ].join("\n"), "rwkv7-g1m-7.2b");
+  assert.deepEqual(parsedMetrics, { promptTokens: 1200, generationTokens: 350 });
+
+  let metricsReads = 0;
+  const server = createServer(async (req, res) => {
+    if (req.method === "GET" && req.url === "/metrics") {
+      metricsReads++;
+      const p = metricsReads === 1 ? 1000 : 1400;
+      const g = metricsReads === 1 ? 200 : 280;
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end([
+        `irwkv:prompt_tokens_total{engine="0",model_name="rwkv7-g1m-7.2b"} ${p}`,
+        `irwkv:generation_tokens_total{engine="0",model_name="rwkv7-g1m-7.2b"} ${g}`,
+      ].join("\n"));
+      return;
+    }
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    if (req.url === "/tokenize") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ count: 100, tokens: Array(100).fill(1) }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const prompt = String(body.prompt ?? "");
+    const writeOk = prompt.includes("Write ok.txt") && !prompt.includes("User: <tool_response>");
+    const text = writeOk
+      ? '>Write ok.txt.</think>\n<tool_call>{"name":"write","arguments":{"path":"ok.txt","content":"ok"}}</tool_call>\n\nUser:'
+      : '>Done.</think>\nFinished.';
+    const stopReason = writeOk ? "\nUser:" : 0;
+    res.write(`data: ${JSON.stringify({ id: "cmpl-1", object: "text_completion", choices: [{ index: 0, text, finish_reason: "stop", stop_reason: stopReason }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ id: "cmpl-1", object: "text_completion", choices: [], usage: { prompt_tokens: 100, completion_tokens: 20 } })}\n\n`);
+    res.end("data: [DONE]\n\n");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+
+  const outDir = join(tmp, "out");
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  const baseConfig = readConfig({ RWKV_BACKEND: "irwkv", RWKV_BASE_URL: baseUrl, RWKV_MODEL: "rwkv7-g1m-7.2b", RWKV_CONTEXT_WINDOW: "32768" });
+  const summary = await runHarborBenchmark({
+    tasksPath: "",
+    profilePath,
+    outputDir: outDir,
+    baseConfig,
+    endpoints: [baseUrl],
+    concurrency: 2,
+    thinkingLevel: "high",
+    sandboxFactory: async () => ({ sandbox: await createLocalTestSandbox(tmp) }),
+  });
+
+  assert.equal(summary.backend, "irwkv");
+  assert.equal(summary.profile, "mini-v1.1");
+  assert.equal(summary.totals.planned, 2);
+  assert.equal(summary.totals.valid, 2);
+  assert.equal(summary.totals.totalPoints, 15);
+  assert.equal(summary.totals.maxPoints, 20);
+  assert.equal(summary.totals.macroEqualPct, 75);
+  assert.equal(summary.totals.nonZero, 2);
+  assert.equal(summary.byAxis?.length, 2);
+  assert.equal(summary.byAxis?.find((a) => a.axisId === "edit-precision")?.scorePct, 100);
+  assert.equal(summary.byAxis?.find((a) => a.axisId === "swe-e2e")?.scorePct, 50);
+  assert.equal(summary.bySuite?.length, 2);
+  assert.equal(summary.throughput?.promptTokensDelta, 400);
+  assert.equal(summary.throughput?.generationTokensDelta, 80);
+  const md = await readFile(join(outDir, "SCOREBOARD.md"), "utf8");
+  assert.match(md, /Agent Domain Radar/);
+  assert.match(md, /精确编辑/);
+  assert.match(md, /iRWKV Throughput/);
 });

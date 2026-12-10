@@ -70,6 +70,7 @@ scripts/build-lightning-tokenizer.mjs
 scripts/build-stage1cde-6p5b.py
 scripts/check-code-only.py
 scripts/conformance.mjs
+scripts/eval-irwkv.sh
 scripts/harness-macos-guest.sh
 scripts/harness-macos.sh
 scripts/install-lightning.py

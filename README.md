@@ -157,8 +157,11 @@ All model and harness evaluations use the frozen Harbor suite at https://hugging
 # Download the private benchmark locally (requires Hugging Face auth to RWKV-Agent-Lab)
 hf download RWKV-Agent-Lab/rwkv-agent-eval --repo-type dataset --include "private-benchmark/suites/**" --include "private-benchmark/profiles/**" --local-dir /path/to/rwkv-agent-eval
 
-# Run via rwkv-pi's Harbor runner (automatically skips _archive/ and discovers suites/*/tasks/*)
-npm run harbor -- --tasks /path/to/rwkv-agent-eval/private-benchmark/suites --out runs/rgi-bench-v1.1 --concurrency 8
+# Run via rwkv-pi's Harbor runner with a frozen RGI-Bench v1.1 profile (8-axis agent radar + per-suite breakdown)
+npm run harbor -- --profile /path/to/rwkv-agent-eval/private-benchmark/profiles/core-offline-v1.1.json --out runs/rgi-bench-v1.1 --concurrency 8
+
+# Or launch directly against a live iRWKV API (auto-detects model & max_model_len, runs doctor, tracks /metrics tok/s)
+npm run eval:irwkv -- --url http://rwkv-host:8103/v1 --out runs/rgi-v1.1-irwkv-7b2 --concurrency 10
 ```
 
 ## Engine installation

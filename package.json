@@ -42,6 +42,7 @@
     "harness:mac": "bash scripts/harness-macos.sh",
     "harness:source": "node scripts/run-pi-source.mjs dist/harness-cli.js",
     "harbor": "node scripts/run-pi-source.mjs dist/harbor-cli.js",
+    "eval:irwkv": "bash scripts/eval-irwkv.sh",
     "collab": "node scripts/run-pi-source.mjs dist/collaboration-cli.js",
     "dataset": "node dist/dataset-cli.js",
     "online-rl": "node scripts/run-pi-source.mjs dist/online-rl-cli.js",
