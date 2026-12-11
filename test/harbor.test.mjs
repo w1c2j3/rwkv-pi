@@ -13,8 +13,9 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { readConfig } from "../dist/config.js";
 import {
-  discoverHarborTasks, dockerProxyBuildArgs, EndpointPool, loadHarborProfileTasks, loadHarborTask,
-  parseHarborToml, parseIrwkvMetricsText, runHarborBenchmark, splitReusableDockerfile,
+  discoverHarborTasks, dockerProxyBuildArgs, EndpointPool, isTransientDockerNetworkError,
+  loadHarborProfileTasks, loadHarborTask, parseHarborToml, parseIrwkvMetricsText,
+  runHarborBenchmark, splitReusableDockerfile, withDockerImageLock,
 } from "../dist/harbor.js";
 import { hostFs } from "../dist/tolerant-tools.js";
 
@@ -190,6 +191,28 @@ test("dockerProxyBuildArgs forwards and mirrors HTTP/HTTPS/NO_PROXY variables", 
       "--build-arg", "no_proxy=localhost,127.0.0.1",
     ],
   );
+});
+
+test("withDockerImageLock serializes concurrent callers and classifies transient Docker errors", async (t) => {
+  const lockRoot = await mkdtemp(join(tmpdir(), "rwkv-harbor-locktest-"));
+  t.after(() => rm(lockRoot, { recursive: true, force: true }));
+  let active = 0;
+  let maxActive = 0;
+  const order = [];
+  await Promise.all([1, 2, 3].map((id) => withDockerImageLock("same-image:v1", async () => {
+    active++;
+    maxActive = Math.max(maxActive, active);
+    order.push(`start-${id}`);
+    await new Promise((r) => setTimeout(r, 40));
+    order.push(`end-${id}`);
+    active--;
+  }, lockRoot)));
+  assert.equal(maxActive, 1);
+  assert.equal(order.length, 6);
+  assert.equal(isTransientDockerNetworkError('Get "https://auth.docker.io/token": EOF'), true);
+  assert.equal(isTransientDockerNetworkError("try with --fix-missing?"), true);
+  assert.equal(isTransientDockerNetworkError("docker timed out after 600000ms."), true);
+  assert.equal(isTransientDockerNetworkError("SyntaxError: invalid Dockerfile instruction"), false);
 });
 
 test("EndpointPool assigns trials least-in-flight with sticky session IDs", () => {

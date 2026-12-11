@@ -765,6 +765,103 @@ function runProcess(
   });
 }
 
+export function isTransientDockerNetworkError(message: string): boolean {
+  return /\bEOF\b|unexpected EOF|TLS handshake|i\/o timeout|timed out|Temporary failure|Connection reset|fix-missing|InRelease|502 Bad Gateway|503 Service|504 Gateway|toomanyrequests|proxyconnect/i.test(message);
+}
+
+const DOCKER_LOCK_STALE_MS = 30 * 60_000;
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Cross-process atomic directory lock so parallel `rwkv-pi harbor` processes (e.g. 4 models
+ * running the same benchmark wave) serialize `docker pull` / `docker build` for the same tag.
+ */
+export async function withDockerImageLock<T>(
+  lockKey: string,
+  fn: () => Promise<T>,
+  lockRoot = join(tmpdir(), "rwkv-harbor-img-locks"),
+): Promise<T> {
+  await mkdir(lockRoot, { recursive: true });
+  const lockDir = join(lockRoot, createHash("sha256").update(lockKey).digest("hex").slice(0, 16));
+  const pidPath = join(lockDir, "pid");
+  const deadline = Date.now() + 25 * 60_000;
+  let acquired = false;
+  while (!acquired) {
+    try {
+      await mkdir(lockDir);
+      await writeFile(pidPath, `${process.pid}\n`, "utf8").catch(() => {});
+      acquired = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      let stale = false;
+      try {
+        const info = await stat(lockDir);
+        const ageMs = Date.now() - info.mtimeMs;
+        if (ageMs > DOCKER_LOCK_STALE_MS) {
+          stale = true;
+        } else if (ageMs > 2_000) {
+          const rawPid = await readFile(pidPath, "utf8").catch(() => "");
+          const ownerPid = Number.parseInt(rawPid.trim(), 10);
+          if (ownerPid > 0 && !isPidAlive(ownerPid)) stale = true;
+        }
+      } catch {
+        // Lock directory disappeared between mkdir and stat; retry immediately.
+        continue;
+      }
+      if (stale) {
+        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+        continue;
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function runDockerImageCommand(
+  args: readonly string[],
+  timeoutMs: number,
+  errorLabel: string,
+  maxAttempts = 2,
+): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await runProcess("docker", args, { timeoutMs });
+      if (res.exitCode === 0) return;
+      const tail = (res.stdout.toString() + res.stderr.toString()).slice(-1200);
+      if (attempt < maxAttempts && isTransientDockerNetworkError(tail)) {
+        await new Promise((r) => setTimeout(r, 5_000 * attempt));
+        continue;
+      }
+      throw new Error(`${errorLabel}: ${tail}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (attempt < maxAttempts && isTransientDockerNetworkError(msg)) {
+        await new Promise((r) => setTimeout(r, 5_000 * attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 export class HarborImageCache {
   private readonly inFlight = new Map<string, Promise<string>>();
   private readonly remainingRefs = new Map<string, number>();
@@ -782,14 +879,14 @@ export class HarborImageCache {
 
     if (task.environment.dockerImage && (!task.environment.dockerfilePath || !hasWorkspaceDir)) {
       const imageTag = task.environment.dockerImage;
-      const pullOrInspect = () => this.once(imageTag, async () => {
+      const pullTimeoutMs = Math.max(task.environment.buildTimeoutSec, 1200) * 1000;
+      const pullOrInspect = () => this.once(imageTag, () => withDockerImageLock(`img:${imageTag}`, async () => {
         const inspect = await runProcess("docker", ["image", "inspect", imageTag], { timeoutMs: 30_000 });
         if (inspect.exitCode !== 0) {
-          const pull = await runProcess("docker", ["pull", imageTag], { timeoutMs: task.environment.buildTimeoutSec * 1000 });
-          if (pull.exitCode !== 0) throw new Error(`Failed to pull ${imageTag}: ${pull.stderr.toString().slice(-800)}`);
+          await runDockerImageCommand(["pull", imageTag], pullTimeoutMs, `Failed to pull ${imageTag}`);
         }
         return imageTag;
-      });
+      }));
       if (!task.environment.dockerfilePath) {
         await pullOrInspect();
         return { imageTag, isContextSpecific: false };
@@ -825,26 +922,23 @@ export class HarborImageCache {
       }
       const digest = createHash("sha256").update(split.baseDockerfile).digest("hex").slice(0, 12);
       const imageTag = `rwkv-pi-harbor-cache:${digest}`;
-      await this.once(imageTag, async () => {
+      await this.once(imageTag, () => withDockerImageLock(`img:${imageTag}`, async () => {
         const inspect = await runProcess("docker", ["image", "inspect", imageTag], { timeoutMs: 30_000 });
         if (inspect.exitCode === 0) return imageTag;
         const emptyCtx = await mkdtemp(join(tmpdir(), "rwkv-harbor-base-"));
         try {
           const dfPath = join(emptyCtx, "Dockerfile");
           await writeFile(dfPath, split.baseDockerfile, "utf8");
-          const build = await runProcess(
-            "docker",
+          await runDockerImageCommand(
             ["build", "--network", "host", ...proxyBuildArgs, "-t", imageTag, "-f", dfPath, emptyCtx],
-            { timeoutMs: task.environment.buildTimeoutSec * 1000 },
+            task.environment.buildTimeoutSec * 1000,
+            `Docker base build failed (${imageTag})`,
           );
-          if (build.exitCode !== 0) {
-            throw new Error(`Docker base build failed (${imageTag}): ${(build.stdout.toString() + build.stderr.toString()).slice(-1200)}`);
-          }
           return imageTag;
         } finally {
           await rm(emptyCtx, { recursive: true, force: true });
         }
-      });
+      }));
       return {
         imageTag,
         ...seed,
@@ -855,19 +949,16 @@ export class HarborImageCache {
     const ctxHash = await hashDirectoryManifest(task.environment.contextDir);
     const digest = createHash("sha256").update(dockerfileRaw).update("\0").update(ctxHash).digest("hex").slice(0, 12);
     const imageTag = `rwkv-pi-harbor-ctx:${digest}`;
-    await this.once(imageTag, async () => {
+    await this.once(imageTag, () => withDockerImageLock(`img:${imageTag}`, async () => {
       const inspect = await runProcess("docker", ["image", "inspect", imageTag], { timeoutMs: 30_000 });
       if (inspect.exitCode === 0) return imageTag;
-      const build = await runProcess(
-        "docker",
+      await runDockerImageCommand(
         ["build", "--network", "host", ...proxyBuildArgs, "-t", imageTag, "-f", task.environment.dockerfilePath!, task.environment.contextDir],
-        { timeoutMs: task.environment.buildTimeoutSec * 1000 },
+        task.environment.buildTimeoutSec * 1000,
+        `Docker context build failed (${task.id})`,
       );
-      if (build.exitCode !== 0) {
-        throw new Error(`Docker context build failed (${task.id}): ${(build.stdout.toString() + build.stderr.toString()).slice(-1200)}`);
-      }
       return imageTag;
-    });
+    }));
     this.imageRefs.set(imageTag, (this.imageRefs.get(imageTag) ?? 0) + 1);
     return { imageTag, isContextSpecific: true };
   }
