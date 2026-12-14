@@ -15,7 +15,7 @@ import { isContinuationBackend, readConfig, type RwkvConfig } from "./config.js"
 import { irwkvOriginUrl } from "./lightning.js";
 import { repeatedIdenticalCall, repeatedTargetFailure, repeatedWorklistSpin } from "./loop-guard.js";
 import { promptVersion } from "./prompt.js";
-import { runtimeProvenance } from "./provenance.js";
+import { digest, runtimeProvenance } from "./provenance.js";
 import { createRwkvProvider } from "./provider.js";
 import { webFetchSuggestedName, withResultBudget } from "./result-budget.js";
 import { object } from "./tasks.js";
@@ -1398,6 +1398,8 @@ export type HarborTrialStatus =
 
 export interface HarborTrialRecord {
   schemaVersion: 1;
+  /** Legacy records without a matching request policy cannot be reused safely. */
+  requestPolicySha256?: string;
   trialId: string;
   taskId: string;
   repetition: number;
@@ -1895,6 +1897,17 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
   const thinkingLevel = options.thinkingLevel ?? "high";
   const effectiveHistoryMode = options.historyMode ?? baseConfig.historyMode;
   const piTools = parseToolList(options.tools ?? DEFAULT_PI_TOOLS);
+  // Exclude credentials and worker routing. The same mode name can represent
+  // different prompt histories, sampling parameters and generation limits.
+  const { apiKey: _key, baseUrl: _url, sessionId: _session, ...policy } = baseConfig;
+  const requestPolicySha256 = digest({
+    ...policy, historyMode: effectiveHistoryMode, thinkingLevel, maxRequests, concurrency, piTools,
+    promptVersion: policy.toolFormat === "native" ? undefined : promptVersion(policy.toolFormat),
+    web: options.enableWebTools ?? false, webTools: options.webTools?.map(tool => tool.name),
+    appendSystemPrompt: options.appendSystemPrompt,
+    maxAgentTimeoutSec: options.maxAgentTimeoutSec, maxVerifierTimeoutSec: options.maxVerifierTimeoutSec,
+    containerNetwork: options.containerNetwork,
+  });
   const endpointsList = options.endpoints?.length ? [...options.endpoints] : [baseConfig.baseUrl];
   const pool = new EndpointPool(endpointsList, { ...process.env, RWKV_BACKEND: baseConfig.backend });
   const outputDir = resolve(options.outputDir);
@@ -1952,7 +1965,9 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
       if (options.resume !== false && existsSync(existingPath)) {
         try {
           const prev = JSON.parse(await readFile(existingPath, "utf8")) as HarborTrialRecord;
-          const configMatches = prev.model === baseConfig.modelId
+          const configMatches = prev.requestPolicySha256 === requestPolicySha256
+            && prev.taskId === task.id && prev.repetition === rep
+            && prev.model === baseConfig.modelId
             && prev.historyMode === effectiveHistoryMode
             && prev.thinkingLevel === thinkingLevel;
           if (prev && prev.schemaVersion === 1 && prev.status !== "infra_error" && configMatches) {
@@ -2419,6 +2434,7 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
       const finishedMs = Date.now();
       const record: HarborTrialRecord = {
         schemaVersion: 1,
+        requestPolicySha256,
         trialId: job.trialId,
         taskId: job.task.id,
         repetition: job.repetition,

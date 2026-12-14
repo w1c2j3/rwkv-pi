@@ -138,7 +138,10 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
   const effectiveHistoryMode = options.historyMode ?? rwkv.rwkvPiHistoryMode ?? "full";
   const foldSessionKey = rwkv.rwkvPiSessionId ?? runId;
   const prevHistoryOverride = rwkv.rwkvPiHistoryModeOverride;
-  if (options.historyMode !== undefined) rwkv.rwkvPiHistoryModeOverride = options.historyMode;
+  // The transport runs before the harness payload callback. An override of
+  // the active mode must see the unabridged history. Ignore inactive options.
+  const harnessOverride = (effectiveHistoryMode === "epoch" && options.epoch !== undefined)
+    || (effectiveHistoryMode === "worklist" && options.worklist !== undefined);
   const effectiveEpochConfig = options.epoch ?? rwkv.rwkvPiEpochConfig;
   const effectiveWorklistConfig = options.worklist ?? rwkv.rwkvPiWorklistConfig;
   const worklistMode = effectiveHistoryMode === "worklist";
@@ -241,10 +244,7 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
       throw new Error("Expected OpenAI messages in the final pi request.");
     }
     let request: Record<string, unknown> = initial;
-    // Apply identical Epoch / Worklist compaction for non-RWKV providers (e.g. Teacher data collection),
-    // or whenever the caller passed explicit `options.historyMode` / `options.epoch` / `options.worklist` overrides.
-    const hasExplicitFoldOverride = options.epoch !== undefined || options.worklist !== undefined;
-    if (!rwkv.rwkvPiTransportFolded || hasExplicitFoldOverride) {
+    if (!rwkv.rwkvPiTransportFolded || harnessOverride) {
       if (effectiveHistoryMode === "auto-fold") {
         request = foldAutoFoldRequest(request).request;
       } else if (effectiveHistoryMode === "epoch") {
@@ -297,6 +297,8 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
     return suffix ? `${text.trimEnd()}\n\n${suffix}` : text;
   };
   try {
+    if (harnessOverride && rwkv.rwkvPiTransportFolded) rwkv.rwkvPiHistoryModeOverride = "full";
+    else if (options.historyMode !== undefined) rwkv.rwkvPiHistoryModeOverride = options.historyMode;
     const prompts = [task.prompt, ...followups];
     const turns: { index: number; userPrompt: string; completed: boolean }[] = [];
     for (let i = 0; i < prompts.length; i++) {

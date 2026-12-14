@@ -365,6 +365,20 @@ export interface FoldAutoFoldResult {
   readonly archivedCount: number;
 }
 
+/** Shared by runtime folding and configuration diagnostics. */
+export function autoFoldThresholds(options: FoldAutoFoldOptions = {}) {
+  const budgetTokens = options.budgetTokens ?? DEFAULT_AUTOFOLD_BUDGET_TOKENS;
+  const targetTokens = Math.min(
+    budgetTokens,
+    options.targetTokens ?? Math.round((budgetTokens * DEFAULT_AUTOFOLD_TARGET_TOKENS) / DEFAULT_AUTOFOLD_BUDGET_TOKENS),
+  );
+  const hardCapTokens = Math.max(
+    budgetTokens,
+    options.hardCapTokens ?? (budgetTokens + (DEFAULT_AUTOFOLD_HARD_CAP_TOKENS - DEFAULT_AUTOFOLD_BUDGET_TOKENS)),
+  );
+  return { budgetTokens, targetTokens, hardCapTokens };
+}
+
 export function foldAutoFoldRequest(
   request: Record<string, unknown>,
   options: FoldAutoFoldOptions = {},
@@ -372,9 +386,7 @@ export function foldAutoFoldRequest(
   const count = options.countTokens ?? estimateRwkvTokens;
   const rawMessages = Array.isArray(request.messages) ? (request.messages as OpenAIMessage[]) : [];
   const rawTools = Array.isArray(request.tools) ? request.tools : [];
-  const budgetTokens = options.budgetTokens ?? DEFAULT_AUTOFOLD_BUDGET_TOKENS;
-  const targetTokens = Math.min(budgetTokens, options.targetTokens ?? DEFAULT_AUTOFOLD_TARGET_TOKENS);
-  const hardCapTokens = Math.max(budgetTokens, options.hardCapTokens ?? DEFAULT_AUTOFOLD_HARD_CAP_TOKENS);
+  const { budgetTokens, targetTokens, hardCapTokens } = autoFoldThresholds(options);
   const backboneMaxTokens = options.backboneMaxTokens ?? DEFAULT_AUTOFOLD_BACKBONE_MAX_TOKENS;
   const keepRecentPairs = Math.max(1, options.keepRecentPairs ?? DEFAULT_AUTOFOLD_KEEP_RECENT_PAIRS);
   const exemptResultTokens = Math.max(0, options.exemptResultTokens ?? DEFAULT_AUTOFOLD_EXEMPT_RESULT_TOKENS);

@@ -456,6 +456,13 @@ test("runHarborBenchmark executes concurrent multi-step trials, enforces anti-le
   assert.equal(summary2.totals.passAtK, 1);
   // Task A took 2 requests; resume should only execute Task B's 4 requests (2 steps x 2 requests).
   assert.equal(seenHeaders.length - requestsBeforeResume, 4);
+  const beforePolicyChange = seenHeaders.length;
+  await runHarborBenchmark({
+    tasksPath: tasksDir, outputDir: outDir, concurrency: 2, endpoints: [baseUrl], resume: true,
+    baseConfig: { ...baseConfig, autoFoldBackboneMaxTokens: 6000 },
+    sandboxFactory: async () => ({ sandbox: await createLocalTestSandbox(tmp) }),
+  });
+  assert.equal(seenHeaders.length - beforePolicyChange, 6, "an auto-fold budget change invalidates both cached trials");
   assert.ok(existsSync(join(outDir, "trials", "task-a", "details.json")));
   assert.equal(summary2.totals.totalPoints, 20);
   assert.equal(summary2.totals.maxPoints, 20);

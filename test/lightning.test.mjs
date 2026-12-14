@@ -146,6 +146,14 @@ test("canonical tool-only history preserves the generated turn without an added 
   assert.equal(renderPrompt([...history, { ...assistant, reasoning_content: "Check the file." }], tools, true, false), open + ">Check the file.</think>\n" + xml + "\n\n");
 });
 
+test("the same EOD can end a tool batch or a final handoff", () => {
+  for (const [body, reason] of [[xml, "tool_calls"], ["Done.", "stop"]]) {
+    const parser = new ContinuationParser(true, tools);
+    parser.push("></think>\n" + body + "\n\n<EOD>");
+    assert.equal(parser.finish("stop", "<EOD>").reason, reason);
+  }
+});
+
 test("native stop metadata must describe an exact suffix; internal mentions remain text", () => {
   const source = "This is an example containing <EOD> inside a sentence. ".repeat(6);
   const p = new ContinuationParser(false, []), deltas = [];

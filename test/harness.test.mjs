@@ -177,3 +177,25 @@ test("provenance refuses to label npm code as a source checkout just because an 
     return true;
   });
 });
+
+test("harness lets the selected mode fold history only once", async t => {
+  for (const mode of ["epoch", "worklist", "auto-fold"]) {
+    const { options } = await setup(t, copyFileResponses);
+    const seen = [];
+    const provider = options.provider;
+    let active;
+    Object.defineProperty(provider, "rwkvPiHistoryModeOverride", {
+      configurable: true,
+      get() { seen.push(active); return active; },
+      set(mode) { active = mode; },
+    });
+    const { record } = await runTask(task, {
+      ...options, historyMode: mode,
+      epoch: { budgetTokens: 32000 }, worklist: { budgetTokens: 32000 },
+    });
+    assert.equal(record.status, "passed", record.error);
+    assert.ok(seen.length >= 2);
+    assert.ok(seen.slice(1).every(s => s === (mode === "auto-fold" ? mode : "full")));
+    assert.equal(active, undefined);
+  }
+});

@@ -144,6 +144,10 @@ export function sanitizeRwkvPayload(
 
 export interface HistoryFoldConfig {
   readonly historyMode: RwkvConfig["historyMode"];
+  readonly autoFoldBudgetTokens?: number;
+  readonly autoFoldTargetTokens?: number;
+  readonly autoFoldHardCapTokens?: number;
+  readonly autoFoldBackboneMaxTokens?: number;
   readonly epochBudgetTokens: number;
   readonly epochHardSlackTokens?: number;
   readonly epochBackboneMaxTokens?: number;
@@ -171,6 +175,10 @@ export function foldHistoryRequest(
     : undefined;
   if (config.historyMode === "auto-fold") {
     return foldAutoFoldRequest(payload, {
+      ...(config.autoFoldBudgetTokens !== undefined ? { budgetTokens: config.autoFoldBudgetTokens } : {}),
+      ...(config.autoFoldTargetTokens !== undefined ? { targetTokens: config.autoFoldTargetTokens } : {}),
+      ...(config.autoFoldHardCapTokens !== undefined ? { hardCapTokens: config.autoFoldHardCapTokens } : {}),
+      ...(config.autoFoldBackboneMaxTokens !== undefined ? { backboneMaxTokens: config.autoFoldBackboneMaxTokens } : {}),
       ...(countTokens ? { countTokens } : {}),
     }).request;
   }

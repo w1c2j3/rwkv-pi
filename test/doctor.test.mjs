@@ -55,3 +55,20 @@ test("data root: portable default, and an explicit root that is missing never fa
   assert.equal(requireDataRoot({ XDG_DATA_HOME: root }), join(root, "rwkv-pi"));
   assert.throws(() => requireDataRoot({ RWKV_PI_DATA_ROOT: join(root, "unmounted") }), /not available/);
 });
+
+test("history diagnostics report the active thresholds and only genuinely inactive settings", async t => {
+  const root = await bareRoot(t);
+  const env = {
+    RWKV_PI_DATA_ROOT: root, RWKV_AUTOFOLD_BUDGET_TOKENS: "24000",
+    RWKV_CONTEXT_WINDOW: "32768", RWKV_MAX_TOKENS: "8192", RWKV_EPOCH_KEEP_RECENT_PAIRS: "4",
+  };
+  const { history } = byName(await runDoctor({ root, offline: true, env }));
+  assert.equal(history.status, "warn");
+  assert.match(history.detail, /trigger 24000, target 16000, archive threshold 25000/);
+  assert.match(history.detail, /prior turns 2000/);
+  assert.match(history.detail, /RWKV_EPOCH_KEEP_RECENT_PAIRS/);
+  assert.match(history.detail, /output may shrink/);
+  const ws = byName(await runDoctor({ root, offline: true, env: { ...env, RWKV_HISTORY_MODE: "working-set" } }));
+  assert.match(ws.history.detail, /RWKV_AUTOFOLD_BUDGET_TOKENS/);
+  assert.doesNotMatch(ws.history.detail, /RWKV_EPOCH_KEEP_RECENT_PAIRS/);
+});

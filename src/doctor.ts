@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { loadEnvFile } from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { autoFoldThresholds, DEFAULT_AUTOFOLD_BACKBONE_MAX_TOKENS } from "./auto-fold.js";
 import { isContinuationBackend, readConfig, requireDataRoot, type RwkvConfig } from "./config.js";
 import { countPrompt } from "./lightning.js";
 import { sha256 } from "./provenance.js";
@@ -136,12 +137,50 @@ async function engineChecks(config: RwkvConfig, root: string, fetcher: typeof fe
   return checks;
 }
 
+export function inactiveHistorySettings(mode: RwkvConfig["historyMode"], env: NodeJS.ProcessEnv): string[] {
+  return Object.keys(env).filter(key => {
+    if (!env[key]?.trim()) return false;
+    if (key.startsWith("RWKV_AUTOFOLD_")) return mode !== "auto-fold";
+    if (!key.startsWith("RWKV_EPOCH_") || mode === "epoch") return false;
+    return mode !== "working-set" || !["RWKV_EPOCH_KEEP_RECENT_PAIRS", "RWKV_EPOCH_MAX_RESULT_TOKENS"].includes(key);
+  });
+}
+
+export function historyCheck(config: RwkvConfig, env: NodeJS.ProcessEnv): Check {
+  const mode = config.historyMode;
+  const notes: string[] = [];
+  let detail = `${mode}, thinking ${config.thinkingHistory}, result budget ${config.resultTokenBudget ?? 3000}`;
+  if (mode === "auto-fold") {
+    const { budgetTokens, targetTokens, hardCapTokens } = autoFoldThresholds({
+      ...(config.autoFoldBudgetTokens !== undefined ? { budgetTokens: config.autoFoldBudgetTokens } : {}),
+      ...(config.autoFoldTargetTokens !== undefined ? { targetTokens: config.autoFoldTargetTokens } : {}),
+      ...(config.autoFoldHardCapTokens !== undefined ? { hardCapTokens: config.autoFoldHardCapTokens } : {}),
+    });
+    detail += `, trigger ${budgetTokens}, target ${targetTokens}, archive threshold ${hardCapTokens}`;
+    const prior = config.autoFoldBackboneMaxTokens ?? DEFAULT_AUTOFOLD_BACKBONE_MAX_TOKENS;
+    detail += `, prior turns ${prior}`;
+    if (prior >= targetTokens) notes.push("prior turns alone may exhaust the fold target");
+    if (prior === 0) notes.push("all completed user turns will be dropped");
+    if ((config.autoFoldTargetTokens ?? 0) > budgetTokens) notes.push("target clamped to trigger");
+    if ((config.autoFoldHardCapTokens ?? budgetTokens) < budgetTokens) notes.push("archive threshold raised to trigger");
+    if (hardCapTokens + config.maxTokens > config.contextWindow) notes.push("output may shrink before archiving");
+  } else if (mode === "epoch") {
+    detail += `, trigger ${config.epochBudgetTokens}, keep ${config.epochKeepRecentPairs}, result limit ${config.epochMaxResultTokens}`;
+  }
+  const inactive = inactiveHistorySettings(mode, env);
+  if (inactive.length) {
+    notes.push(`inactive settings in ${mode} (${inactive.join(", ")})`);
+  }
+  return { name: "history", status: notes.length ? "warn" : "ok", detail: [detail, ...notes].join(", ") };
+}
+
 export async function runDoctor(options: { env?: NodeJS.ProcessEnv; offline?: boolean; root?: string; fetch?: typeof fetch } = {}): Promise<Check[]> {
   const env = options.env ?? process.env, root = options.root ?? PACKAGE_ROOT;
   const checks: Check[] = [nodeCheck(), piSourceCheck(root), tokenizerCheck(root)];
   let config: RwkvConfig | undefined;
   try {
     config = readConfig(env);
+    checks.push(historyCheck(config, env));
     checks.push(isContinuationBackend(config.backend)
       ? { name: "config", status: "ok", detail: `${config.backend}: ${config.modelId} @ ${config.baseUrl}, ${config.toolFormat}, ctx ${config.contextWindow}, out ${config.maxTokens}` }
       : { name: "config", status: "fail", detail: "RWKV_BACKEND must be lightning or irwkv for RWKV (Lightning-native tokenizer only)" });

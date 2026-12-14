@@ -16,6 +16,7 @@ import { foldEpochRequest } from "../dist/epoch.js";
 import { repeatedIdenticalCall } from "../dist/loop-guard.js";
 import { renderPrompt } from "../dist/prompt.js";
 import { readConfig } from "../dist/config.js";
+import { foldHistoryRequest } from "../dist/transport.js";
 import { webFetchSuggestedName } from "../dist/result-budget.js";
 import { checkFileSyntax, hostFs, prepareTolerantArguments, repairSpillPath, withTolerance } from "../dist/tolerant-tools.js";
 import { createWebToolsController } from "../dist/web-tools.js";
@@ -28,6 +29,19 @@ const baseTools = [
   { type: "function", function: { name: "edit", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
   { type: "function", function: { name: "bash", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } } },
 ];
+
+test("auto-fold retains earlier requests according to its own prior-turn budget", () => {
+  const request = { messages: [
+    { role: "user", content: "Keep the field name orderRef." },
+    { role: "assistant", content: "Understood." },
+    { role: "user", content: "Now write the report." },
+  ] };
+  const small = readConfig({ RWKV_AUTOFOLD_BACKBONE_MAX_TOKENS: "0", RWKV_EPOCH_BACKBONE_MAX_TOKENS: "6000" });
+  const large = readConfig({ RWKV_AUTOFOLD_BACKBONE_MAX_TOKENS: "6000", RWKV_EPOCH_BACKBONE_MAX_TOKENS: "0" });
+  assert.deepEqual(foldHistoryRequest(request, small).messages, request.messages.slice(-1));
+  assert.deepEqual(foldHistoryRequest(request, large).messages, request.messages);
+  assert.throws(() => readConfig({ RWKV_AUTOFOLD_BACKBONE_MAX_TOKENS: "-1" }), /RWKV_AUTOFOLD_BACKBONE/);
+});
 
 function callPair(id, name, args, resultText, reasoning = "") {
   return [

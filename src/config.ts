@@ -43,6 +43,12 @@ export interface RwkvConfig {
   thinkingHistory: ThinkingHistoryMode;
   /** Exact RWKV token budget per tool result before head/tail truncation + spill (`RWKV_RESULT_TOKEN_BUDGET`, default 3000; 0 disables). */
   resultTokenBudget?: number;
+  /** Optional auto-fold token thresholds for long-context models (`RWKV_AUTOFOLD_BUDGET_TOKENS`, `RWKV_AUTOFOLD_TARGET_TOKENS`, `RWKV_AUTOFOLD_HARD_CAP_TOKENS`); unset preserves legacy 13500/9000/14500 defaults. */
+  autoFoldBudgetTokens?: number;
+  autoFoldTargetTokens?: number;
+  autoFoldHardCapTokens?: number;
+  /** Combined budget for completed user turns after compaction. Zero drops all prior turns. */
+  autoFoldBackboneMaxTokens?: number;
   epochBudgetTokens: number;
   epochHardSlackTokens?: number;
   epochBackboneMaxTokens?: number;
@@ -175,6 +181,10 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
   const thinkingHistory = env.RWKV_THINKING_HISTORY?.trim() || "full";
   if (!["strip-all", "keep-last-1", "full"].includes(thinkingHistory)) throw new Error("RWKV_THINKING_HISTORY must be strip-all, keep-last-1, or full.");
   const resultTokenBudget = envInteger(env, "RWKV_RESULT_TOKEN_BUDGET", 3000, 0);
+  const autoFoldBudgetTokens = env.RWKV_AUTOFOLD_BUDGET_TOKENS?.trim() ? positiveInteger("RWKV_AUTOFOLD_BUDGET_TOKENS", 13500) : undefined;
+  const autoFoldTargetTokens = env.RWKV_AUTOFOLD_TARGET_TOKENS?.trim() ? positiveInteger("RWKV_AUTOFOLD_TARGET_TOKENS", 9000) : undefined;
+  const autoFoldHardCapTokens = env.RWKV_AUTOFOLD_HARD_CAP_TOKENS?.trim() ? positiveInteger("RWKV_AUTOFOLD_HARD_CAP_TOKENS", 14500) : undefined;
+  const autoFoldBackboneMaxTokens = env.RWKV_AUTOFOLD_BACKBONE_MAX_TOKENS?.trim() ? envInteger(env, "RWKV_AUTOFOLD_BACKBONE_MAX_TOKENS", 2000, 0) : undefined;
   const epochBudgetTokens = positiveInteger("RWKV_EPOCH_BUDGET_TOKENS", 12000);
   const epochHardSlackTokens = env.RWKV_EPOCH_HARD_SLACK_TOKENS?.trim() ? envInteger(env, "RWKV_EPOCH_HARD_SLACK_TOKENS", 2800, 0) : undefined;
   const epochBackboneMaxTokens = env.RWKV_EPOCH_BACKBONE_MAX_TOKENS?.trim() ? envInteger(env, "RWKV_EPOCH_BACKBONE_MAX_TOKENS", 4400, 0) : undefined;
@@ -235,6 +245,10 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
     historyMode: historyMode as RwkvConfig["historyMode"],
     thinkingHistory: thinkingHistory as ThinkingHistoryMode,
     resultTokenBudget,
+    ...(autoFoldBudgetTokens !== undefined ? { autoFoldBudgetTokens } : {}),
+    ...(autoFoldTargetTokens !== undefined ? { autoFoldTargetTokens } : {}),
+    ...(autoFoldHardCapTokens !== undefined ? { autoFoldHardCapTokens } : {}),
+    ...(autoFoldBackboneMaxTokens !== undefined ? { autoFoldBackboneMaxTokens } : {}),
     epochBudgetTokens,
     ...(epochHardSlackTokens !== undefined ? { epochHardSlackTokens } : {}),
     ...(epochBackboneMaxTokens !== undefined ? { epochBackboneMaxTokens } : {}),
