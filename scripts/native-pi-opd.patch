@@ -1,0 +1,31 @@
+--- a/pipeline/collect-native-pi-baton.mjs
++++ b/pipeline/collect-native-pi-baton.mjs
+@@ -38,3 +38,3 @@
+ import { buildFollowupUserText, buildToolObservationText } from "../dist/online-rl.js";
+-import { renderPrompt } from "../dist/prompt.js";
++import { promptForRequest, renderPrompt } from "../dist/prompt.js";
+ import { createRwkvProvider } from "../dist/provider.js";
+@@ -654,3 +654,3 @@
+
+-function buildNativeRwkvConfig(profile, sessionId) {
++export function buildNativeRwkvConfig(profile, sessionId) {
+   const base = readConfig();
+@@ -678,2 +678,9 @@
+     ...(profile.autoFoldHardCapTokens !== undefined ? { autoFoldHardCapTokens: profile.autoFoldHardCapTokens } : {}),
++    ...(profile.autoFoldBackboneMaxTokens !== undefined ? { autoFoldBackboneMaxTokens: profile.autoFoldBackboneMaxTokens } : {}),
++    epochBudgetTokens: profile.epochBudgetTokens ?? base.epochBudgetTokens,
++    epochKeepRecentPairs: profile.epochKeepRecentPairs ?? base.epochKeepRecentPairs,
++    epochMaxResultTokens: profile.epochMaxResultTokens ?? base.epochMaxResultTokens,
++    epochHardSlackTokens: profile.epochHardSlackTokens ?? base.epochHardSlackTokens,
++    epochBackboneMaxTokens: profile.epochBackboneMaxTokens ?? base.epochBackboneMaxTokens,
++    epochPinnedReadTokens: profile.epochPinnedReadTokens ?? base.epochPinnedReadTokens,
+     localTokenizer: true,
+@@ -837,2 +844,8 @@
+     }
++    // For the opt-in one-read repair pipeline, retain only the actual second
++    // prefill after transport folding. Never reconstruct it from the complete history.
++    if (reqs === 2 && capturedPiEnv && process.env.OPD_CAPTURE_SECOND_PROMPT === "1"
++        && profile?.backend === "lightning" && profile?.api !== "openai-completions") {
++      capturedPiEnv.decisionPrompt = promptForRequest(req, profile.toolFormat || "xml").prompt;
++    }
+     if (isOpenAIEpoch && req && Array.isArray(req.messages)) {

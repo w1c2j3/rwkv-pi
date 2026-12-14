@@ -31,6 +31,7 @@
 !/data_pipeline/core.py
 !/data_pipeline/test_pipeline.py
 !/docs/LOCAL_DEPLOYMENT.zh-CN.md
+!/docs/OPD_CYCLE.zh-CN.md
 !/docs/harness.md
 !/docs/protocol.md
 !/docs/workflows.md
@@ -58,6 +59,14 @@
 !/scripts/install-lightning.py
 !/scripts/install.sh
 !/scripts/macos-lima.yaml
+!/scripts/native-pi-opd.patch
+!/scripts/opd_cycle.py
+!/scripts/opd_decisions.py
+!/scripts/opd_history.mjs
+!/scripts/opd_paired.py
+!/scripts/opd_policy.py
+!/scripts/opd_recovery.mjs
+!/scripts/opd_replay.mjs
 !/scripts/quickstart-linux.sh
 !/scripts/quickstart-windows.ps1
 !/scripts/run-pi-source.mjs
@@ -156,6 +165,7 @@
 !/test/step-teacher.test.mjs
 !/test/subagents.test.mjs
 !/test/subagent-isolation.test.mjs
+!/test/test_opd_cycle.py
 !/test/test_xml_protocol.py
 !/test/token-budget.test.mjs
 !/test/tolerant-tools.test.mjs
