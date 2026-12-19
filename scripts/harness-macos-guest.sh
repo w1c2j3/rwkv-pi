@@ -68,6 +68,13 @@ else
   npm ci --no-audit --no-fund
   printf '%s\n' "$lock" > "$install_stamp"
 fi
+if [[ -d .upstream/pi ]]; then
+  want_pi=$(node -e 'process.stdout.write(JSON.parse(require("node:fs").readFileSync("pi-source.lock.json","utf8")).commit)')
+  have_pi=$(git -C .upstream/pi rev-parse HEAD 2>/dev/null || true)
+  if [[ "$have_pi" != "$want_pi" ]]; then
+    rm -rf .upstream/pi
+  fi
+fi
 npm run pi:setup
 # The npm setup alias builds again; both paths above already produced dist/.
 node scripts/setup-lightning.mjs

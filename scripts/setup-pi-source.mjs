@@ -26,7 +26,12 @@ const desiredStamp = stampHash.digest("hex");
 const stampPath = join(checkout, ".rwkv-pi-setup.stamp");
 const dataDest = join(checkout, "packages/ai/src/providers/data");
 const revision = git(["-C", checkout, "rev-parse", "HEAD"]);
-if (revision !== lock.commit) throw new Error("pi checkout differs from pi-source.lock.json; refusing to change an existing checkout.");
+if (revision !== lock.commit) {
+  throw new Error(
+    `pi checkout (${revision.slice(0, 12)}) differs from pi-source.lock.json (${lock.tag} ${lock.commit.slice(0, 12)}); ` +
+    `refusing to change an existing checkout. Remove .upstream/pi and re-run npm run pi:setup to upgrade.`,
+  );
+}
 
 if (!existsSync(stampPath) || readFileSync(stampPath, "utf8").trim() !== desiredStamp || !existsSync(dataDest)) {
   for (const name of patchFiles) {

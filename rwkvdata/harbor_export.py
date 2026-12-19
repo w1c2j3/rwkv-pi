@@ -28,7 +28,7 @@ from . import faults as faults_mod
 from . import test_turn
 from .bundle import Bundle
 
-PI_VERSION = "1.5.0"          # latest stable at least a week old (1.5.1 published 2026-11-09)
+PI_VERSION = "1.10.0"         # latest stable at least a week old (1.10.0 published 2026-12-11)
 NODE_VERSION = "22.22.1"  # matches the runtime used for environment checks on 82
 DOCKERFILE = f"""\
 FROM ubuntu:24.04

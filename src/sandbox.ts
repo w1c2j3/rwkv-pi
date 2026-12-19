@@ -19,7 +19,8 @@ import { LIST_FILES_SCRIPT, MAX_LISTED_FILES, SKIPPED_DIRECTORIES, type Workspac
 export const WORKSPACE_MOUNT = "/workspace";
 
 type Spawned = ChildProcessByStdio<null, Readable, Readable>;
-type SpawnHook = { spawn: (command: string, args: string[]) => Spawned };
+type SpawnOptions = { cwd?: string };
+type SpawnHook = { spawn: (command: string, args: string[], options?: SpawnOptions) => Spawned };
 
 /** Host binary pi itself would run (PATH, then pi's managed bin directory). */
 function hostBinary(name: "rg" | "fd"): string | undefined {
@@ -85,9 +86,9 @@ export class WorkspaceSandbox {
       if (binary) { this.prefix.push("--ro-bind", binary, `/opt/rwkv-pi/bin/${name}`); this.searchBinaries.add(name); }
     }
     this.prefix.push(
-      "--bind", resolve(hostCwd), this.cwd, "--chdir", this.cwd, "--clearenv",
+      "--bind", resolve(hostCwd), this.cwd, "--clearenv",
       "--setenv", "HOME", "/home/sandbox", "--setenv", "PATH", "/opt/rwkv-pi/bin:/usr/local/bin:/usr/bin:/bin",
-      "--setenv", "LANG", "C.UTF-8", "--",
+      "--setenv", "LANG", "C.UTF-8",
     );
   }
 
@@ -95,7 +96,7 @@ export class WorkspaceSandbox {
     const prefix = ["run", "--rm", "--init", "-i", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
       "--read-only", "--tmpfs", "/tmp:rw,exec,size=2g", "--tmpfs", "/home/sandbox:rw,size=256m", "--pids-limit", "1024",
       "--memory", "8g", "--user", `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`, "--entrypoint", "",
-      "-v", `${dockerHostPath(resolve(hostCwd))}:${env.workdir}`, "-w", env.workdir,
+      "-v", `${dockerHostPath(resolve(hostCwd))}:${env.workdir}`,
       "-v", `${dockerHostPath(process.execPath)}:/opt/rwkv-pi/bin/node:ro`];
     if (spillHostDir) {
       mkdirSync(resolve(spillHostDir), { recursive: true, mode: 0o700 });
@@ -110,13 +111,13 @@ export class WorkspaceSandbox {
   }
 
   /** The launcher argv for one isolated call, and how to end it early. */
-  private launch(argv: string[]): { command: string; args: string[]; env: NodeJS.ProcessEnv; kill: () => void } {
-    if (!this.environment) return { command: "bwrap", args: [...this.prefix, ...argv], env: { PATH: "/usr/bin:/bin" }, kill: () => {} };
+  private launch(argv: string[], cwd = this.cwd): { command: string; args: string[]; env: NodeJS.ProcessEnv; kill: () => void } {
+    if (!this.environment) return { command: "bwrap", args: [...this.prefix, "--chdir", cwd, "--", ...argv], env: { PATH: "/usr/bin:/bin" }, kill: () => {} };
     // Killing the docker client does not stop its container; stop it by name.
     const name = `rwkv-pi-${randomUUID()}`;
     const kill = () => { spawn("docker", ["kill", name], { stdio: "ignore", detached: true }).on("error", () => {}).unref(); };
     const env = { PATH: "/usr/bin:/bin", ...(process.env.HOME ? { HOME: process.env.HOME } : {}), ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}) };
-    return { command: "docker", args: [...this.prefix, "--name", name, this.environment.image, ...argv], env, kill };
+    return { command: "docker", args: [...this.prefix, "-w", cwd, "--name", name, this.environment.image, ...argv], env, kill };
   }
 
   async exec(argv: string[], options: {
@@ -193,10 +194,10 @@ export class WorkspaceSandbox {
     "require('node:fs').mkdirSync(process.argv[1],{recursive:true})", path]); };
 
   /** Start rg/fd inside the namespace; pi passes the command name it resolved on the host. */
-  private spawnSearch = (command: string, args: string[]): Spawned => {
+  private spawnSearch = (command: string, args: string[], options?: SpawnOptions): Spawned => {
     const name = basename(command) === "fdfind" ? "fd" : basename(command);
     if (!this.searchBinaries.has(name)) throw new Error(`${name} is not available inside the sandbox.`);
-    const launched = this.launch([`/opt/rwkv-pi/bin/${name}`, ...args]);
+    const launched = this.launch([`/opt/rwkv-pi/bin/${name}`, ...args], options?.cwd);
     const child = spawn(launched.command, launched.args, { stdio: ["ignore", "pipe", "pipe"], env: launched.env }) as Spawned;
     let dockerKilled = false;
     const stopContainer = () => {
@@ -256,9 +257,14 @@ export class WorkspaceSandbox {
       for (const name of needed) {
         if (!this.searchBinaries.has(name === "grep" ? "rg" : "fd")) throw new Error(`${name} requires ${name === "grep" ? "rg" : "fd"} on the host.`);
         let called = false;
-        const hook: SpawnHook = { spawn: (command, args) => { called = true; return spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] }) as Spawned; } };
+        const hook: SpawnHook = {
+          spawn: (command, args, options) => {
+            called = true;
+            return spawn(command, args, { cwd: options?.cwd, stdio: ["ignore", "pipe", "pipe"] }) as Spawned;
+          },
+        };
         const definition = name === "grep"
-          ? createGrepToolDefinition(dir, { operations: { isDirectory: async () => true, readFile: async () => "", ...hook } as never })
+          ? createGrepToolDefinition(dir, { operations: { isDirectory: async () => true, ...hook } as never })
           : createFindToolDefinition(dir, { operations: { exists: async () => true, glob: async () => [], ...hook } as never });
         const params = name === "grep" ? { pattern: "needle" } : { pattern: "*.txt" };
         await (definition.execute as (...a: unknown[]) => Promise<unknown>)("probe", params, undefined, undefined, undefined);
@@ -284,9 +290,9 @@ export class WorkspaceSandbox {
           });
         },
       } }),
-      // spawn is the patched-pi hook (patches/pi); the published 1.5.0 types do not declare it.
+      // spawn is the patched-pi hook (patches/pi); the published 1.10.0 types do not declare it.
       grep: () => createGrepToolDefinition(this.cwd, { operations: {
-        isDirectory: this.isDirectory, readFile: async (path: string) => (await this.readFile(path)).toString("utf8"), ...search,
+        isDirectory: this.isDirectory, ...search,
       } as never }),
       find: () => createFindToolDefinition(this.cwd, { operations: { exists: this.exists, glob: async () => [], ...search } as never }),
       ls: () => {

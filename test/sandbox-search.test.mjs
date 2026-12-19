@@ -40,8 +40,11 @@ test("sandboxed grep/find/ls match pi's host output and cannot read outside the 
   assert.deepEqual([grep.name, find.name, ls.name], ["grep", "find", "ls"]);
   const host = { grep: createGrepToolDefinition(cwd), find: createFindToolDefinition(cwd), ls: createLsToolDefinition(cwd) };
   for (const [name, params] of [
-    ["grep", { pattern: "needle" }], ["grep", { pattern: "NEEDLE", ignoreCase: true, context: 1 }], ["grep", { pattern: "needle", path: "src", glob: "*.py" }],
-    ["find", { pattern: "*.py" }], ["find", { pattern: "src/**/*.py" }], ["ls", {}], ["ls", { path: "src" }],
+    ["grep", { pattern: "needle" }], ["grep", { pattern: "NEEDLE", ignoreCase: true, context: 1 }],
+    ["grep", { pattern: "needle", path: "src", glob: "*.py" }],
+    ["grep", { pattern: "needle", path: "src", glob: "pkg/*.py" }],
+    ["find", { pattern: "*.py" }], ["find", { pattern: "src/*.py" }], ["find", { pattern: "src/**/*.py" }],
+    ["ls", {}], ["ls", { path: "src" }],
   ]) {
     const sandboxed = await run({ grep, find, ls }[name], params);
     const expected = await run(host[name], params);

@@ -77,6 +77,16 @@ test('native planning loop delegates to RWKV, requires diff review, applies outp
   assert.equal(participation.models.teacher.toolCalls, 0);
   assert.equal(participation.fileEditEvents.rwkv, 1);
   assert.equal(participation.subagentStates.completed, 1);
+  const usageEvents = stdout.split('\n').filter(Boolean).flatMap(line => {
+    try { const ev = JSON.parse(line); return ev.type === 'entry_appended' && ev.entry?.type === 'usage' ? [ev.entry] : []; } catch { return []; }
+  });
+  assert.equal(usageEvents.length, 1);
+  assert.equal(usageEvents[0].kind, 'subagent');
+  assert.equal(usageEvents[0].provider, 'rwkv');
+  assert.equal(usageEvents[0].model, 'fixture-student');
+  assert.equal(usageEvents[0].usage.input, participation.models.rwkv.inputTokens);
+  assert.equal(usageEvents[0].usage.output, participation.models.rwkv.outputTokens);
+  assert.ok(usageEvents[0].usage.input > 0 && usageEvents[0].usage.output > 0);
   const projectDirs = await readdir(join(data, 'runs/participation'));
   assert.equal(projectDirs.length, 1);
 });

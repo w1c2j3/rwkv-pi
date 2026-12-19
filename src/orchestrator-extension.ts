@@ -2,7 +2,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { envInteger, readConfig } from "./config.js";
-import { SubagentManager, type Subagent } from "./subagents.js";
+import { reportSubagentUsage, SubagentManager, type Subagent } from "./subagents.js";
 import { createTeacherProvider, readTeacherConfig, withDeepSeekChinese } from "./teacher.js";
 import { budgetedTeacher } from "./teacher-budget.js";
 import { claimParticipationSlot } from "./project-participation.js";
@@ -38,10 +38,12 @@ export async function registerSubagentTools(pi: ExtensionAPI, parent: "rwkv" | "
   const teacher = parent === "teacher" ? readTeacherConfig() : undefined;
   const paid = teacher?.kind === "deepseek" ? await budgetedTeacher(createTeacherProvider(teacher)) : undefined;
   if (teacher) pi.registerProvider(paid?.provider ?? createTeacherProvider(teacher));
-  const mainModelId = teacher?.modelId ?? readConfig().modelId;
+  const rwkvModelId = readConfig().modelId;
+  const mainModelId = teacher?.modelId ?? rwkvModelId;
   const lengthContinues = teacher ? envInteger(process.env, "RWKV_ORCH_LENGTH_CONTINUES", 3, 0) : 0;
   const plan = new SubagentPlan();
   const reviewed = new Map<string, string>();
+  const reportedUsage = new Set<string>();
   let pendingContinue = false;
   pi.on("input", async (event) => {
     // Native automatic continuation is extension input, not a fresh user task: never append suffixes or wipe plans.
@@ -68,6 +70,7 @@ export async function registerSubagentTools(pi: ExtensionAPI, parent: "rwkv" | "
     ui = ctx.ui;
     manager ??= new SubagentManager(ctx.cwd, undefined, undefined, (agent) => {
       metrics(ctx).subagent(agent.id, agent.work, agent.state);
+      reportSubagentUsage(pi, rwkvModelId, agent, reportedUsage);
       status();
       if (agent.finishedAt && ctx.isIdle()) ctx.ui.notify(`RWKV subagent ${agent.name} (${agent.id}) ${agent.state}`, agent.state === "completed" ? "info" : "warning");
     });

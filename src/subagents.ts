@@ -13,6 +13,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { dataRoot, envInteger, readConfig } from "./config.js";
 import { countMessage, emptyCounters, type WorkCounters } from "./project-participation.js";
 import { WORKSPACE_MOUNT } from "./sandbox.js";
@@ -138,6 +139,34 @@ function seedFd(agentDir: string, cache: string) {
     }
   }
   mkdirSync(dirname(target), { recursive: true }); copyFileSync(cached, target);
+}
+
+/** Report finished RWKV subagent token usage once via Pi's native session usage log (`pi.appendUsage`). */
+export function reportSubagentUsage(
+  pi: Partial<Pick<ExtensionAPI, "appendUsage">>,
+  modelId: string,
+  agent: Subagent,
+  reported: Set<string>,
+): void {
+  if (!agent.finishedAt || reported.has(agent.id)) return;
+  reported.add(agent.id);
+  const input = agent.work.inputTokens;
+  const output = agent.work.outputTokens;
+  if ((input <= 0 && output <= 0) || typeof pi.appendUsage !== "function") return;
+  pi.appendUsage({
+    kind: "subagent",
+    provider: "rwkv",
+    model: modelId,
+    usage: {
+      input,
+      output,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: input + output,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    note: `${agent.id} ${agent.name} (${agent.state})`,
+  });
 }
 
 export class SubagentManager {

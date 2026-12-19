@@ -1,17 +1,18 @@
 diff --git a/packages/coding-agent/src/core/tools/find.ts b/packages/coding-agent/src/core/tools/find.ts
-index 77ba1b3..c96a97f 100644
+index 57b7199..6eb943f 100644
 --- a/packages/coding-agent/src/core/tools/find.ts
 +++ b/packages/coding-agent/src/core/tools/find.ts
-@@ -1,6 +1,7 @@
+@@ -1,7 +1,8 @@
  import { createInterface } from "node:readline";
 -import { spawn } from "child_process";
 +import { type ChildProcessByStdio, spawn } from "child_process";
+ import { Minimatch } from "minimatch";
  import path from "path";
 +import type { Readable } from "stream";
  import { type Static, Type } from "typebox";
  import { ensureTool } from "../../utils/tools-manager.ts";
  import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
-@@ -53,6 +54,8 @@ export interface FindOperations {
+@@ -55,6 +56,8 @@ export interface FindOperations {
  	exists: (absolutePath: string) => Promise<boolean> | boolean;
  	/** Find files matching glob pattern. Returns relative or absolute paths. */
  	glob: (pattern: string, cwd: string, options: { ignore: string[]; limit: number }) => Promise<string[]> | string[];
@@ -20,8 +21,8 @@ index 77ba1b3..c96a97f 100644
  }
  
  const defaultFindOperations: FindOperations = {
-@@ -111,8 +114,8 @@ export function createFindToolDefinition(
- 						const effectiveLimit = limit ?? DEFAULT_LIMIT;
+@@ -114,8 +117,8 @@ export function createFindToolDefinition(
+ 						const effectiveLimit = Math.max(1, Math.floor(limit ?? DEFAULT_LIMIT));
  						const ops = customOps ?? defaultFindOperations;
  
 -						// If custom operations provide glob(), use that instead of fd.
@@ -31,7 +32,7 @@ index 77ba1b3..c96a97f 100644
  							if (!(await ops.exists(searchPath))) {
  								settle(() => reject(new Error(`Path not found: ${searchPath}`)));
  								return;
-@@ -186,7 +189,7 @@ export function createFindToolDefinition(
+@@ -192,7 +195,7 @@ export function createFindToolDefinition(
  						// https://github.com/earendil-works/pi/issues/5960
  						let insideGitRepo = false;
  						for (let current = searchPath; ; ) {
@@ -40,21 +41,23 @@ index 77ba1b3..c96a97f 100644
  								insideGitRepo = true;
  								break;
  							}
-@@ -212,7 +215,7 @@ export function createFindToolDefinition(
- 						}
- 						args.push("--", effectivePattern, searchPath);
- 
+@@ -251,7 +254,9 @@ export function createFindToolDefinition(
+ 						// An abort during the .git lookup above already rejected the call, but there was no
+ 						// child to stop yet. Do not start fd.
+ 						if (signal?.aborted) return;
 -						const child = spawn(fdPath, args, { stdio: ["ignore", "pipe", "pipe"] });
-+						const child = customOps?.spawn ? customOps.spawn(fdPath, args) : spawn(fdPath, args, { stdio: ["ignore", "pipe", "pipe"] });
++						const child = customOps?.spawn
++							? customOps.spawn(fdPath, args)
++							: spawn(fdPath, args, { stdio: ["ignore", "pipe", "pipe"] });
  						const rl = createInterface({ input: child.stdout });
  						let stderr = "";
- 						const lines: string[] = [];
+ 						// Results within the limit, stored only up to the first one past the byte cap:
 diff --git a/packages/coding-agent/src/core/tools/grep.ts b/packages/coding-agent/src/core/tools/grep.ts
-index e449e08..a97db84 100644
+index defc63b..53c534a 100644
 --- a/packages/coding-agent/src/core/tools/grep.ts
 +++ b/packages/coding-agent/src/core/tools/grep.ts
 @@ -1,7 +1,8 @@
- import { readFile as fsReadFile, stat as fsStat } from "node:fs/promises";
+ import { stat as fsStat } from "node:fs/promises";
  import { createInterface } from "node:readline";
 -import { spawn } from "child_process";
 +import { type ChildProcessByStdio, spawn } from "child_process";
@@ -63,21 +66,34 @@ index e449e08..a97db84 100644
  import { type Static, Type } from "typebox";
  import { ensureTool } from "../../utils/tools-manager.ts";
  import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
-@@ -54,6 +55,8 @@ export interface GrepOperations {
- 	isDirectory: (absolutePath: string) => Promise<boolean> | boolean;
- 	/** Read file contents for context lines */
- 	readFile: (absolutePath: string) => Promise<string> | string;
+@@ -61,6 +62,12 @@ export interface GrepOperations {
+ 	 * @deprecated Ignored. Context lines come directly from ripgrep. Override the tool's execute() for remote search.
+ 	 */
+ 	readFile?: (absolutePath: string) => Promise<string> | string;
 +	/** Start ripgrep, for example inside an isolated environment. Default: spawn on the local host. */
-+	spawn?: (command: string, args: string[]) => ChildProcessByStdio<null, Readable, Readable>;
++	spawn?: (
++		command: string,
++		args: string[],
++		options?: { cwd?: string },
++	) => ChildProcessByStdio<null, Readable, Readable>;
  }
  
  const defaultGrepOperations: GrepOperations = {
-@@ -166,7 +169,7 @@ export function createGrepToolDefinition(
- 						if (glob) args.push("--glob", glob);
- 						args.push("--", pattern, searchPath);
+@@ -172,10 +179,13 @@ export function createGrepToolDefinition(
+ 						// searchPath (macOS /tmp) would no longer lie under the glob root.
+ 						args.push("--", pattern, isDirectory ? "." : searchPath);
  
--						const child = spawn(rgPath, args, { stdio: ["ignore", "pipe", "pipe"] });
-+						const child = ops.spawn ? ops.spawn(rgPath, args) : spawn(rgPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+-						const child = spawn(rgPath, args, {
+-							cwd: isDirectory ? searchPath : undefined,
+-							stdio: ["ignore", "pipe", "pipe"],
+-						});
++						const spawnCwd = isDirectory ? searchPath : undefined;
++						const child = ops.spawn
++							? ops.spawn(rgPath, args, { cwd: spawnCwd })
++							: spawn(rgPath, args, {
++									cwd: spawnCwd,
++									stdio: ["ignore", "pipe", "pipe"],
++								});
  						const rl = createInterface({ input: child.stdout });
  						let stderr = "";
  						let matchCount = 0;

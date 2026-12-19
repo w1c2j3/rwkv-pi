@@ -8,7 +8,7 @@ import { Type } from "typebox";
 import { readConfig } from "./config.js";
 import { createRwkvModel } from "./provider.js";
 import { SubagentPlan } from "./subagent-plan.js";
-import { SubagentManager, type Subagent } from "./subagents.js";
+import { reportSubagentUsage, SubagentManager, type Subagent } from "./subagents.js";
 import type { RwkvInspectorStore } from "./rwkv-inspector.js";
 
 const WIDGET_KEY = "rwkv-subagent-hud";
@@ -385,9 +385,11 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
     }
   }
 
+  const reportedUsage = new Set<string>();
   function getManager(ctx: ExtensionContext): SubagentManager {
     lastCtx = ctx;
     manager ??= new SubagentManager(hostCwd, undefined, resolveSubagentDataDir(), (agent) => {
+      reportSubagentUsage(pi, rwkvConfig.modelId, agent, reportedUsage);
       scheduleHudRefresh(ctx, Boolean(agent.finishedAt));
       if (agent.finishedAt && ctx.isIdle()) {
         ctx.ui.notify(`RWKV 子 Agent ${agent.name} (${agent.id}) 已结束: ${agent.state}`, agent.state === "completed" ? "info" : "warning");

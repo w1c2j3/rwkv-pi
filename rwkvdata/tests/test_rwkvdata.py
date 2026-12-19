@@ -70,8 +70,8 @@ class TestExport(unittest.TestCase):
             self.assertNotIn("golang", (task / "environment/Dockerfile").read_text())
             self.assertNotIn("task-setup", (task / "environment/Dockerfile").read_text())
             fast = harbor_export.export(bundle.load(_bundle_file(root)), root / "out-fast",
-                                        base_image="rwkv-pi-harbor-base:1.5.0")
-            self.assertIn("FROM rwkv-pi-harbor-base:1.5.0\n", (fast / "environment/Dockerfile").read_text())
+                                        base_image="rwkv-pi-harbor-base:1.10.0")
+            self.assertIn("FROM rwkv-pi-harbor-base:1.10.0\n", (fast / "environment/Dockerfile").read_text())
             self.assertNotIn("apt-get", (fast / "environment/Dockerfile").read_text())
 
     def test_shebang_files_are_executable(self):
