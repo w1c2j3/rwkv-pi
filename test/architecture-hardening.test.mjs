@@ -353,3 +353,182 @@ test("result-budget bounds read and bash outputs cleanly; prompt collapses inter
     await rm(spillDir, { recursive: true, force: true });
   }
 });
+
+test("Audit batch regressions: spill traversal, anchored edit indent/mixed oldText, auto-fold isolation, read budget, security verifier, DAgger, stall-detector, XML, CJK working-set", async () => {
+  const { mkdir, readFile, writeFile } = await import("node:fs/promises");
+  const { createEditToolDefinition } = await import("@earendil-works/pi-coding-agent");
+  const { hostFs, repairSpillPath, prepareTolerantArguments, withTolerance } = await import("../dist/tolerant-tools.js");
+  const { computeFoldedUnreadPaths, isFoldedUnreadPath, setFoldedUnreadPaths } = await import("../dist/auto-fold.js");
+  const { capReadOutput, withResultBudget } = await import("../dist/result-budget.js");
+  const { StallDetector } = await import("../dist/stall-detector.js");
+  const { verifySecurityAuditReport } = await import("../data_pipeline/security_audit_verifier.mjs");
+  const { prepareDaggerScene } = await import("../data_pipeline/dagger_rollout.mjs");
+
+  const tmp = await mkdtemp(join(tmpdir(), "rwkv-audit-reg-"));
+  try {
+    // 1. repairSpillPath must reject path traversal (`..`) out of spillHostDir
+    const spillHost = join(tmp, "spill");
+    await mkdir(spillHost, { recursive: true });
+    await writeFile(join(tmp, "secret.txt"), "TOP_SECRET", "utf8");
+    await writeFile(join(spillHost, "ok.txt"), "ALLOWED", "utf8");
+    assert.equal(repairSpillPath("/tmp/dsh-spill/a/../../secret.txt", spillHost, tmp), undefined);
+    assert.equal(repairSpillPath("/tmp/dsh-spill/ok.txt", spillHost, tmp), join(spillHost, "ok.txt"));
+
+    // 2. Anchored line edit must not double-indent already-indented newText when start_text omits indent
+    const editWs = join(tmp, "edit-ws");
+    await mkdir(editWs, { recursive: true });
+    await writeFile(join(editWs, "app.py"), "def f():\n    x = 1\n    return x\n", "utf8");
+    const wrappedEdit = withTolerance(createEditToolDefinition(editWs), editWs, hostFs);
+    const preparedAnchored = wrappedEdit.prepareArguments({
+      path: "app.py",
+      edits: [{ start_line: 2, end_line: 2, start_text: "x = 1", newText: "    x = 2" }],
+    });
+    await wrappedEdit.execute("c-anch", preparedAnchored, undefined, undefined, { cwd: editWs });
+    assert.equal(await readFile(join(editWs, "app.py"), "utf8"), "def f():\n    x = 2\n    return x\n");
+
+    // 3. Mixed { start_line, oldText, newText } preserves text-mode oldText verification instead of line-mode bypass
+    const mixedPrepared = prepareTolerantArguments("edit", {
+      path: "app.py",
+      edits: [{ start_line: 2, oldText: "x = 1", newText: "x = 2" }],
+    });
+    assert.deepEqual(mixedPrepared.edits[0], { oldText: "x = 1", newText: "x = 2" });
+
+    // 4. auto-fold exact normalized path isolation & no false fold match on "[Read " file content
+    setFoldedUnreadPaths("reg-sess", ["src/index.ts"]);
+    assert.equal(isFoldedUnreadPath(["reg-sess"], "index.ts"), false);
+    assert.equal(isFoldedUnreadPath(["reg-sess"], "src/index.ts"), true);
+    setFoldedUnreadPaths("reg-sess", []);
+    const rawMsgs = [
+      { role: "assistant", tool_calls: [{ id: "c1", function: { name: "read", arguments: JSON.stringify({ path: "notes.txt" }) } }] },
+      { role: "tool", tool_call_id: "c1", content: "[Read me first]\nline 2" },
+    ];
+    assert.deepEqual(computeFoldedUnreadPaths(rawMsgs, [...rawMsgs]), []);
+
+    // 5. capReadOutput caps single oversized line in a multi-line file; withResultBudget preserves line numbering after path repair
+    const giantLineFile = "x".repeat(4000) + "\nline2\n";
+    const capped = capReadOutput(giantLineFile, 120, 1);
+    assert.ok(capped && capped.length < 1500);
+    const fakeRead = withResultBudget({
+      name: "read",
+      description: "read",
+      parameters: {},
+      async execute() {
+        const body = Array.from({ length: 120 }, (_, i) => `line ${i + 1}: ` + "abc ".repeat(10)).join("\n");
+        return { content: [{ type: "text", text: `[old.txt does not exist; used new.txt instead.]\n${body}` }] };
+      },
+    }, { budgetTokens: 150 });
+    const readOut = (await fakeRead.execute("id", { path: "old.txt", offset: 1 })).content[0].text;
+    assert.ok(readOut.startsWith("[old.txt does not exist; used new.txt instead.]\nline 1:"));
+    const shownMatch = readOut.match(/Showing lines 1-(\d+)/);
+    assert.ok(shownMatch);
+    const lastLineShown = Number(shownMatch[1]);
+    assert.ok(readOut.includes(`line ${lastLineShown}:`), `expected line ${lastLineShown} in output`);
+    assert.ok(!readOut.includes(`line ${lastLineShown + 1}:`), `should not include line ${lastLineShown + 1}`);
+
+    // 6. buildDataset rejects <EOD> in reasoning, array content, and tool_calls arguments
+    const baseTask = {
+      schemaVersion: 1, id: "reg-eod-nested", family: "reg-eod-nested", split: "train", source: "unit",
+      prompt: "ok", files: { "a.txt": "1" }, tools: ["read"], checks: [{ type: "file_equals", path: "a.txt", expected: "1" }],
+    };
+    const { id: _i, split: _s, ...def } = baseTask;
+    const makeRun = (stepMsg) => ({
+      schemaVersion: 1, runId: "r-eod", task: baseTask, taskSha256: digest(def), role: "teacher",
+      model: { provider: "t", id: "m" }, provenance: {}, isolation: "none", status: "passed",
+      checks: [{ passed: true, detail: "ok" }], messages: [],
+      steps: [{
+        request: { messages: [{ role: "user", content: [{ type: "text", text: "ok" }] }, ...stepMsg], tools: readTool },
+        response: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] },
+      }],
+    });
+    const resArr = buildDataset([makeRun([{ role: "user", content: [{ type: "text", text: "bad <EOD> text" }] }])]);
+    assert.equal(resArr.samples.length, 0);
+    assert.match(resArr.rejected[0].reason, /Embedded <EOD>/);
+    const resArg = buildDataset([makeRun([
+      { role: "assistant", content: null, tool_calls: [{ id: "tc1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: "a<EOD>.txt" }) } }] },
+      { role: "tool", tool_call_id: "tc1", content: "ok" },
+    ])]);
+    assert.equal(resArg.samples.length, 0);
+    assert.match(resArg.rejected[0].reason, /Embedded <EOD>/);
+
+    // 7. security_audit_verifier: clean control NOT bypassed by citing vulnerable file first; fenced code p1=1 ignored; uncited sub-finding caught
+    const secWs = join(tmp, "sec-ws");
+    await mkdir(secWs, { recursive: true });
+    await writeFile(join(secWs, "vuln.py"), "def run(cmd):\n    os.system(cmd)\n", "utf8");
+    await writeFile(join(secWs, "clean.py"), "def safe(x):\n    return int(x)\n", "utf8");
+    const bypassReport = [
+      "## P0 漏洞清单",
+      "### 1. 命令注入",
+      "根因：vuln.py:2 直接拼接命令并同时影响 clean.py:2 导致执行。",
+      "修复建议：使用参数化调用。",
+      "```python",
+      "p1 = 123",
+      "```",
+    ].join("\n");
+    const secRes = verifySecurityAuditReport({
+      workspaceDir: secWs,
+      reportText: bypassReport,
+      spec: { cleanControlFiles: ["workspace/clean.py"] },
+    });
+    assert.equal(secRes.passed, false);
+    assert.ok(secRes.cleanFalsePositives.length >= 1, "clean-control accusation must not be bypassed by first citation");
+    assert.equal(secRes.severityCounts.P1, 0, "p1 = 123 inside code fence must not create phantom P1 finding");
+
+    // 8. prepareDaggerScene places synthetic toolResult immediately after its issuing assistant turn
+    const scene = prepareDaggerScene({
+      task: { prompt: "fix" },
+      messages: [
+        { role: "user", content: [{ type: "text", text: "fix" }] },
+        { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a.py" } }] },
+        { role: "user", content: [{ type: "text", text: "followup" }] },
+      ],
+      steps: [],
+    });
+    assert.equal(scene.messages[1].role, "assistant");
+    assert.equal(scene.messages[2].role, "toolResult");
+    assert.equal(scene.messages[2].toolCallId, "c1");
+    assert.equal(scene.messages[3].role, "user");
+
+    // 9. xml.ts rejects empty string type and handles choice: null without TypeError
+    assert.throws(() => parseCalls('<tool_call>{"type":"","function":{"name":"read","arguments":{"path":"a"}}}</tool_call>', readTool, "auto", false), /Invalid function wrapper/);
+    assert.equal(parseCalls('<tool_call>{"name":"read","arguments":{"path":"a"}}</tool_call>', readTool, null, false).length, 1);
+
+    // 10. StallDetector counts parallel failed tool batch as 1 failed turn, not 3
+    const det = new StallDetector({ consecutiveErrors: 3, cycleRepeats: 3, maxCycle: 6, rwkvTurns: 10, teacherTurns: 10, silenceMs: 1000, phaseMs: 1000 });
+    const parallelMsg = {
+      role: "assistant", stopReason: "toolUse",
+      content: [1, 2, 3].map((k) => ({ type: "toolCall", id: `p${k}`, name: "read", arguments: { path: `m${k}.txt` } })),
+    };
+    const parallelRes = [1, 2, 3].map((k) => ({ role: "toolResult", toolCallId: `p${k}`, content: [{ type: "text", text: "ENOENT" }], isError: true }));
+    assert.equal(det.turn(parallelMsg, parallelRes), undefined);
+
+    // 11. epoch.ts does not overlap head/tail on 1620-char prior-turn tool output
+    const prior1620 = "A".repeat(810) + "B".repeat(810);
+    const epRes = foldEpochRequest({
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "turn 1" },
+        { role: "assistant", content: null, tool_calls: [{ id: "t1", type: "function", function: { name: "bash", arguments: '{"command":"echo"}' } }] },
+        { role: "tool", tool_call_id: "t1", content: prior1620 },
+        { role: "assistant", content: "done 1" },
+        { role: "user", content: "turn 2" },
+      ],
+    }, { budgetTokens: 100 });
+    const priorToolMsg = epRes.request.messages.find((m) => m.role === "tool");
+    assert.ok(priorToolMsg && String(priorToolMsg.content).length <= prior1620.length);
+
+    // 12. working-set slims CJK tool output exceeding token budget even when char length < maxResultTokens * 3
+    const cjkOut = Array.from({ length: 120 }, (_, i) => `第${i + 1}行：这是一段很长的中文日志内容用于测试工作集压缩。`).join("\n");
+    const wsRes = foldWorkingSetRequest({
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "请排查中文日志" },
+        { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "bash", arguments: '{"command":"cat log"}' } }] },
+        { role: "tool", tool_call_id: "c1", content: cjkOut },
+      ],
+    }, { budgetTokens: 500, maxResultTokens: 1200, countTokens: (s) => s.length });
+    const wsTool = wsRes.request.messages.find((m) => m.role === "tool");
+    assert.ok(wsTool && String(wsTool.content).length < cjkOut.length);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

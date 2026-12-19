@@ -14,6 +14,13 @@ function targetMessage(message: AssistantMessage): Record<string, unknown> {
   return { role: "assistant", content: text || null, ...(thinking ? { reasoning_content: thinking } : {}), ...(calls.length ? { tool_calls: calls } : {}) };
 }
 
+function containsEmbeddedEod(value: unknown): boolean {
+  if (typeof value === "string") return value.includes("<EOD>");
+  if (Array.isArray(value)) return value.some(containsEmbeddedEod);
+  if (object(value)) return Object.values(value).some(containsEmbeddedEod);
+  return false;
+}
+
 function validateMessages(messages: Record<string, unknown>[], tools: unknown[]): void {
   const names = new Set(tools.map((tool) => object(tool) && object(tool.function) ? tool.function.name : undefined));
   const pending = new Set<string>();
@@ -26,10 +33,15 @@ function validateMessages(messages: Record<string, unknown>[], tools: unknown[])
         if (!Array.isArray(message.tool_calls)) throw new Error("Invalid tool_calls.");
         const isSupervisedTarget = index === messages.length - 1;
         for (const call of message.tool_calls) {
+          let parsedArgs: unknown;
+          const rawArgs = object(call) && object(call.function) ? call.function.arguments : undefined;
+          if (typeof rawArgs === "string") {
+            try { parsedArgs = JSON.parse(rawArgs); } catch { parsedArgs = undefined; }
+          }
           if (!object(call) || typeof call.id !== "string" || !call.id || pending.has(call.id) || !object(call.function)
             || typeof call.function.name !== "string" || !call.function.name
             || (isSupervisedTarget && !names.has(call.function.name))
-            || typeof call.function.arguments !== "string" || !object(JSON.parse(call.function.arguments))) {
+            || typeof rawArgs !== "string" || !object(parsedArgs)) {
             throw new Error("Malformed or undeclared tool call.");
           }
           pending.add(call.id);
@@ -92,9 +104,15 @@ export function buildDataset(runs: RunRecord[], includeSmoke = false, approvedQu
         }
         const messages = [...step.request.messages, target];
         for (const msg of messages) {
-          const c = typeof msg.content === "string" ? msg.content : "";
-          const r = typeof msg.reasoning_content === "string" ? msg.reasoning_content : "";
-          if (c.includes("<EOD>") || r.includes("<EOD>")) throw new Error("Embedded <EOD> in training message.");
+          if (
+            containsEmbeddedEod(msg.content)
+            || containsEmbeddedEod(msg.reasoning_content)
+            || containsEmbeddedEod(msg.reasoning)
+            || containsEmbeddedEod(msg.reasoning_details)
+            || containsEmbeddedEod(msg.tool_calls)
+          ) {
+            throw new Error("Embedded <EOD> in training message.");
+          }
         }
         validateMessages(messages, step.request.tools);
         candidate.push({
@@ -102,6 +120,7 @@ export function buildDataset(runs: RunRecord[], includeSmoke = false, approvedQu
           family: task.family, taskId: task.id, taskSha256: run.taskSha256, source: task.source,
           runId: run.runId, step: index, role: run.role, model: run.model, provenance: run.provenance,
           isolation: run.isolation, responseAdapter: run.responseAdapter ?? "none", ...(run.inference ? { inference: run.inference } : {}),
+          ...(run.promptVersion ? { promptVersion: run.promptVersion } : {}),
           ...(run.generation ? { generation: run.generation } : {}),
           ...(run.historyMode ? { historyMode: run.historyMode } : {}),
           ...(step.response.diagnostics?.some(diagnostic => diagnostic.type === "rwkv_pi_tool_adapter")
@@ -116,7 +135,8 @@ export function buildDataset(runs: RunRecord[], includeSmoke = false, approvedQu
     }
     for (const sample of candidate) {
       // Preserve distinct trajectories; remove repeated input/target pairs, not arbitrary retries.
-      const fingerprint = digest([sample.messages, sample.tools]);
+      const thinkingLevel = object(sample.generation) ? sample.generation.thinkingLevel ?? null : null;
+      const fingerprint = digest([sample.messages, sample.tools, thinkingLevel, sample.promptVersion ?? null]);
       if (!seen.has(fingerprint)) { seen.add(fingerprint); samples.push(sample); }
     }
   }

@@ -21,10 +21,11 @@ const summary = agent => ({id: agent.id, name: agent.name, state: agent.state, w
   workspaceAccess:agent.write?'private writable copy; review then apply':'read-only; no workspace database/report/cache creation',
   recentToolErrors:recentToolErrors(agent)});
 
-export function delegationTools({manager, plan, verify, recordEvent, mode = 'delegation'}) {
+export function delegationTools({manager, plan, verify, recordEvent, mode = 'delegation', turnAgentOffset = () => 0}) {
   const isAudit = mode === 'security-audit';
   const maxPlanSteps = isAudit ? 12 : 6;
   const reviewed = new Map();
+  const currentTurnAgents = () => manager.list().slice(Math.max(0, turnAgentOffset()));
   const tool = (name, description, parameters, execute) => ({name, label: name, description, parameters,
     async execute(callId, args, signal) {
       const value = await execute(args, signal);
@@ -42,7 +43,7 @@ export function delegationTools({manager, plan, verify, recordEvent, mode = 'del
           : '任何会在项目内创建数据库、报告、缓存或修改代码的任务都设true；false仅用于静态读取。子agent可用read/write/edit/bash/grep/find/ls，没有exec。'}),
         dependsOn: Type.Optional(Type.Array(Type.String()))}), {minItems: 1, maxItems: maxPlanSteps})}),
       args => {
-        if (!isAudit && manager.list().some(a => a.finishedAt && a.requests > 0 && a.state !== 'completed')) {
+        if (!isAudit && currentTurnAgents().some(a => a.finishedAt && a.requests > 0 && a.state !== 'completed')) {
           return {status: 'repair_mode_active', note: '子 agent 已执行结束，主工作区 read/write/edit/bash 已完全解锁。请不要再重复规划或派发新的子 agent，直接在主工作区使用 read/edit/write/bash 完成实现与修复，然后调用 subagent_verify 验收。'};
         }
         const steps = isAudit ? args.steps.map(s => ({...s, write: false})) : args.steps;
@@ -50,7 +51,7 @@ export function delegationTools({manager, plan, verify, recordEvent, mode = 'del
       }),
     tool('subagent_start', '实际启动计划中的RWKV子agent。只选就绪步骤，不能重复已完成步骤。',
       Type.Object({steps: Type.Optional(Type.Array(Type.String()))}), args => {
-        if (!isAudit && manager.list().some(a => a.finishedAt && a.requests > 0 && a.state !== 'completed')) {
+        if (!isAudit && currentTurnAgents().some(a => a.finishedAt && a.requests > 0 && a.state !== 'completed')) {
           return [{status: 'repair_mode_active', note: '子 agent 已执行结束，主工作区 read/write/edit/bash 已完全解锁。请不要再重复启动新的子 agent，直接在主工作区使用 read/edit/write/bash 完成实现与修复，然后调用 subagent_verify 验收。'}];
         }
         const steps = plan.prepare(args.steps, manager.list());
@@ -105,13 +106,14 @@ export function delegationEligibility({agents, messages, events, checks, teacher
   const activeWorkers = agents.filter(a => a.finishedAt && a.requests > 0 && a.toolCalls >= 1);
   if (!activeWorkers.length) reasons.push('no_completed_real_worker');
   if (isAudit && activeWorkers.length < minParallelWorkers) reasons.push(`insufficient_parallel_audit_workers:${activeWorkers.length}<${minParallelWorkers}`);
-  if (isAudit && agents.some(a => a.applied === true)) reasons.push('audit_mode_must_be_readonly');
+  const hasAnyApplied = a => a.applied === true || (Array.isArray(a.appliedFiles) && a.appliedFiles.length > 0);
+  if (isAudit && agents.some(hasAnyApplied)) reasons.push('audit_mode_must_be_readonly');
   if (isAudit && auditVerification && !auditVerification.passed) reasons.push(...auditVerification.reasons.map(r => 'audit_' + r));
   if (agents.some(a => !a.finishedAt)) reasons.push('unfinished_worker');
   if (conversation && (!conversation.allTurnsCompleted || !Array.isArray(conversation.turns) || !conversation.turns.length || conversation.turns.some(t => !t.completed))) reasons.push('incomplete_followups');
   const names = new Set(events.map(e => e.name));
   for (const name of ['subagent_plan','subagent_start','subagent_wait']) if (!names.has(name)) reasons.push('missing_' + name);
-  if (!isAudit && agents.some(a => a.write && a.applied === true) && (!names.has('subagent_diff') || !names.has('subagent_apply'))) reasons.push('missing_review_apply');
+  if (!isAudit && agents.some(a => a.write && hasAnyApplied(a)) && (!names.has('subagent_diff') || !names.has('subagent_apply'))) reasons.push('missing_review_apply');
   return {passed: reasons.length === 0, reasons, teacherTargetsOnly: true,
     studentOutputsAreObservations: true, dualTrackWorkerExportEligible: isAudit && reasons.length === 0, semanticReviewRequired: true};
 }

@@ -822,8 +822,7 @@ export async function withDockerImageLock<T>(
         continue;
       }
       if (Date.now() >= deadline) {
-        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
-        continue;
+        throw new Error(`Timed out waiting for Docker image lock: ${lockKey}`);
       }
       await new Promise((r) => setTimeout(r, 500));
     }
@@ -972,9 +971,11 @@ export class HarborImageCache {
       this.imageRefs.set(prepared.imageTag, imageLeft);
     }
     if (cleanupContextImages && prepared.isContextSpecific && left <= 0 && imageLeft <= 0) {
-      // Delete inFlight entry synchronously BEFORE removing the image so concurrent prepare() never hits a deleted tag.
+      // Delete inFlight entry synchronously BEFORE removing the image under cross-process lock.
       this.inFlight.delete(prepared.imageTag);
-      await runProcess("docker", ["image", "rm", "-f", prepared.imageTag], { timeoutMs: 30_000 }).catch(() => {});
+      await withDockerImageLock(`img:${prepared.imageTag}`, async () => {
+        await runProcess("docker", ["image", "rm", "-f", prepared.imageTag], { timeoutMs: 30_000 }).catch(() => {});
+      }).catch(() => {});
     }
   }
 
@@ -1024,13 +1025,21 @@ export class EndpointPool {
   reportSuccess(endpoint: string): void {
     const idx = this.endpoints.indexOf(endpoint);
     if (idx < 0) return;
-    this.consecutiveFailures[idx] = 0;
-    this.cooldownUntil[idx] = 0;
+    this.reportSuccessAt(idx);
   }
 
   reportFailure(endpoint: string): void {
     const idx = this.endpoints.indexOf(endpoint);
     if (idx < 0) return;
+    this.reportFailureAt(idx);
+  }
+
+  private reportSuccessAt(idx: number): void {
+    this.consecutiveFailures[idx] = 0;
+    this.cooldownUntil[idx] = 0;
+  }
+
+  private reportFailureAt(idx: number): void {
     const fails = (this.consecutiveFailures[idx] ?? 0) + 1;
     this.consecutiveFailures[idx] = fails;
     // Circuit breaker: open after 2 consecutive infra failures with exponential cooldown (5s .. 60s).
@@ -1072,8 +1081,8 @@ export class EndpointPool {
     return {
       endpoint,
       sessionId,
-      reportSuccess: () => this.reportSuccess(endpoint),
-      reportFailure: () => this.reportFailure(endpoint),
+      reportSuccess: () => this.reportSuccessAt(bestIdx),
+      reportFailure: () => this.reportFailureAt(bestIdx),
       release: () => {
         if (released) return;
         released = true;
@@ -1205,7 +1214,14 @@ export class PersistentDockerSandbox implements HarborSandbox {
     for (const [k, v] of Object.entries(options.env)) {
       args.push("-e", `${k}=${v}`);
     }
-    args.push("--entrypoint", "/bin/sh", options.imageTag, "-c", `mkdir -p "${cwd}" /logs/agent /logs/verifier && exec sleep ${Math.max(60, Math.ceil(options.lifetimeSec))}`);
+    args.push(
+      "--entrypoint", "/bin/sh",
+      options.imageTag,
+      "-c",
+      `mkdir -p -- "$1" /logs/agent /logs/verifier && exec sleep ${Math.max(60, Math.ceil(options.lifetimeSec))}`,
+      "sh",
+      cwd,
+    );
     const started = await runProcess("docker", args, { timeoutMs: 60_000 });
     if (started.exitCode !== 0) {
       await runProcess("docker", ["rm", "-f", containerName], { timeoutMs: 15_000 }).catch(() => {});
@@ -1612,27 +1628,39 @@ function serializeHarborEventLines(
   return all.map((e) => JSON.stringify(e)).join("\n") + "\n";
 }
 
-function parseVerifierReward(rewardJsonBuf?: Buffer, rewardTxtBuf?: Buffer): { reward: number; rewards?: Record<string, number> } {
+function parseVerifierReward(rewardJsonBuf?: Buffer, rewardTxtBuf?: Buffer): { reward: number; rewards?: Record<string, number>; found: boolean } {
+  const clampReward = (v: number) => Math.max(0, Math.min(1, v));
   if (rewardJsonBuf) {
     try {
       const parsed = JSON.parse(rewardJsonBuf.toString("utf8")) as unknown;
-      if (typeof parsed === "number" && Number.isFinite(parsed)) return { reward: parsed };
+      if (typeof parsed === "number" && Number.isFinite(parsed)) return { reward: clampReward(parsed), found: true };
       if (object(parsed)) {
         const numeric: Record<string, number> = {};
         for (const [k, v] of Object.entries(parsed)) {
           if (typeof v === "number" && Number.isFinite(v)) numeric[k] = v;
         }
-        const primary = numeric.reward ?? Object.values(numeric)[0] ?? 0;
-        return { reward: primary, ...(Object.keys(numeric).length ? { rewards: numeric } : {}) };
+        const keys = Object.keys(numeric);
+        if (keys.length > 0) {
+          const primary = numeric.reward ?? numeric.score ?? numeric.tests_pass ?? numeric.pass ?? numeric.passed
+            ?? (keys.length === 1 ? numeric[keys[0]!]! : undefined);
+          if (primary !== undefined) {
+            return { reward: clampReward(primary), rewards: numeric, found: true };
+          }
+          // Multiple numeric fields without a standard reward key: avoid picking arbitrary metadata (e.g. step counts).
+          const unitValues = Object.values(numeric).filter((v) => v >= 0 && v <= 1);
+          if (unitValues.length === 1) {
+            return { reward: unitValues[0]!, rewards: numeric, found: true };
+          }
+        }
       }
     } catch { /* fall through */ }
   }
   if (rewardTxtBuf) {
     const firstToken = rewardTxtBuf.toString("utf8").trim().split(/\s+/)[0] ?? "";
     const val = Number(firstToken);
-    if (firstToken && Number.isFinite(val)) return { reward: val };
+    if (firstToken && Number.isFinite(val)) return { reward: clampReward(val), found: true };
   }
-  return { reward: 0 };
+  return { reward: 0, found: false };
 }
 
 async function atomicWriteJson(filePath: string, value: unknown): Promise<void> {
@@ -1874,7 +1902,7 @@ function renderScoreboardMarkdown(summary: HarborSummary): string {
       ``,
       `| Suite | Axis | Progress | Points / Max | Score % | Pass@${summary.repetitions} | NonZero | AvgReq | Infra |`,
       `| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |`,
-      ...summary.bySuite.map((s) => `| \`${s.suiteId}\` | \`${s.radarAxis ?? "-"}\` | ${s.finished}/${s.planned} | ${s.totalPoints.toFixed(2)} / ${s.maxPoints} | ${s.scorePct.toFixed(2)}% | ${s.passed} | ${s.nonZero} | ${s.avgRequests.toFixed(1)} | ${s.infraErrors} |`),
+      ...summary.bySuite.map((s) => `| \`${s.suiteId}\` | \`${s.radarAxis ?? "-"}\` | ${s.finished}/${s.planned} | ${s.totalPoints.toFixed(2)} / ${s.maxPoints} | ${s.scorePct.toFixed(2)}% | ${pct(s.passAtK)} (${s.passed}/${s.valid}) | ${s.nonZero} | ${s.avgRequests.toFixed(1)} | ${s.infraErrors} |`),
       ``,
     );
   }
@@ -2035,18 +2063,15 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
     const startedAt = new Date(startedMs).toISOString();
     const trialDir = join(outputDir, "trials", job.trialId);
     await mkdir(trialDir, { recursive: true });
-    const lease = pool.acquire(job.trialId);
-    const trialConfig: RwkvConfig = {
+
+    let lease: EndpointLease | undefined;
+    let trialConfig: RwkvConfig = {
       ...baseConfig,
-      baseUrl: lease.endpoint,
-      sessionId: lease.sessionId,
       historyMode: effectiveHistoryMode,
     };
-    const provider = createRwkvProvider(trialConfig);
-    const model = provider.getModels()[0]!;
-
     let sandboxHandle: { sandbox: HarborSandbox; release?: () => Promise<void> } | undefined;
     let status: HarborTrialStatus = "completed";
+    let endpointInfraFailed = false;
     let errorMsg: string | undefined;
     let requests = 0;
     let stepsCompleted = 0;
@@ -2058,7 +2083,8 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
     let finalAssistant: AssistantMessage | undefined;
 
     try {
-      // 1. Container & image preparation (errors here are strictly infra_error).
+      // 1. Container & image preparation BEFORE acquiring an inference endpoint lease
+      // (so slow Docker builds never pin an endpoint slot or trip its circuit breaker).
       try {
         if (options.sandboxFactory) {
           sandboxHandle = await options.sandboxFactory(job.task);
@@ -2104,6 +2130,16 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
         errorMsg = err instanceof Error ? err.message : String(err);
         return;
       }
+
+      lease = pool.acquire(job.trialId);
+      trialConfig = {
+        ...baseConfig,
+        baseUrl: lease.endpoint,
+        sessionId: lease.sessionId,
+        historyMode: effectiveHistoryMode,
+      };
+      const provider = createRwkvProvider(trialConfig);
+      const model = provider.getModels()[0]!;
 
       const { sandbox } = sandboxHandle;
       const settingsManager = SettingsManager.inMemory({
@@ -2252,8 +2288,45 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
         }
       });
 
+      const runStepVerifier = async (stepSpec: HarborStepSpec, stepTurnNum?: number): Promise<number> => {
+        await sandbox.exec(["/bin/sh", "-c", POSIX_CLEAN_DPKG_LOCK_SH], { timeoutMs: 30_000 }).catch(() => {});
+        await sandbox.exec(["/bin/sh", "-c", "rm -rf /tests /logs/verifier && mkdir -p /logs/verifier"], { timeoutMs: 15_000 });
+        await sandbox.uploadDir(stepSpec.testsDir!, "/tests");
+        const vTimeoutMs = Math.min(stepSpec.verifierTimeoutSec ?? job.task.verifierTimeoutSec, options.maxVerifierTimeoutSec ?? Infinity) * 1000;
+        const vRes = await sandbox.exec(
+          ["/bin/sh", "-c", "chmod +x /tests/test.sh 2>/dev/null || true; if [ -x /bin/bash ]; then exec /bin/bash /tests/test.sh; else exec /bin/sh /tests/test.sh; fi"],
+          { cwd: sandbox.cwd, env: options.verifierEnv, timeoutMs: vTimeoutMs },
+        );
+        verifierExitCode = vRes.exitCode;
+        verifierOutputTail = (vRes.stdout.toString() + vRes.stderr.toString()).slice(-4000);
+        const rewardJsonBuf = await sandbox.downloadFile("/logs/verifier/reward.json");
+        const rewardTxtBuf = await sandbox.downloadFile("/logs/verifier/reward.txt");
+        const detailsJsonBuf = await sandbox.downloadFile("/logs/verifier/details.json");
+        const suffix = stepTurnNum !== undefined ? `-${stepTurnNum}` : "";
+        if (rewardJsonBuf) {
+          await writeFile(join(trialDir, "reward.json"), rewardJsonBuf);
+          if (suffix) await writeFile(join(trialDir, `reward${suffix}.json`), rewardJsonBuf);
+        }
+        if (rewardTxtBuf) {
+          await writeFile(join(trialDir, "reward.txt"), rewardTxtBuf);
+          if (suffix) await writeFile(join(trialDir, `reward${suffix}.txt`), rewardTxtBuf);
+        }
+        if (detailsJsonBuf) {
+          await writeFile(join(trialDir, "details.json"), detailsJsonBuf);
+          if (suffix) await writeFile(join(trialDir, `details${suffix}.json`), detailsJsonBuf);
+        }
+        const parsed = parseVerifierReward(rewardJsonBuf, rewardTxtBuf);
+        if (!parsed.found && vRes.exitCode !== 0 && !errorMsg) {
+          errorMsg = `Verifier exited with code ${vRes.exitCode} without writing reward.json/reward.txt`;
+        }
+        if (parsed.rewards) rewards = parsed.rewards;
+        return parsed.reward;
+      };
+
       let firstTurnIssue: { status: HarborTrialStatus; error: string } | undefined;
       let turnsRan = 0;
+      const meanStepScores: number[] = [];
+      const isMeanStrategy = job.task.rewardStrategy === "mean";
       try {
         for (let i = 0; i < job.task.steps.length; i++) {
           const step = job.task.steps[i]!;
@@ -2297,6 +2370,7 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
               turnError = msg;
             } else if (isInfraTransportError(msg)) {
               status = "infra_error";
+              endpointInfraFailed = true;
               errorMsg = msg;
               return;
             } else {
@@ -2318,6 +2392,7 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
               const errDetail = (turnAssistant as AssistantMessage | undefined)?.errorMessage ?? `Turn ${turnNum} ended with ${lastStop ?? "no response"}.`;
               if (isInfraTransportError(errDetail)) {
                 status = "infra_error";
+                endpointInfraFailed = true;
                 errorMsg = errDetail;
                 return;
               }
@@ -2348,6 +2423,14 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
           await sandbox.writeFile(`/logs/agent/events-${turnNum}.jsonl`, turnEventsJsonl);
           await sandbox.writeFile(`/logs/agent/ws-${turnNum}.json`, wsHashesJson);
           await sandbox.writeFile(`/logs/agent/wsfiles-${turnNum}.json`, wsFilesJson);
+
+          // In `mean` reward strategy, grade each step IMMEDIATELY after it finishes (before later setup.sh/mutations).
+          if (isMeanStrategy && step.testsDir) {
+            await sandbox.writeFile("/logs/agent/final.txt", turnFinalText);
+            await sandbox.writeFile("/logs/agent/events.jsonl", turnEventsJsonl);
+            const score = await runStepVerifier(step, turnNum);
+            meanStepScores.push(score);
+          }
 
           if (turnStatus !== "completed") {
             firstTurnIssue ??= { status: turnStatus, error: turnError ?? `Turn ${turnNum} ${turnStatus}` };
@@ -2385,34 +2468,16 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
         await sandbox.writeFile("/logs/agent/events.jsonl", eventsJsonl);
         await sandbox.writeFile("/logs/agent/turns.json", turnsMetaJson);
 
-        const stepTests = job.task.rewardStrategy === "mean"
-          ? job.task.steps.filter((s) => s.testsDir)
-          : [job.task.steps.at(-1)].filter((s): s is HarborStepSpec => Boolean(s?.testsDir));
-
-        if (stepTests.length > 0) {
-          const stepScores: number[] = [];
-          for (const stepSpec of stepTests) {
-            await sandbox.exec(["/bin/sh", "-c", POSIX_CLEAN_DPKG_LOCK_SH], { timeoutMs: 30_000 }).catch(() => {});
-            await sandbox.exec(["/bin/sh", "-c", "rm -rf /tests /logs/verifier && mkdir -p /logs/verifier"], { timeoutMs: 15_000 });
-            await sandbox.uploadDir(stepSpec.testsDir!, "/tests");
-            const vTimeoutMs = Math.min(stepSpec.verifierTimeoutSec ?? job.task.verifierTimeoutSec, options.maxVerifierTimeoutSec ?? Infinity) * 1000;
-            const vRes = await sandbox.exec(
-              ["/bin/sh", "-c", "chmod +x /tests/test.sh 2>/dev/null || true; if [ -x /bin/bash ]; then exec /bin/bash /tests/test.sh; else exec /bin/sh /tests/test.sh; fi"],
-              { cwd: sandbox.cwd, env: options.verifierEnv, timeoutMs: vTimeoutMs },
-            );
-            verifierExitCode = vRes.exitCode;
-            verifierOutputTail = (vRes.stdout.toString() + vRes.stderr.toString()).slice(-4000);
-            const rewardJsonBuf = await sandbox.downloadFile("/logs/verifier/reward.json");
-            const rewardTxtBuf = await sandbox.downloadFile("/logs/verifier/reward.txt");
-            const detailsJsonBuf = await sandbox.downloadFile("/logs/verifier/details.json");
-            if (rewardJsonBuf) await writeFile(join(trialDir, "reward.json"), rewardJsonBuf);
-            if (rewardTxtBuf) await writeFile(join(trialDir, "reward.txt"), rewardTxtBuf);
-            if (detailsJsonBuf) await writeFile(join(trialDir, "details.json"), detailsJsonBuf);
-            const parsed = parseVerifierReward(rewardJsonBuf, rewardTxtBuf);
-            stepScores.push(parsed.reward);
-            if (parsed.rewards) rewards = parsed.rewards;
+        if (isMeanStrategy) {
+          const totalTestedSteps = job.task.steps.filter((s) => s.testsDir).length;
+          if (totalTestedSteps > 0) {
+            reward = meanStepScores.reduce((a, b) => a + b, 0) / totalTestedSteps;
           }
-          reward = stepScores.reduce((a, b) => a + b, 0) / stepScores.length;
+        } else {
+          const lastStep = job.task.steps.at(-1);
+          if (lastStep?.testsDir) {
+            reward = await runStepVerifier(lastStep);
+          }
         }
       } catch (verifyErr) {
         const verifyMsg = verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
@@ -2423,14 +2488,16 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
         reward = 0;
       }
     } finally {
-      setFoldedUnreadPaths(lease.sessionId, []);
+      if (lease) setFoldedUnreadPaths(lease.sessionId, []);
       if (sandboxHandle) {
         await sandboxHandle.sandbox.close().catch(() => {});
         await sandboxHandle.release?.().catch(() => {});
       }
-      if (status === "infra_error") lease.reportFailure();
-      else lease.reportSuccess();
-      lease.release();
+      if (lease) {
+        if (endpointInfraFailed) lease.reportFailure();
+        else if (status !== "infra_error") lease.reportSuccess();
+        lease.release();
+      }
       const finishedMs = Date.now();
       const record: HarborTrialRecord = {
         schemaVersion: 1,
@@ -2438,8 +2505,8 @@ export async function runHarborBenchmark(options: HarborBenchmarkOptions): Promi
         trialId: job.trialId,
         taskId: job.task.id,
         repetition: job.repetition,
-        endpoint: lease.endpoint,
-        sessionId: lease.sessionId,
+        endpoint: lease?.endpoint ?? baseConfig.baseUrl,
+        sessionId: lease?.sessionId ?? `harbor-${job.trialId}`,
         model: trialConfig.modelId,
         ...(trialConfig.toolFormat === "xml" || trialConfig.toolFormat === "json" ? { promptVersion: promptVersion(trialConfig.toolFormat) } : {}),
         historyMode: effectiveHistoryMode,

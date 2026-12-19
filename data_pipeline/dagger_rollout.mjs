@@ -106,12 +106,14 @@ export function prepareDaggerScene(studentRecord) {
     }
   }
 
-  // Drop trailing uncommitted/aborted assistant messages.
+  // Drop trailing uncommitted/aborted/empty-toolUse assistant messages.
   while (messages.length > 0 && messages.at(-1)?.role === 'assistant') {
     const last = messages.at(-1);
     const hasValidStop = ['stop', 'toolUse'].includes(last.stopReason);
-    const hasContent = Array.isArray(last.content) && last.content.some(b => (b.type === 'text' && b.text?.trim()) || b.type === 'toolCall');
-    if (!hasValidStop || !hasContent) {
+    const hasToolCalls = Array.isArray(last.content) && last.content.some(b => b?.type === 'toolCall');
+    const hasText = Array.isArray(last.content) && last.content.some(b => b?.type === 'text' && b.text?.trim());
+    const validTurn = hasValidStop && (last.stopReason === 'toolUse' ? hasToolCalls : (hasText || hasToolCalls));
+    if (!validTurn) {
       messages.pop();
     } else {
       break;
@@ -128,15 +130,19 @@ export function prepareDaggerScene(studentRecord) {
     messages.unshift({role: 'user', content: [{type: 'text', text: studentRecord.task.prompt}], timestamp: Date.now()});
   }
 
-  // Close any committed toolCall whose toolResult was interrupted before recording.
+  // Close any committed toolCall whose toolResult was interrupted before recording,
+  // inserting synthetic toolResults immediately after their issuing assistant message's existing results.
   const observed = new Set(messages.filter(m => m.role === 'toolResult').map(m => m.toolCallId));
   const pendingIds = [];
-  for (const m of messages) {
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
     if (m.role !== 'assistant') continue;
+    const missing = [];
     for (const c of m.content ?? []) {
       if (c?.type === 'toolCall' && !observed.has(c.id)) {
+        observed.add(c.id);
         pendingIds.push(c.id);
-        messages.push({
+        missing.push({
           role: 'toolResult',
           toolCallId: c.id,
           toolName: c.name,
@@ -146,12 +152,24 @@ export function prepareDaggerScene(studentRecord) {
         });
       }
     }
+    if (missing.length > 0) {
+      let insertAt = i + 1;
+      while (insertAt < messages.length && messages[insertAt]?.role === 'toolResult') insertAt++;
+      messages.splice(insertAt, 0, ...missing);
+      i = insertAt + missing.length - 1;
+    }
   }
 
   // Keep only committed student steps corresponding to the retained assistant messages, marked supervised=false.
   const retainedAssistants = messages.filter(m => m.role === 'assistant').length;
   const studentSteps = rawSteps
-    .filter(s => s?.response && ['stop', 'toolUse'].includes(s.response.stopReason))
+    .filter(s => {
+      const resp = s?.response;
+      if (!resp || !['stop', 'toolUse'].includes(resp.stopReason)) return false;
+      const calls = Array.isArray(resp.content) && resp.content.some(b => b?.type === 'toolCall');
+      const text = Array.isArray(resp.content) && resp.content.some(b => b?.type === 'text' && b.text?.trim());
+      return resp.stopReason === 'toolUse' ? calls : (text || calls);
+    })
     .slice(0, retainedAssistants)
     .map(s => ({
       ...s,
@@ -196,7 +214,9 @@ export async function runDaggerTask(input, options) {
 
   const effectiveHistoryMode = options.historyMode ?? 'epoch';
   const effectiveEpochConfig = options.epoch ?? {budgetTokens: 9600, keepRecentPairs: 2, maxResultTokens: 2000};
-  const immutableList = options.immutableFiles ?? [];
+  const immutableList = (options.immutableFiles ?? [])
+    .map(p => String(p).trim().replace(/^\/?(?:srv\/workspace\/|workspace\/)?/, '').replace(/^\.\//, ''))
+    .filter(Boolean);
 
   const filterTaskWebTools = (allTools) => {
     const requested = task.tools.filter(t => t === 'web_search' || t === 'web_fetch');
@@ -228,8 +248,7 @@ export async function runDaggerTask(input, options) {
         sandbox: options.sandbox ?? 'bubblewrap',
         ...(studentSpillDir ? {spillHostDir: studentSpillDir} : {}),
         thinkingLevel: 'high',
-        historyMode: effectiveHistoryMode,
-        epoch: effectiveEpochConfig,
+        ...(options.studentProvider.rwkvPiTransportFolded ? {} : {historyMode: effectiveHistoryMode, epoch: effectiveEpochConfig}),
         ...(studentWebTools?.length ? {webTools: studentWebTools} : {}),
       });
     } finally {

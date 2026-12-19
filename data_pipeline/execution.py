@@ -6,29 +6,41 @@ import subprocess
 from .products import read, write, profile_identity, load_questions
 
 
+def _check(cond, msg=''):
+    if not cond:
+        raise ValueError(msg or 'Validation failed')
+
+
 def collect_plan(root, profile_paths):
     root = Path(root).resolve()
     with (root / '.plan.lock').open('a+') as plan_lock:
         fcntl.flock(plan_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         plan = read(root / 'plan.json')
-        assert plan['state'] == 'planned', 'An existing attempt must not be replayed'
-        assert load_questions(plan['questionsRoot'])['questionSetId'] == plan['questionSetId']
+        _check(plan['state'] == 'planned', 'An existing attempt must not be replayed')
+        _check(load_questions(plan['questionsRoot'])['questionSetId'] == plan['questionSetId'], 'Question set changed')
         profiles = [(Path(path).resolve(), read(path)) for path in profile_paths]
         keys = [profile_identity(p)[0] for _, p in profiles]
-        assert keys == [t['profileId'] for t in plan['teachers']], 'Use the exact planned teacher profiles'
+        _check(keys == [t['profileId'] for t in plan['teachers']], 'Use the exact planned teacher profiles')
         for _, p in profiles:
             budget, ex = p['budget'], p['execution']
-            assert budget['cnyLimit'] > 0 and 0 < budget['incrementCny'] <= budget['cnyLimit']
-            assert Path(budget['ownerLock']).parent.is_dir()
+            _check(budget['cnyLimit'] > 0 and 0 < budget['incrementCny'] <= budget['cnyLimit'], 'Invalid budget limits')
+            _check(Path(budget['ownerLock']).parent.is_dir(), 'Owner lock directory missing')
             for name in ('node', 'launcher', 'budgetModule', 'harnessModule'):
-                assert Path(ex[name]).is_file(), 'Missing collection dependency: ' + name
-            assert Path(p['credentialFile']).is_file()
+                _check(Path(ex[name]).is_file(), 'Missing collection dependency: ' + name)
+            _check(Path(p['credentialFile']).is_file(), 'Missing credentialFile')
         results = []
         started = False
         try:
             for (path, profile), key in zip(profiles, keys):
                 ex, budget = profile['execution'], profile['budget']
                 env = dict(os.environ, RWKV_PI_SOURCE=ex['piSource'])
+                for stale_key in (
+                    'RWKV_ADAPTER_ID', 'RWKV_ADAPTER_VERSION', 'RWKV_ADAPTER_SCALE',
+                    'RWKV_HISTORY_MODE', 'RWKV_THINKING_HISTORY',
+                    'RWKV_EPOCH_BUDGET_TOKENS', 'RWKV_EPOCH_HARD_SLACK_TOKENS',
+                    'RWKV_EPOCH_KEEP_RECENT_PAIRS', 'RWKV_EPOCH_MAX_RESULT_TOKENS',
+                ):
+                    env.pop(stale_key, None)
                 if ex.get('studentConfig'):
                     student = read(ex['studentConfig'])
                     env.update(RWKV_BACKEND='lightning', RWKV_BASE_URL=student['baseUrl'],

@@ -96,7 +96,8 @@ export async function runDelegatedTask(input, options) {
   });
   record.workerRuntime={model:options.studentModel,endpoint:options.studentEndpoint,limits:options.childLimits,innerWorkspace:manager.inner};
   const plan=new SubagentPlan();
-  const controlTools=delegationTools({manager,plan,verify,mode,recordEvent:e=>{
+  let turnAgentStart=0;
+  const controlTools=delegationTools({manager,plan,verify,mode,turnAgentOffset:()=>turnAgentStart,recordEvent:e=>{
     record.delegationEvents.push(e);event({type:'delegation',...e});checkpoint();
   }});
   const baseSandboxTools=sandbox.tools(isSecurityAudit?['read','bash','grep','find','ls']:['read','write','edit','bash','grep','find','ls']);
@@ -164,7 +165,7 @@ export async function runDelegatedTask(input, options) {
     const turns=[];
     for(let i=0;i<prompts.length;i++) {
       activePromptIndex=i;
-      if(i>0)plan.reset();
+      if(i>0){plan.reset();turnAgentStart=manager.list().length;}
       last=undefined;
       const suffix=options.promptSuffix?'\n\n'+options.promptSuffix:'';
       await session.prompt(prompts[i]+suffix);

@@ -84,10 +84,27 @@ class CycleTest(unittest.TestCase):
             def decode_bytes_with_spans(self, ids):
                 return b"abc", [(0, 2), (2, 3)]
 
-        parts, _, active = cycle.split(Vocab(), "a", "bc")
+        parts, total, active = cycle.split(Vocab(), "a", "bc")
         self.assertEqual([r["text"] for r in parts], ["ab", "c", "<EOD>"])
         self.assertEqual([r["train"] for r in parts], [False, True, False])
-        self.assertEqual((active, parts[1]["end_target"]), (2, 0))
+        self.assertEqual((total, active, parts[1]["end_target"]), (3, 2, 0))
+        with self.assertRaisesRegex(ValueError, "embedded EOD"):
+            cycle.split(Vocab(), "a<EOD>", "bc")
+
+    def test_drift_handles_small_record_counts(self):
+        import struct
+
+        for name in ("frozen", "moving"):
+            (self.root / name).mkdir()
+        # 2 policy records (< 4): must not slice records[:0] or records[-0:]
+        packed = b"".join(struct.Struct("<ifff").pack(1, -1.0, 1.0, 1.0) for _ in range(2))
+        (self.root / "frozen" / "drift.bin").write_bytes(packed)
+        (self.root / "moving" / "drift.bin").write_bytes(packed)
+        cycle.drift(self.root)
+        report = cycle.read(self.root / "drift.json")
+        self.assertEqual(report["all"]["tokens"], 2)
+        self.assertEqual(report["first"]["tokens"], 1)
+        self.assertEqual(report["last"]["tokens"], 1)
 
     def test_tool_receipt_is_required_and_bound_to_one_trajectory(self):
         tasks = self.root / "data"
@@ -301,7 +318,7 @@ class PairedTest(unittest.TestCase):
         )
         self.assertEqual(
             [(s["text"], s["teacher_logp"]) for s in opd if "teacher_logp" in s],
-            [("丙", -2.5), ("丁", -2.5)],
+            [("丙", -5), ("丁", -5)],
         )
         self.assertEqual("".join(s["text"] for s in masked), self.row["text"] + "<EOD>")
         left, right = [(x, y) for x, y in zip(opd, masked, strict=True) if x != y][0]

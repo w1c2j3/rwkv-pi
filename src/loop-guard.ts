@@ -14,8 +14,8 @@ export function canonical(value: unknown): string {
  * Covers Pi native validation errors, `tolerant-tools.ts` edit rejections, and non-zero exits.
  */
 export function isToolErrorObservation(trimmed: string): boolean {
-  return /^(?:Error:|RWKV_(?:LOOP|TARGET|WORKLIST)_GUARD\b|Tool .* (?:not found|failed)|Validation failed for tool|Invalid arguments for tool|Could not (?:find|apply)|Your edits? in .* (?:was|were) NOT applied|Cannot (?:edit|insert)|No edit needed|ENOENT:|invalid |unknown )/i.test(trimmed)
-    || /Command exited with code [1-9]\d*/i.test(trimmed);
+  return /^(?:Error:|RWKV_(?:LOOP|TARGET|WORKLIST|REPEAT)_GUARD\b|Tool .* (?:not found|failed)|Validation failed for tool|Invalid arguments for tool|Could not (?:find|apply)|Your (?:edits? in|write to) .* (?:was|were) NOT applied|Refusing to overwrite|The earlier read output for .+? was folded out|Cannot (?:edit|insert)|No edit needed|No changes made|ENOENT:|invalid |unknown )/i.test(trimmed)
+    || /(?:^|\n)Command exited with code [1-9]\d*/i.test(trimmed);
 }
 
 /** Extract a contiguous `(assistant, toolResult[])` batch ending at `endIndex`, returning the next cursor before the assistant. */

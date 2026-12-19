@@ -40,11 +40,19 @@ export function repeatedProse(text: string): StallReason | undefined {
 
 /** Finds the normalized repeating suffix (matching `repeatedProse`'s exact width 8..512 rules) so callers can trim the exact loop. */
 export function findRepeatedProseCutIndex(rawText: string): number | undefined {
-  // Build normalized string alongside a map from normalized index -> raw character index.
+  // Exclude closed fenced code blocks (matching repeatedProse) while preserving exact raw offsets.
+  const skippedRanges: [number, number][] = [];
+  for (const re of [/```[\s\S]*?```/g, /~~~[\s\S]*?~~~/g]) {
+    for (const m of rawText.matchAll(re)) {
+      skippedRanges.push([m.index!, m.index! + m[0].length]);
+    }
+  }
+  const inClosedFence = (idx: number) => skippedRanges.some(([a, b]) => idx >= a && idx < b);
   const normChars: string[] = [];
   const rawOffsets: number[] = [];
   let inSpace = true;
   for (let i = 0; i < rawText.length; i++) {
+    if (inClosedFence(i)) continue;
     const ch = rawText[i]!;
     if (/\s/.test(ch)) {
       if (!inSpace) {
@@ -94,13 +102,17 @@ export class StallDetector {
     this.turns++;
     const calls = (message.content ?? []).filter((p: any) => p.type === "toolCall");
     let fresh = false;
+    let turnHadError = false;
+    let turnHadOk = false;
+    let matchedResults = 0;
     for (const result of results) {
       const call = calls.find((c: any) => c.id === result.toolCallId);
       if (!call) continue;
+      matchedResults++;
       const text = prose(result);
       if (result.isError && text.startsWith(REPEAT_GUARD_PREFIX)) return { code: "identical_call", detail: text };
-      this.failures = result.isError ? this.failures + 1 : 0;
-      if (this.failures >= this.limits.consecutiveErrors) return { code: "consecutive_errors", detail: `连续 ${this.failures} 个工具调用失败，包含参数变化后的重试。` };
+      if (result.isError) turnHadError = true;
+      else turnHadOk = true;
       const key = fingerprint([call.name, call.arguments, result.isError ?? false, result.content]);
       fresh ||= !this.seen.has(key);
       this.seen.add(key);
@@ -113,6 +125,16 @@ export class StallDetector {
         if (tail.every((value, i) => value === tail[i % width])) return {
           code: width === 1 ? "identical_call" : "tool_cycle", detail: `${width} 步工具操作及返回结果构成的循环已重复 ${this.limits.cycleRepeats} 次。`,
         };
+      }
+    }
+    if (matchedResults > 0) {
+      if (turnHadError && !turnHadOk) {
+        this.failures++;
+        if (this.failures >= this.limits.consecutiveErrors) {
+          return { code: "consecutive_errors", detail: `连续 ${this.failures} 轮工具调用全部失败，包含参数变化后的重试。` };
+        }
+      } else if (turnHadOk) {
+        this.failures = 0;
       }
     }
     if (message.stopReason === "error") return { code: "model_error", detail: String(message.errorMessage ?? "模型请求或工具调用解析失败").slice(0, 1200) };

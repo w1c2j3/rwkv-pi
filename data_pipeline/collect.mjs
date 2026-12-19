@@ -74,16 +74,19 @@ function searchCorpus(corpus,query,limit=5){
  return {results:scored.slice(0,Math.max(1,Math.min(5,limit))).map(({p})=>({title:p.title,url:p.url,date:p.date,snippet:p.snippet,summary:p.snippet}))};
 }
 const maxAttempts=profile.rejectionSampling?.enabled?Math.max(1,profile.rejectionSampling.maxAttemptsPerQuestion??1):1;
-let daggerStudentProvider,activeStudents=0;const studentWaiters=[];
+let daggerStudentRuntime,activeStudents=0;const studentWaiters=[];
 const maxStudentSlots=ex.studentConcurrency??32;
 const acquireStudentSlot=()=>activeStudents<maxStudentSlots?(activeStudents++,Promise.resolve()):new Promise(r=>studentWaiters.push(r));
 const releaseStudentSlot=()=>{const next=studentWaiters.shift();if(next)next();else activeStudents--;};
 async function getDaggerStudentProvider(){
- if(daggerStudentProvider)return daggerStudentProvider;
- const student=read(ex.studentConfig);
- const {createRwkvProvider,readConfig}=await import(pathToFileURL(join(ex.runtime,'dist','provider.js')).href);
- const cfg=readConfig({...process.env,RWKV_BACKEND:student.backend??'lightning',RWKV_BASE_URL:student.baseUrl,RWKV_MODEL:student.modelId,RWKV_API_KEY:student.apiKey??'local-rwkv',RWKV_CONTEXT_WINDOW:String(student.contextWindow??32768),RWKV_MAX_TOKENS:String(student.maxTokens??6144),RWKV_TOOL_FORMAT:student.toolFormat??'xml',RWKV_PROMPT_TEMPLATE:student.promptTemplate??'xml',RWKV_TOOL_CALL_RECOVERY:'1',RWKV_IDENTICAL_CALL_LIMIT:'2',RWKV_HISTORY_MODE:student.historyMode??'full',RWKV_EPOCH_BUDGET_TOKENS:String(student.epochBudgetTokens??9600),RWKV_EPOCH_KEEP_RECENT_PAIRS:String(student.epochKeepRecentPairs??2),RWKV_EPOCH_MAX_RESULT_TOKENS:String(student.epochMaxResultTokens??2000),...(student.adapterId?{RWKV_ADAPTER_ID:String(student.adapterId)}:{}),...(student.adapterVersion?{RWKV_ADAPTER_VERSION:String(student.adapterVersion)}:{}),...(student.adapterScale!==undefined?{RWKV_ADAPTER_SCALE:String(student.adapterScale)}:{})});
- daggerStudentProvider=createRwkvProvider(cfg);return daggerStudentProvider;
+ if(!daggerStudentRuntime){
+  const student=read(ex.studentConfig);
+  const {createRwkvProvider,readConfig}=await import(pathToFileURL(join(ex.runtime,'dist','provider.js')).href);
+  const cfg=readConfig({...process.env,RWKV_BACKEND:student.backend??'lightning',RWKV_BASE_URL:student.baseUrl,RWKV_MODEL:student.modelId,RWKV_API_KEY:student.apiKey??'local-rwkv',RWKV_CONTEXT_WINDOW:String(student.contextWindow??32768),RWKV_MAX_TOKENS:String(student.maxTokens??6144),RWKV_TOOL_FORMAT:student.toolFormat??'xml',RWKV_PROMPT_TEMPLATE:student.promptTemplate??'xml',RWKV_TOOL_CALL_RECOVERY:'1',RWKV_IDENTICAL_CALL_LIMIT:'2',RWKV_HISTORY_MODE:student.historyMode??'full',RWKV_EPOCH_BUDGET_TOKENS:String(student.epochBudgetTokens??9600),RWKV_EPOCH_KEEP_RECENT_PAIRS:String(student.epochKeepRecentPairs??2),RWKV_EPOCH_MAX_RESULT_TOKENS:String(student.epochMaxResultTokens??2000),...(student.adapterId?{RWKV_ADAPTER_ID:String(student.adapterId)}:{}),...(student.adapterVersion?{RWKV_ADAPTER_VERSION:String(student.adapterVersion)}:{}),...(student.adapterScale!==undefined?{RWKV_ADAPTER_SCALE:String(student.adapterScale)}:{})});
+  daggerStudentRuntime={createRwkvProvider,cfg};
+ }
+ // Always allocate a fresh provider instance per task so concurrent tasks never mutate shared session/override state.
+ return daggerStudentRuntime.createRwkvProvider({...daggerStudentRuntime.cfg,sessionId:`dagger-${randomUUID().slice(0,12)}`});
 }
 async function one(job){
  const q=questions.questions.find(q=>q.id===job.questionId&&q.questionSha256===job.questionSha256);if(!q)throw Error('Question revision missing');
@@ -112,14 +115,16 @@ async function one(job){
    }});
   };
   const webTools=wantsWeb?makeWebTools('teacher',{spillHostDir:directSpillDir}):undefined;
-  const options={provider:providerFor(q.id,taskKey),role:'teacher',outputDir:join(target,'runs'),...(directSpillDir?{spillHostDir:directSpillDir}:{}),followups:bundle.followups??[],maxRequests:ex.maxRequests??96,timeoutMs:ex.timeoutMs??1800000,sandbox:'bubblewrap',thinkingLevel:profile.thinking,appendSystemPrompt:profile.appendSystemPrompt,promptSuffix:profile.promptSuffix??'',...(webTools?{webTools}:{}),...(profile.historyMode?{historyMode:profile.historyMode,epoch:{...(profile.epochBudgetTokens?{budgetTokens:profile.epochBudgetTokens}:{}),...(profile.epochKeepRecentPairs?{keepRecentPairs:profile.epochKeepRecentPairs}:{}),...(profile.epochMaxResultTokens?{maxResultTokens:profile.epochMaxResultTokens}:{})}}:{})};
+  const epochOverrides={...(profile.epochBudgetTokens?{budgetTokens:profile.epochBudgetTokens}:{}),...(profile.epochKeepRecentPairs?{keepRecentPairs:profile.epochKeepRecentPairs}:{}),...(profile.epochMaxResultTokens?{maxResultTokens:profile.epochMaxResultTokens}:{})};
+  const options={provider:providerFor(q.id,taskKey),role:'teacher',outputDir:join(target,'runs'),...(directSpillDir?{spillHostDir:directSpillDir}:{}),followups:bundle.followups??[],maxRequests:ex.maxRequests??96,timeoutMs:ex.timeoutMs??1800000,sandbox:'bubblewrap',thinkingLevel:profile.thinking,appendSystemPrompt:profile.appendSystemPrompt,promptSuffix:profile.promptSuffix??'',...(webTools?{webTools}:{}),...(profile.historyMode?{historyMode:profile.historyMode,...(Object.keys(epochOverrides).length?{epoch:epochOverrides}:{})}:{})};
   try{
    let result;
    if(bundle.task.domain==='agent-orchestration'||bundle.task.domain==='security-audit-orchestration'){
     if(!ex.delegationModule)throw Error('Real delegation adapter required; simulator fallback is forbidden');
     const {runDelegatedTask}=await import(pathToFileURL(ex.delegationModule).href);const student=read(ex.studentConfig);
     const isSecAudit=bundle.task.domain==='security-audit-orchestration';
-    result=await runDelegatedTask(bundle.task,{...options,mode:isSecAudit?'security-audit':'delegation',exportWorkerTraces:isSecAudit,runtime:ex.runtime,teacherIdentity:{provider:profile.provider,id:profile.model},studentModel:student.modelId,studentEndpoint:student.baseUrl,childLimits:{concurrency:isSecAudit?8:2,maxRequests:isSecAudit?16:32,timeoutSeconds:900,maxTasks:isSecAudit?12:6,sandbox:'bwrap',mount:'/srv/workspace'},immutableFiles:bundle.review?.immutableFiles});
+    const taskWithSpec=isSecAudit&&(bundle.securityAuditSpec||bundle.task.securityAuditSpec)?{...bundle.task,securityAuditSpec:bundle.securityAuditSpec??bundle.task.securityAuditSpec}:bundle.task;
+    result=await runDelegatedTask(taskWithSpec,{...options,mode:isSecAudit?'security-audit':'delegation',exportWorkerTraces:isSecAudit,runtime:ex.runtime,teacherIdentity:{provider:profile.provider,id:profile.model},studentModel:student.modelId,studentEndpoint:student.baseUrl,childLimits:{concurrency:isSecAudit?8:2,maxRequests:isSecAudit?16:32,timeoutSeconds:900,maxTasks:isSecAudit?12:6,sandbox:'bwrap',mount:'/srv/workspace'},immutableFiles:bundle.review?.immutableFiles});
    }else if(ex.daggerModule){
     const {runDaggerTask}=await import(pathToFileURL(ex.daggerModule).href);
     const studentProvider=await getDaggerStudentProvider();
@@ -133,15 +138,17 @@ async function one(job){
   }catch(error){row={questionId:q.id,questionSha256:q.questionSha256,profileId,task:q.id,taskKey,attempts:attempt,status:'harness_error',error:String(error.message),trainingEligible:false};}
  }
  const tk=row.taskKey??row.questionId;
- const reqs=budget.state.requests.slice(start).filter(r=>r.taskId.startsWith(profileId+'/'+tk+'/'));
- for(const r of reqs){
+ const matchesQuestion=r=>r.taskId.startsWith(profileId+'/'+q.id+'/')||r.taskId.startsWith(profileId+'/'+q.id+'@');
+ const allReqs=budget.state.requests.slice(start).filter(matchesQuestion);
+ const chosenReqs=allReqs.filter(r=>r.taskId.startsWith(profileId+'/'+tk+'/'));
+ for(const r of chosenReqs){
   const [,,n]=r.taskId.split('/');
   const rawSse=join(target,'raw',r.id+'.sse');if(existsSync(rawSse))copyFileSync(rawSse,join(target,'traces',q.id,n+'.sse'));
   const rawWeb=join(target,'raw',r.id+'.web.json');if(existsSync(rawWeb))copyFileSync(rawWeb,join(target,'traces',q.id,n+'.json'));
  }
- const modelReqs=reqs.filter(r=>!r.kind),webReqs=reqs.filter(r=>Boolean(r.kind));
+ const modelReqs=allReqs.filter(r=>!r.kind),webReqs=allReqs.filter(r=>Boolean(r.kind));
  row.requestCount=modelReqs.length;if(webReqs.length)row.webCalls=webReqs.length;
- row.costUpperCny=reqs.reduce((n,r)=>n+(r.chargedMicroCny??r.reservedMicroCny),0)/1e6;
+ row.costUpperCny=allReqs.reduce((n,r)=>n+(r.chargedMicroCny??r.reservedMicroCny),0)/1e6;
  row.usageComplete=modelReqs.every(r=>r.usage);
  row.reportedTokens=modelReqs.reduce((n,r)=>({input:n.input+(r.usage?.prompt_tokens??0),output:n.output+(r.usage?.completion_tokens??0)}),{input:0,output:0});
  row.seconds=(Date.now()-begin)/1000;state.results.push(row);save();
@@ -163,8 +170,7 @@ finally{
  }
  for(const row of state.results){
   if(passedIds.has(row.questionId))continue;
-  const tk=row.taskKey??row.questionId;
-  const requests=budget.state.requests.slice(start).filter(r=>r.taskId.startsWith(profileId+'/'+tk+'/'));
+  const requests=budget.state.requests.slice(start).filter(r=>r.taskId.startsWith(profileId+'/'+row.questionId+'/')||r.taskId.startsWith(profileId+'/'+row.questionId+'@'));
   const modelRequests=requests.filter(r=>!r.kind),webRequests=requests.filter(r=>Boolean(r.kind));
   row.requestCount=modelRequests.length;if(webRequests.length)row.webCalls=webRequests.length;
   row.costUpperCny=requests.reduce((n,r)=>n+(r.chargedMicroCny??r.reservedMicroCny),0)/1e6;

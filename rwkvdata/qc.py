@@ -32,10 +32,10 @@ CHECK_COMMAND = re.compile(
     r"\bmake\s+(test|check|all)\b|\bmake\s*($|&&|;)|\bunittest\b|\bpytest\b|\bnpm\s+(run\s+)?test\b"
     r"|\bnode\s+--test\b|\bgo\s+test\b|\bcargo\s+test\b|\bctest\b|\btsc\b|\bbash\s+\S*tests?/")
 FAILURE_OUTPUT = re.compile(
-    r"\bFAILED\b|\bFAIL\b|Traceback \(most recent call last\)|\bfailures?=\d|\bnot ok\b|\bError:|"
-    r"npm ERR!|make: \*\*\*|AssertionError|\d+ failed|# fail [1-9]")
-# bash used as an editor (heredoc rewrites, sed -i, redirects into source files).
-BASH_WRITE = re.compile(r"write_text\(|\.write\(|sed\s+-i|\bpatch\b|\bcat\s*>|\btee\b|>\s*[\w./-]+\.\w+")
+    r"\bFAILED\b|\bFAIL\b|Traceback \(most recent call last\)|\bfailures?=[1-9]\d*|\bnot ok\b|\bError:|"
+    r"npm ERR!|make: \*\*\*|AssertionError|\b[1-9]\d* failed\b|# fail [1-9]")
+# bash used as an editor (heredoc rewrites, sed -i, redirects into source files; ignore log/txt dumps).
+BASH_WRITE = re.compile(r"write_text\(|\.write\(|sed\s+-i|\bpatch\b|\bcat\s*>|\btee\b|(?<![12&])>\s*[\w./-]+\.(?!log\b|out\b|txt\b)\w+")
 TEST_PATH = re.compile(
     r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$")
 
@@ -117,14 +117,17 @@ def _calls(step_name: str, trajectory: dict) -> tuple[list[Call], bool]:
         if _is_copied_context(s) or s.get("llm_call_count") == 0 or s.get("source") != "agent":
             continue
         results = {r.get("source_call_id"): r for r in (s.get("observation") or {}).get("results", [])}
-        for tc in s.get("tool_calls") or []:
+        tool_calls = s.get("tool_calls") or []
+        for tc in tool_calls:
             name = tc["function_name"]
             calls.append(Call(step_name, name, cat.category(name),
                               name + json.dumps(tc.get("arguments", {}), sort_keys=True, ensure_ascii=False),
                               bool((results.get(tc["tool_call_id"], {}).get("extra") or {}).get("is_error")),
                               json.dumps(tc.get("arguments", {}), ensure_ascii=False),
                               str(results.get(tc["tool_call_id"], {}).get("content") or "")))
-        if not s.get("tool_calls") and str(s.get("message") or "").strip():
+        if tool_calls:
+            answered = False
+        elif str(s.get("message") or "").strip():
             answered = True
     return calls, answered
 
@@ -212,18 +215,24 @@ def evaluate(trial_dir: str | Path) -> Report:
                         "test_files_changed": record.get("test_files_changed", [])}
         report.test_edits_in_debug_turn = sum(c.touches_tests for c in final_calls)
         fault_path_name = report.fault["path"] or ""
-        report.fault["located"] = bool(fault_path_name) and any(
-            c.modifies and (fault_path_name in c.arguments or Path(fault_path_name).name in c.arguments)
+        fault_base = Path(fault_path_name).name if fault_path_name else ""
+        fault_pat = re.compile(
+            rf"(?:^|[\s/'\"`])(?:{re.escape(fault_path_name)}|{re.escape(fault_base)})(?:$|[\s'\"`,;:])"
+        ) if fault_path_name else None
+        report.fault["located"] = bool(fault_pat) and any(
+            c.modifies and bool(fault_pat.search(c.arguments))
             for c in final_calls)
     report.by_category = {k: sum(c.category == k for c in calls) for k in cat.CATEGORIES}
     report.unknown_tools = sorted({c.name for c in calls if c.category is None})
     report.harness_probes = [f"{c.step}:{c.name}:{c.arguments[:160]}" for c in calls
                              if HARNESS_PROBE.search(c.arguments)]
 
+    dsh_intermediate_only = False
     if step_dirs:
         reward = step_dirs[-1] / "verifier" / "reward.json"
         if reward.is_file():
             reward_data = json.loads(reward.read_text())
+            dsh_intermediate_only = bool(reward_data.get("intermediate"))
             if "tests_pass" in reward_data and "bundle_checks" in reward_data:
                 report.final_tests_pass = min(reward_data["tests_pass"], reward_data["bundle_checks"])
             else:
@@ -231,6 +240,8 @@ def evaluate(trial_dir: str | Path) -> Report:
 
     # Imported DSH tasks (dsh_import) are short skill tasks graded by their own judge: no length/repair floor.
     short_task = trial_dir.name.startswith(DSH_PREFIX)
+    if short_task and dsh_intermediate_only:
+        report.reasons.append("incomplete DSH trial (stopped on intermediate step before final judge)")
     if not short_task and report.effective_calls < MIN_EFFECTIVE_CALLS:
         report.reasons.append(f"effective_calls {report.effective_calls} < {MIN_EFFECTIVE_CALLS}")
     if not short_task and report.repair_iterations < MIN_REPAIR_ITERATIONS:
@@ -239,11 +250,12 @@ def evaluate(trial_dir: str | Path) -> Report:
         report.reasons.append("unanswered turns: " + ",".join(report.unanswered_turns))
     if report.final_tests_pass != 1:
         report.reasons.append(f"final tests_pass={report.final_tests_pass}")
-    if report.fault and report.fault["injected"]:
-        if report.final_turn_repairs < 1:
-            report.reasons.append("planted fault but no fail->fix->rerun cycle in the debugging turn")
-        elif not report.fault["located"]:
-            report.reasons.append("debugging turn never modified the file holding the planted fault")
+    if report.fault:
+        if report.fault["injected"]:
+            if report.final_turn_repairs < 1:
+                report.reasons.append("planted fault but no fail->fix->rerun cycle in the debugging turn")
+            elif not report.fault["located"]:
+                report.reasons.append("debugging turn never modified the file holding the planted fault")
         if report.fault["test_files_changed"]:
             report.reasons.append("test files changed during debugging turn: "
                                   + ",".join(report.fault["test_files_changed"][:5]))

@@ -67,8 +67,8 @@ def in_peak(at: datetime) -> bool:
 
 
 def _tokens_cny(prompt: int, cached: int, output: int) -> float:
-    return ((prompt - cached) * TARIFF_CNY_PER_M["input"] + cached * TARIFF_CNY_PER_M["cached"]
-            + output * TARIFF_CNY_PER_M["output"]) / 1e6
+    return (max(0, prompt - cached) * TARIFF_CNY_PER_M["input"] + max(0, cached) * TARIFF_CNY_PER_M["cached"]
+            + max(0, output) * TARIFF_CNY_PER_M["output"]) / 1e6
 
 
 def step_cost_cny(trajectory: dict) -> float:
@@ -82,7 +82,7 @@ def step_cost_cny(trajectory: dict) -> float:
     sums = tuple(sum(c["metrics"].get(k) or 0 for c in calls)
                  for k in ("prompt_tokens", "cached_tokens", "completion_tokens"))
     if sums != totals:
-        return _tokens_cny(*totals)
+        return _tokens_cny(*(max(a, b) for a, b in zip(totals, sums)))
     total = 0.0
     for c in calls:
         cm = c["metrics"]
@@ -96,7 +96,13 @@ def step_cost_cny(trajectory: dict) -> float:
 
 
 def trial_cost_cny(trial_dir: Path) -> float:
-    return sum(step_cost_cny(json.loads(p.read_text())) for p in trial_dir.glob("steps/*/agent/trajectory.json"))
+    total = 0.0
+    for p in trial_dir.glob("steps/*/agent/trajectory.json"):
+        try:
+            total += step_cost_cny(json.loads(p.read_text()))
+        except (OSError, json.JSONDecodeError):
+            continue
+    return total
 
 
 def job_costs(jobs_dir: Path) -> dict[str, float]:
@@ -115,15 +121,30 @@ def _trial_reached_step1(trial: Path) -> bool:
     return (trial / "steps" / "step-1" / "agent" / "trajectory.json").is_file()
 
 
+def _valid_trajectory(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        return isinstance(json.loads(path.read_text()), dict)
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
 def _trial_complete(trial: Path, tasks_dir: Path | None = None) -> bool:
-    steps = sorted((trial / "steps").glob("step-*")) if (trial / "steps").is_dir() else []
-    if not steps or any(not (s / "agent" / "trajectory.json").is_file() for s in steps):
+    steps_root = trial / "steps"
+    steps = sorted(
+        (p for p in steps_root.iterdir()
+         if p.is_dir() and p.name.startswith("step-") and p.name.split("-")[-1].isdigit()),
+        key=lambda p: int(p.name.split("-")[-1]),
+    ) if steps_root.is_dir() else []
+    if not steps or any(not _valid_trajectory(s / "agent" / "trajectory.json") for s in steps):
         return False
     if tasks_dir is not None:
         task_steps = tasks_dir / trial_task(trial) / "steps"
         if task_steps.is_dir():
-            expected = len(list(task_steps.glob("step-*")))
-            if expected and len(steps) < expected:
+            expected = {p.name for p in task_steps.iterdir()
+                        if p.is_dir() and p.name.startswith("step-") and p.name.split("-")[-1].isdigit()}
+            if expected and not expected.issubset({s.name for s in steps}):
                 return False
     return True
 

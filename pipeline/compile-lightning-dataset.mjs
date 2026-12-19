@@ -2,7 +2,7 @@
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { resolve, join } from "node:path";
+import { dirname, resolve, join } from "node:path";
 import { parseArgs } from "node:util";
 import { renderPrompt, PROMPT_VERSION } from "../dist/prompt.js";
 import { sha256 } from "../dist/provenance.js";
@@ -33,7 +33,25 @@ function createNativeTokenizerWorker(binaryPath, vocabPath) {
       if (fatal) throw fatal;
       const promises = texts.map(() => new Promise((res, rej) => pending.push({ resolve: res, reject: rej })));
       const payload = texts.map((t) => Buffer.from(t).toString("hex")).join("\n") + "\n";
-      if (!child.stdin.write(payload)) await new Promise((res) => child.stdin.once("drain", res));
+      if (!child.stdin.write(payload)) {
+        await new Promise((res, rej) => {
+          if (fatal) return rej(fatal);
+          const cleanup = () => {
+            child.stdin.off("drain", onDrain);
+            child.off("exit", onExit);
+            child.off("error", onErr);
+          };
+          const onDrain = () => { cleanup(); res(); };
+          const onErr = (err) => { cleanup(); rej(err); };
+          const onExit = (code, signal) => {
+            cleanup();
+            rej(fatal ?? new Error(`Native tokenizer exited while writing stdin (${signal ?? code}): ${stderr}`));
+          };
+          child.stdin.once("drain", onDrain);
+          child.once("exit", onExit);
+          child.once("error", onErr);
+        });
+      }
       return Promise.all(promises);
     },
     async close() {
@@ -56,8 +74,14 @@ const lock = JSON.parse(await readFile("lightning-source.lock.json", "utf8"));
 const vocabHash = sha256(await readFile(a.vocab));
 if (vocabHash !== lock.vocabSha256) throw Error("Vocabulary differs from the pinned backend.");
 const tokenizerHash = sha256(await readFile(a.tokenizer));
+const wrapperHash = sha256(await readFile("scripts/tokenize-native.cpp"));
 const tokenizerProof = JSON.parse(await readFile(a.tokenizer + ".json", "utf8"));
-if (tokenizerProof.binarySha256 !== tokenizerHash || tokenizerProof.engineRevision !== lock.revision || tokenizerProof.sourceSha256 !== lock.tokenizerSourceSha256) throw Error("Native tokenizer proof mismatch; run npm run lightning:tokenizer.");
+if (
+  tokenizerProof.binarySha256 !== tokenizerHash
+  || tokenizerProof.engineRevision !== lock.revision
+  || tokenizerProof.sourceSha256 !== lock.tokenizerSourceSha256
+  || tokenizerProof.wrapperSha256 !== wrapperHash
+) throw Error("Native tokenizer proof mismatch; run npm run lightning:tokenizer.");
 const maxTokens = Number(a["max-tokens"]);
 if (!Number.isSafeInteger(maxTokens) || maxTokens < 0 || maxTokens === 1) throw Error("Invalid context budget.");
 const manifest = JSON.parse(await readFile(join(a.dataset, "manifest.json"), "utf8"));
@@ -95,6 +119,7 @@ try {
   await worker.close();
 }
 if (!counts.train) throw Error("No verified training samples.");
+await mkdir(dirname(resolve(a.out)), { recursive: true });
 await mkdir(a.out); // Never overwrite an existing compiled dataset.
 const files = {};
 for (const [split, samples] of Object.entries(outputs)) {
@@ -104,4 +129,5 @@ for (const [split, samples] of Object.entries(outputs)) {
 }
 const record = { schemaVersion: 1, format: "rwkv-lightning-segments-v1", engineRevision: lock.revision, createdAt: new Date().toISOString(), promptVersion: PROMPT_VERSION, promptSha256: sha256(await readFile("dist/prompt.js")), compilerSha256: sha256(await readFile(new URL(import.meta.url))), tokenizerProof, vocabSha256: vocabHash, eosTokenId: 0, eosText: "<EOD>", maxTokens, inputs, files, counts, rows, verification: "Native tokenizer strict prefix and independent-segment concatenation equal full tokenization for every row. Only final assistant continuation and EOS have loss." };
 await writeFile(join(a.out, "manifest.json"), JSON.stringify(record, null, 2) + "\n");
-console.log(JSON.stringify({ out: a.out, counts, maxSequenceTokens: Math.max(...rows.map(r => r.tokens)) }));
+const maxSequenceTokens = rows.reduce((m, r) => (r.tokens > m ? r.tokens : m), 0);
+console.log(JSON.stringify({ out: a.out, counts, maxSequenceTokens }));

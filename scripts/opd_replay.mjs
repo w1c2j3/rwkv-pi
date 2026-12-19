@@ -54,7 +54,7 @@ function replay(row, task) {
   const args = a.arguments;
   if (Object.keys(args).sort().join() !== "edits,path" || !Array.isArray(args.edits) ||
       !args.edits.length || !args.edits.every(e => e && Object.keys(e).sort().join()==="newText,oldText" &&
-      typeof e.oldText==="string" && e.oldText.length && typeof e.newText==="string")) return;
+      typeof e.oldText==="string" && e.oldText.length && typeof e.newText==="string" && e.oldText !== e.newText)) return;
   // The collector closes complete trajectories. The synthetic last answer is discarded before serialization.
   const segments = convertPiMessagesToSegments([...m.slice(0, 5),
     { role: "assistant", content: [{type:"text", text:"OPD_SERIALIZATION_END"}] }], piEnv);

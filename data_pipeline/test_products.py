@@ -148,6 +148,28 @@ class ProductTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertFalse((self.root / 'forbidden').exists())
 
+    def test_packed_eod_end_target_collision_and_optimized_checks(self):
+        # Embedded <EOD> in non-final segment and end_target=0 followed by train=True must be rejected
+        for bad_segments, pattern in [
+            ([{'text': 'prefix <EOD> leak', 'train': False}, {'text': 'target', 'train': True, 'end_target': 0}], 'Embedded <EOD>'),
+            ([{'text': 'prefix', 'train': False}, {'text': 't1', 'train': True, 'end_target': 0}, {'text': 't2', 'train': True, 'end_target': 0}], 'end_target=0'),
+        ]:
+            entry = self.entry('run-bad-' + ('eod' if 'EOD' in pattern else 'adj'))
+            packed_dir = Path(entry['packedDataset'])
+            row = encoded({'segments': bad_segments})
+            (packed_dir / 'train.jsonl').write_bytes(row)
+            pm = read(packed_dir / 'manifest.json')
+            pm['files']['train.jsonl'] = digest(row)
+            write(packed_dir / 'manifest.json', pm)
+            with self.assertRaisesRegex(AssertionError, pattern):
+                export_training(self.questions, [entry], self.root / ('forb-' + ('eod' if 'EOD' in pattern else 'adj')))
+        # Validation gates must still enforce under python -O (not stripped like assert statements)
+        proc = subprocess.run([sys.executable, '-O', '-B', '-c',
+                               "from data_pipeline.products import profile_identity; profile_identity({'provider': 'x'})"],
+                              capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('AssertionError', proc.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

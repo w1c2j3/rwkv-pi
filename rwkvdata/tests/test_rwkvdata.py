@@ -288,6 +288,84 @@ class TestSelfHostedDeepSeek(unittest.TestCase):
         self.assertEqual(dsh_import._alts("1.5 percent"), ["1.5%"])
         self.assertNotIn("没有", dsh_import._alts("see you"))
         self.assertEqual(dsh_import._alts("satellite"), [])
+        # Affirmative English phrases must not map to negated Chinese buckets.
+        for affirmative in ("present", "contain", "scheduled", "match", "confirm", "which", "possible"):
+            self.assertEqual(dsh_import._alts(affirmative), [], f"unexpected negated alts for {affirmative!r}")
+
+    def test_qc_and_bundle_and_cost_regressions(self):
+        from rwkvdata import bundle, collect, faults, qc
+        # 0 failed / failures=0 must NOT be treated as a failed test; log redirect must NOT be a code edit.
+        ok_call = qc.Call("step-1", "bash", "command_execution", "s", False, '{"command":"pytest > run.log"}', "10 passed, 0 failed (failures=0)")
+        self.assertFalse(ok_call.failed)
+        self.assertFalse(ok_call.modifies)
+        bad_call = qc.Call("step-1", "bash", "command_execution", "s", False, '{"command":"pytest"}', "1 failed (failures=1)")
+        self.assertTrue(bad_call.failed)
+
+        # Answering mid-turn then ending on a tool call must mark turn unanswered.
+        traj = {
+            "steps": [
+                {"step_id": 1, "source": "agent", "message": "I will check now."},
+                _step(2, [("read", {"path": "a.py"})]),
+            ]
+        }
+        _, answered = qc._calls("step-1", traj)
+        self.assertFalse(answered)
+
+        # DSH intermediate reward must be rejected by qc.evaluate.
+        with tempfile.TemporaryDirectory() as tmp:
+            trial = Path(tmp) / "dsh-local-basics-q1__abc"
+            (trial / "steps/step-1/agent").mkdir(parents=True)
+            (trial / "steps/step-1/verifier").mkdir(parents=True)
+            (trial / "steps/step-1/agent/trajectory.json").write_text(json.dumps({"steps": [{"step_id": 1, "source": "agent", "message": "done"}]}))
+            (trial / "steps/step-1/verifier/reward.json").write_text(json.dumps({"reward": 1.0, "intermediate": True}))
+            rep = qc.evaluate(trial)
+            self.assertEqual(rep.verdict, "reject")
+            self.assertTrue(any("intermediate" in r for r in rep.reasons), rep.reasons)
+
+            # bundle.load rejects unknown check types and unsafe file_equals paths, accepts string followups.
+            bad_check = Path(tmp) / "bad_check.json"
+            bad_check.write_text(json.dumps({
+                "schemaVersion": 1,
+                "task": {"id": "ok-1", "family": "f", "domain": "d", "prompt": "p", "files": {"a.txt": "x"},
+                         "checks": [{"type": "mystery"}]},
+            }))
+            with self.assertRaises(ValueError):
+                bundle.load(bad_check)
+            bad_feq = Path(tmp) / "bad_feq.json"
+            bad_feq.write_text(json.dumps({
+                "schemaVersion": 1,
+                "task": {"id": "ok-2", "family": "f", "domain": "d", "prompt": "p", "files": {"a.txt": "x"},
+                         "checks": [{"type": "file_equals", "path": "../etc/passwd", "expected": "x"}]},
+            }))
+            with self.assertRaises(ValueError):
+                bundle.load(bad_feq)
+            str_fu = Path(tmp) / "str_fu.json"
+            str_fu.write_text(json.dumps({
+                "schemaVersion": 1,
+                "task": {"id": "ok-3", "family": "f", "domain": "d", "prompt": "p", "files": {"a.txt": "x"}, "checks": []},
+                "followups": ["继续完善"],
+            }))
+            self.assertEqual(bundle.load(str_fu).followups, ("继续完善",))
+
+            # collect.step_cost_cny clamps cached > prompt and bills crashed steps with missing final_metrics.
+            self.assertGreaterEqual(collect._tokens_cny(100, 500, 10), 0.0)
+            crashed = {"steps": [{"timestamp": "2026-11-11T02:00:00Z", "metrics": {"prompt_tokens": 10**6, "cached_tokens": 0, "completion_tokens": 0}}], "final_metrics": {}}
+            self.assertAlmostEqual(collect.step_cost_cny(crashed), 2.0)
+
+            # faults.setup_script refuses to mark injected=True if baseline tests already fail.
+            import subprocess as sp
+            app, state = Path(tmp) / "app_fail", Path(tmp) / "state_fail"
+            app.mkdir()
+            (app / "a.py").write_text("x = 1\n")
+            script = app / "setup.sh"
+            script.write_text(faults.setup_script(
+                [{"path": "a.py", "line_no": 1, "old": "x = 1", "new": "x = 2", "operator": "eq"}],
+                ["exit 1"], app=str(app), fault_dir=str(state),
+            ))
+            sp.run(["bash", str(script)], check=True, capture_output=True)
+            rec = json.loads((state / "fault.json").read_text())
+            self.assertFalse(rec["injected"])
+            self.assertEqual(rec.get("baseline_already_failed"), "exit 1")
 
 
 if __name__ == "__main__":

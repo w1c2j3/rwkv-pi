@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -100,14 +102,29 @@ def finalize(trial_dir: Path, *, task_id: str, qc_verdict: str, pi_version: str,
         collected_at=datetime.fromtimestamp((trial_dir / "result.json").stat().st_mtime, timezone.utc)
         if (trial_dir / "result.json").exists() else datetime.now(timezone.utc))
     trajectory["extra"]["source_schema_versions"] = source_versions
-    trajectory["extra"]["merged_step_count"] = len(list((trial_dir / "steps").glob("*/agent/trajectory.json")))
+    trajectory["extra"]["merged_step_count"] = len(_step_dirs(trial_dir))
     out = trial_dir / "trajectory.json"
-    out.write_text(json.dumps(trajectory, ensure_ascii=False, indent=1))
+    schema_validated = False
     try:  # Harbor's validator is the acceptance gate for the shared format.
         from harbor.utils.trajectory_validator import TrajectoryValidator
     except ImportError:
-        return out
-    validator = TrajectoryValidator()
-    if not validator.validate(trajectory):
-        raise ValueError(f"{out}: ATIF validation failed: {validator.get_errors()[:5]}")
+        TrajectoryValidator = None
+    if TrajectoryValidator is not None:
+        validator = TrajectoryValidator()
+        if not validator.validate(trajectory):
+            raise ValueError(f"{out}: ATIF validation failed: {validator.get_errors()[:5]}")
+        schema_validated = True
+    trajectory["extra"]["atif_schema_validated"] = schema_validated
+    payload = json.dumps(trajectory, ensure_ascii=False, indent=1)
+    fd, tmp_name = tempfile.mkstemp(dir=trial_dir, prefix=".trajectory.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_name, out)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return out

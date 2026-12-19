@@ -168,7 +168,13 @@ def compile_one(row, score, vocab, context, *, action_rkl=False, finish_prefix=F
                 )
             ]
         # A token crossing a mask edge stays in context, even if it contains visible punctuation.
-        indices = [i for i, (a, b) in enumerate(offsets) if lo <= a < b <= hi]
+        # Token 0 has no predecessor in causal LM loss and cannot be predicted; also trim
+        # partial-UTF-8 continuation boundaries so every resulting segment is valid UTF-8.
+        indices = [i for i, (a, b) in enumerate(offsets) if i > 0 and lo <= a < b <= hi]
+        while indices and 0x80 <= raw[offsets[indices[0]][0]] < 0xC0:
+            indices.pop(0)
+        while indices and offsets[indices[-1]][1] < len(raw) and 0x80 <= raw[offsets[indices[-1]][1]] < 0xC0:
+            indices.pop()
         require(indices or kind == "think", "empty action")
         for i in indices:
             interval = offsets[i]
@@ -193,7 +199,7 @@ def compile_one(row, score, vocab, context, *, action_rkl=False, finish_prefix=F
                 ):
                     lp = teacher[interval]
                     counts["floor"] += int(lp < -2.5)
-                    lp = min(0.0, max(-2.5, lp))
+                    lp = min(0.0, lp)
                     counts["rkl"] += 1
                     if payload:
                         counts["action_rkl"] += 1

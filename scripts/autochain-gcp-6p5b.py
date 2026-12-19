@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import os
 import pathlib
 import re
 import shutil
@@ -33,24 +34,43 @@ def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> None:
 
 def detect_gpus(selected: str = "") -> tuple[str, int, int]:
     out = subprocess.check_output(
-        ["nvidia-smi", "--query-gpu=index,memory.total", "--format=csv,noheader,nounits"],
+        ["nvidia-smi", "--query-gpu=index,uuid,memory.total", "--format=csv,noheader,nounits"],
         text=True,
     ).strip().splitlines()
     by_idx: dict[str, int] = {}
+    by_uuid: dict[str, int] = {}
     ordered: list[str] = []
     for line in out:
         if not line.strip():
             continue
-        idx_s, mem_s = [x.strip() for x in line.split(",", 1)]
-        by_idx[idx_s] = int(mem_s)
+        idx_s, uuid_s, mem_s = [x.strip() for x in line.split(",", 2)]
+        mem_val = int(mem_s)
+        by_idx[idx_s] = mem_val
+        by_uuid[uuid_s] = mem_val
         ordered.append(idx_s)
-    chosen = [d.strip() for d in selected.split(",") if d.strip()] if selected else ordered
+    vis_env = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if vis_env:
+        vis_tokens = [d.strip() for d in vis_env.split(",") if d.strip()]
+        vis_mems: list[int] = []
+        for tok in vis_tokens:
+            if tok in by_idx:
+                vis_mems.append(by_idx[tok])
+            elif tok in by_uuid:
+                vis_mems.append(by_uuid[tok])
+            else:
+                raise RuntimeError(f"CUDA_VISIBLE_DEVICES entry {tok!r} not found in nvidia-smi.")
+        logical_by_idx = {str(i): m for i, m in enumerate(vis_mems)}
+        logical_ordered = [str(i) for i in range(len(vis_mems))]
+    else:
+        logical_by_idx = by_idx
+        logical_ordered = ordered
+    chosen = [d.strip() for d in selected.split(",") if d.strip()] if selected else logical_ordered
     if not chosen:
         raise RuntimeError("No GPUs detected or selected.")
-    missing = [d for d in chosen if d not in by_idx]
+    missing = [d for d in chosen if d not in logical_by_idx]
     if missing:
-        raise RuntimeError(f"Selected GPU device(s) not found in nvidia-smi: {missing}")
-    min_mib = min(by_idx[d] for d in chosen)
+        raise RuntimeError(f"Selected GPU device(s) not found in visible GPUs: {missing}")
+    min_mib = min(logical_by_idx[d] for d in chosen)
     return ",".join(chosen), len(chosen), min_mib
 
 
@@ -144,8 +164,8 @@ def main() -> None:
     ap.add_argument("--save-every", type=int, default=150)
     args = ap.parse_args()
 
-    import os
     env = dict(os.environ)
+    env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     ld_parts = [
         str(args.portable / "usr/lib/x86_64-linux-gnu"),
         str(args.portable / "deps/jsoncpp/usr/lib/x86_64-linux-gnu"),
@@ -159,14 +179,14 @@ def main() -> None:
 
     per_gpu = (args.batch_size + n_gpus - 1) // n_gpus
     if min_mib >= 135000:
-        # B200 (180G) or H200 (141G): full stride=1 across 300k+ rows
-        chunk, mbsz = 448, max(per_gpu + 4, 22)
+        # B200 (180G) or H200 (141G): cap micro-bsz so <=4 GPUs accumulate instead of OOMing
+        chunk, mbsz = 448, min(max(per_gpu + 4, 22), 24)
     elif min_mib >= 92000:
         # RTX PRO 6000 (96G): chunk=384 maximizes L2 residency & keeps 225k+ rows in stride=1
-        chunk, mbsz = 384, max(per_gpu + 2, 19)
+        chunk, mbsz = 384, min(max(per_gpu + 2, 19), 20)
     else:
         # H100 / A100 (80G): chunk=384 with adaptive stride=1/2 single-window pool
-        chunk, mbsz = 384, max(per_gpu + 2, 19)
+        chunk, mbsz = 384, min(max(per_gpu + 2, 16), 16)
     mbsz = max(1, min(mbsz, 65535 // chunk))
 
     print(f"[HW] Detected {n_gpus} GPUs ({devs}), min_VRAM={min_mib} MiB -> chunk={chunk}, micro-bsz={mbsz}", flush=True)

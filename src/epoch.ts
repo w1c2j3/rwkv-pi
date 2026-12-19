@@ -490,9 +490,12 @@ function compactPriorLastToolGroup(group: EpochGroup, supersededPaths?: Readonly
     if (raw.length <= MAX_PRIOR_TURN_LAST_RESULT_CHARS) return msg;
     const trimmed = raw.trim();
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) return msg;
+    const headLen = Math.min(1200, Math.floor(raw.length * 0.6));
+    const tailLen = Math.min(450, Math.max(0, raw.length - headLen - 64));
+    if (tailLen <= 0 || headLen + tailLen + 36 >= raw.length) return msg;
     return {
       ...msg,
-      content: `${raw.slice(0, 1200)}\n...(prior-turn output folded)...\n${raw.slice(raw.length - 450)}`,
+      content: `${raw.slice(0, headLen)}\n...(prior-turn output folded)...\n${raw.slice(raw.length - tailLen)}`,
     };
   });
 }
@@ -741,7 +744,7 @@ export function foldEpochRequest(
       const out: OpenAIMessage[] = [];
       let tok = systemTokens + priorTokens;
       let ledgerMerged = false;
-      const allFolded = [...ledgerBase, ...extraDropped];
+      const allFolded = subTools.filter((g) => !keptSet.has(g));
       const ledgerMsg = allFolded.length > 0 ? buildOpenAIEpochStateLedger(allFolded) : undefined;
       const ledgerText = ledgerMsg ? messageText(ledgerMsg.content) : undefined;
 

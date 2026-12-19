@@ -395,3 +395,68 @@ test("End-to-end 2-rank NCCL DP Agentic Dr.GRPO + KL + Anchored Line-Edit v2 + D
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test("Online RL excludes 0-token parseError rollouts from group mean/std and training samples", async () => {
+  const workDir = mkdtempSync(join(tmpdir(), "rwkv-pi-rl-zero-tok-"));
+  const tasksPath = join(workDir, "tasks.jsonl");
+  const outDir = join(workDir, "out");
+  const failTask = {
+    schemaVersion: 1,
+    id: "rl-empty-completion-bias",
+    family: "rl-smoke-empty",
+    split: "train",
+    source: "unit-test",
+    prompt: "Update target.txt to MATCH.",
+    files: { "target.txt": "nope\n" },
+    tools: ["read", "edit"],
+    checks: [{ type: "file_equals", path: "target.txt", expected: "MATCH\n" }],
+  };
+  writeFileSync(tasksPath, JSON.stringify(failTask) + "\n");
+
+  // Rollout 0 returns empty tokens (parseError -> reward -0.1, generatedTokens === 0);
+  // Rollouts 1 & 2 both fail cleanly with identical reward 0.0.
+  // Because rollout 0 has 0 trainable tokens, trainable std is 0 -> group MUST be skipped!
+  const scriptedCompletions = ({ rowIdx }) => {
+    if (rowIdx === 0) return "";
+    return ">Unable to finish.</think>\nDone.<EOD>";
+  };
+  const rank0 = await startMockRlRank({ rank: 0, worldSize: 1, scriptedCompletions });
+  const cluster = new OnlineRlCluster([rank0.url], 30_000);
+  try {
+    const summary = await runOnlineRl(cluster, {
+      tasksPath,
+      outputDir: outDir,
+      steps: 1,
+      groupSize: 3,
+      tasksPerRank: 1,
+      maxTurns: 2,
+      maxTokensPerTurn: 128,
+      temperature: 1.0,
+      algorithm: "dr_grpo",
+      lr: 1e-5,
+      lrMin: 1e-5,
+      warmupSteps: 0,
+      lrSchedule: "constant",
+      klBeta: 0,
+      klClip: 10,
+      maxResampleAttempts: 0,
+      sandbox: "none",
+      maxToolResultChars: 2000,
+      toolTimeoutMs: 5_000,
+      minGenHeadroom: 64,
+      identicalCallLimit: 2,
+      targetFailureLimit: 3,
+      saveEvery: 0,
+      checkpointEvery: 0,
+      evalEvery: 0,
+      evalLimit: 0,
+      seed: 7,
+    });
+    assert.equal(summary.updatesCompleted, 0);
+    assert.equal(rank0.trainRequests.length, 0);
+  } finally {
+    await cluster.close();
+    await rank0.close();
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

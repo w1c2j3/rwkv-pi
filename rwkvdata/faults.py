@@ -99,7 +99,7 @@ def candidates(files: dict[str, str], seed: str) -> list[Mutant]:
     for path, text in sorted(files.items()):
         if is_test_path(path) or Path(path).suffix not in SOURCE_SUFFIXES:
             continue
-        lines = text.split("\n")
+        lines = text.replace("\r\n", "\n").split("\n")
         if path.endswith(".rs") and "#[cfg(test)]" in lines:  # inline Rust unit tests are tests too
             lines = lines[: lines.index("#[cfg(test)]")]
         counts: dict[str, int] = {}
@@ -188,13 +188,14 @@ def validate(files: dict[str, str], commands: list[str], mutants: list[Mutant], 
             shutil.copytree(base, work)
             target = work / m.path
             text = target.read_text(encoding="utf-8")
-            lines = text.split("\n")
+            eol = "\r\n" if "\r\n" in text else "\n"
+            lines = text.replace("\r\n", "\n").split("\n")
             idx = m.line_no - 1 if 1 <= m.line_no <= len(lines) and lines[m.line_no - 1] == m.old else lines.index(m.old)
             lines[idx] = m.new
-            target.write_text("\n".join(lines), encoding="utf-8")
+            target.write_text(eol.join(lines), encoding="utf-8")
             results = runner(work, commands)
             shutil.rmtree(work, ignore_errors=True)
-            failing = [(cmd, out) for cmd, (rc, out) in zip(commands, results) if rc not in (0, 124)]
+            failing = [(cmd, out) for cmd, (rc, out) in zip(commands, results) if 0 < rc < 124]
             if failing:
                 used_paths.add(m.path)
                 report["killed"].append({**asdict(m), "failing_command": failing[0][0],
@@ -218,50 +219,63 @@ def validate(files: dict[str, str], commands: list[str], mutants: list[Mutant], 
 
 SETUP_TEMPLATE = r'''#!/bin/bash
 # Plants one validated regression before this turn; see rwkvdata/faults.py.
-set -u
+set -eu
 mkdir -p __FAULT_DIR__ && chmod 700 __FAULT_DIR__
 python3 - <<'PY'
-import hashlib, json, os, re, subprocess
+import hashlib, json, os, re, shutil, subprocess
 MUTANTS = json.loads(__MUTANTS__)
 COMMANDS = json.loads(__COMMANDS__)
 TEST_FILE = re.compile(__TEST_FILE__)
 COMPILED = (".c", ".h", ".cc", ".cpp", ".hpp", ".go", ".rs", ".java")
 record = {"injected": False, "attempts": []}
 
+def clear_pycache():
+    for root, dirs, _ in os.walk(__APP__):
+        if "__pycache__" in dirs:
+            shutil.rmtree(os.path.join(root, "__pycache__"), ignore_errors=True)
+            dirs.remove("__pycache__")
+
 def tests_fail():
+    clear_pycache()
     for cmd in COMMANDS:
         try:
             r = subprocess.run(["bash", "-lc", cmd], cwd=__APP__, capture_output=True, timeout=300)
         except subprocess.TimeoutExpired:
             continue
-        if r.returncode != 0:
+        if 0 < r.returncode < 124:
             return cmd
     return None
 
-for m in MUTANTS:
-    path = os.path.join(__APP__, m["path"])
-    try:
-        text = open(path, encoding="utf-8").read()
-    except (FileNotFoundError, UnicodeDecodeError):
-        record["attempts"].append({"path": m["path"], "result": "missing"}); continue
-    lines = text.split("\n")
-    if lines.count(m["old"]) != 1:
-        record["attempts"].append({"path": m["path"], "result": "line-changed"}); continue
-    st = os.stat(path)
-    lines[lines.index(m["old"])] = m["new"]
-    open(path, "w", encoding="utf-8").write("\n".join(lines))
-    # Keep the old mtime so "newest file" does not give the fault away; compiled sources
-    # need a fresh one or make would not rebuild them.
-    if not path.endswith(COMPILED):
-        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
-    failing = tests_fail()
-    if failing:
-        record.update(injected=True, mutant=m, failing_command=failing)
-        break
-    open(path, "w", encoding="utf-8").write(text)
-    if not path.endswith(COMPILED):
-        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
-    record["attempts"].append({"path": m["path"], "result": "survived"})
+baseline_failing = tests_fail()
+if baseline_failing:
+    record["baseline_already_failed"] = baseline_failing
+else:
+    for m in MUTANTS:
+        path = os.path.join(__APP__, m["path"])
+        try:
+            text = open(path, encoding="utf-8").read()
+        except (FileNotFoundError, UnicodeDecodeError):
+            record["attempts"].append({"path": m["path"], "result": "missing"}); continue
+        eol = "\r\n" if "\r\n" in text else "\n"
+        lines = text.replace("\r\n", "\n").split("\n")
+        if lines.count(m["old"]) != 1:
+            record["attempts"].append({"path": m["path"], "result": "line-changed"}); continue
+        st = os.stat(path)
+        lines[lines.index(m["old"])] = m["new"]
+        open(path, "w", encoding="utf-8").write(eol.join(lines))
+        # Keep the old mtime so "newest file" does not give the fault away; compiled sources
+        # need a fresh one or make would not rebuild them.
+        if not path.endswith(COMPILED):
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        failing = tests_fail()
+        if failing:
+            record.update(injected=True, mutant=m, failing_command=failing)
+            break
+        open(path, "w", encoding="utf-8").write(text)
+        if not path.endswith(COMPILED):
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        clear_pycache()
+        record["attempts"].append({"path": m["path"], "result": "survived"})
 
 digests = {}
 for root, dirs, names in os.walk(__APP__):
@@ -274,7 +288,7 @@ record["test_files_sha256"] = digests
 json.dump(record, open(__FAULT_RECORD__, "w"), ensure_ascii=False, indent=1)
 PY
 # Remove byproducts of the confirmation run so the workspace looks as the agent left it.
-find __APPSH__ -name __pycache__ -type d -newer "$0" -prune -exec rm -rf {} + 2>/dev/null
+find __APPSH__ -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
 rm -rf __APPSH__/.pytest_cache
 rm -f -- "$0"
 exit 0

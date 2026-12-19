@@ -6,7 +6,8 @@ import { dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { InMemoryCredentialStore, InMemoryModelsStore, type AssistantMessage, type Message, type Provider } from "@earendil-works/pi-ai";
 import {
-  createAgentSession, createBashToolDefinition, createEditToolDefinition, createExtensionRuntime, createLsToolDefinition,
+  createAgentSession, createBashToolDefinition, createEditToolDefinition, createExtensionRuntime,
+  createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition,
   createReadToolDefinition, createWriteToolDefinition, ModelRuntime, SessionManager, SettingsManager, type ResourceLoader, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { digest, runtimeProvenance } from "./provenance.js";
@@ -192,7 +193,7 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
   const rawTools = sandbox?.tools(piTools) ?? hostTools(cwd, piTools);
   const wsFs = sandbox?.fs ?? hostFs;
   const resultTokenBudget = options.contextBudget?.resultTokenBudget ?? rwkv.rwkvPiResultTokenBudget;
-  const baseCustomTools = (tolerant ? tolerantTools(rawTools, agentCwd, wsFs, { foldSessionKey, spillHostDir: options.spillHostDir }) : rawTools).map((def) =>
+  const baseCustomTools = (tolerant ? tolerantTools(rawTools, agentCwd, wsFs, { foldSessionKey, spillHostDir: sandbox ? undefined : options.spillHostDir }) : rawTools).map((def) =>
     resultTokenBudget !== undefined
       ? withResultBudget(def, {
           budgetTokens: resultTokenBudget,
@@ -374,7 +375,8 @@ export async function runTask(input: Task, options: HarnessOptions): Promise<{ r
 function hostTools(cwd: string, names: readonly string[]): ToolDefinition[] {
   const make: Record<string, () => unknown> = {
     read: () => createReadToolDefinition(cwd), write: () => createWriteToolDefinition(cwd),
-    edit: () => createEditToolDefinition(cwd), ls: () => createLsToolDefinition(cwd),
+    edit: () => createEditToolDefinition(cwd), grep: () => createGrepToolDefinition(cwd),
+    find: () => createFindToolDefinition(cwd), ls: () => createLsToolDefinition(cwd),
     bash: () => createBashToolDefinition(cwd, { exposeSessionEnvironment: false }),
   };
   return names.filter((name) => make[name]).map((name) => make[name]!()) as ToolDefinition[];

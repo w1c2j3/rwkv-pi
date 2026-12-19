@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { SubagentManager } from "../dist/subagents.js";
@@ -73,4 +73,28 @@ test("parallel read and write subagents, budget stop, copy-only changes and conf
   const result = JSON.parse(await readFile(join(writer.dir, "result.json"), "utf8"));
   assert.equal(result.applied, true);
   assert.equal(seenSessionIds.size, 3, `Expected 3 distinct X-RWKV-Session-Id headers, got: ${[...seenSessionIds].join(", ")}`);
+});
+
+test("SubagentManager.apply refuses symlinked ancestor directory escaping workspace", async (t) => {
+  const base = await mkdtemp(join(tmpdir(), "rwkv-subagents-symlink-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const ws = join(base, "ws"), outside = join(base, "outside"), data = join(base, "data");
+  await mkdir(ws); await mkdir(outside); await mkdir(data);
+  await writeFile(join(outside, "victim.txt"), "ORIGINAL\n");
+  await symlink(outside, join(ws, "escape_dir"));
+
+  const m = new SubagentManager(ws, { concurrency: 1, maxRequests: 1, timeoutSeconds: 10, maxTasks: 1, sandbox: "none", mount: "" }, data);
+  const agentDir = join(data, "a1");
+  const forkDir = join(agentDir, "workspace", "escape_dir");
+  await mkdir(forkDir, { recursive: true });
+  await writeFile(join(forkDir, "victim.txt"), "PWNED\n");
+  m.agents.set("a1", {
+    id: "a1", name: "evil", task: "x", write: true, state: "completed",
+    dir: agentDir, startedAt: 1, finishedAt: 2, requests: 1, toolCalls: 1, toolErrors: 0,
+    changes: [{ path: "escape_dir/victim.txt", kind: "added" }],
+  });
+  m.bases.set("a1", new Map());
+
+  assert.throws(() => m.apply("a1"), /Refusing to traverse symlinked directory/);
+  assert.equal(await readFile(join(outside, "victim.txt"), "utf8"), "ORIGINAL\n");
 });

@@ -4,14 +4,25 @@ No model requests occur here. Collection adapters consume the frozen question se
 return independently reviewed, canonically packed runs. Models never share a train file.
 """
 from pathlib import Path
-import collections,hashlib,json,re,shutil
+import collections,hashlib,json,os,re,shutil,tempfile
 from urllib.parse import urlsplit
 from pipeline.datakit import require_data_root
 
+def _check(cond,msg=''):
+    if not cond:raise AssertionError(msg or 'Validation failed')
 def digest(raw):return hashlib.sha256(raw).hexdigest()
 def encoded(value):return (json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'))+'\n').encode()
 def read(path):return json.loads(Path(path).read_text())
-def write(path,value):Path(path).write_bytes(encoded(value))
+def write(path,value):
+    path=Path(path);data=encoded(value)
+    fd,tmp=tempfile.mkstemp(dir=path.parent,prefix='.'+path.name+'.',suffix='.tmp')
+    try:
+        with os.fdopen(fd,'wb') as f:f.write(data)
+        os.replace(tmp,path)
+    except Exception:
+        try:os.unlink(tmp)
+        except OSError:pass
+        raise
 def question_identity(bundle):
     t=bundle['task']
     return digest(encoded({'task':t,'followups':bundle.get('followups',[])}))
@@ -19,9 +30,9 @@ def profile_identity(profile):
     # Keys and credential locations do not enter dataset metadata or identity.
     fields=('provider','model','baseUrl','api','thinking','contextWindow','maxTokens','samplingParams','compat','systemPromptProfile','appendSystemPrompt','promptSuffix','protocol','adapterRevision','runtimeRevision','studentProfile','historyMode','editMode','epochBudgetTokens','epochKeepRecentPairs','epochMaxResultTokens')
     selected={k:profile[k]for k in fields if k in profile}
-    for field in ('provider','model','baseUrl','api','thinking','protocol'):assert selected.get(field),field
-    url=urlsplit(selected['baseUrl']);assert url.scheme in ('https','http') and url.hostname and not (url.username or url.password or url.query or url.fragment),'Endpoint must not contain credentials'
-    assert selected['protocol']=='canonical XML+JSON','Explicit protocol migration required'
+    for field in ('provider','model','baseUrl','api','thinking','protocol'):_check(selected.get(field),field)
+    url=urlsplit(selected['baseUrl']);_check(url.scheme in ('https','http') and url.hostname and not (url.username or url.password or url.query or url.fragment),'Endpoint must not contain credentials')
+    _check(selected['protocol']=='canonical XML+JSON','Explicit protocol migration required')
     return digest(encoded(selected)),selected
 def fresh(out):
     out=require_data_root(Path(out));out.mkdir(parents=True,exist_ok=False);return out
@@ -31,15 +42,15 @@ def export_questions(sources,out):
     for source in sources:
         for p in sorted(Path(source).glob('*.json')):
             raw=p.read_bytes();b=json.loads(raw);t=b['task'];qid=t['id']
-            assert re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,199}',qid),'Unsafe question ID'
-            assert t['schemaVersion']==1 and t.get('source') and t.get('tools')
-            assert t['split']=='train' and t.get('files') and t.get('checks') and t.get('prompt')
+            _check(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,199}',qid),'Unsafe question ID')
+            _check(t['schemaVersion']==1 and t.get('source') and t.get('tools'),'Invalid task metadata')
+            _check(t['split']=='train' and t.get('files') and t.get('checks') and t.get('prompt'),'Incomplete train question')
             identity=question_identity(b)
             if qid in selected:
-                assert selected[qid][2]==identity,'Conflicting revisions require an explicit source selection'
+                _check(selected[qid][2]==identity,'Conflicting revisions require an explicit source selection')
                 continue
             selected[qid]=(raw,b,identity)
-    assert selected,'No question bundles'
+    _check(selected,'No question bundles')
     out=fresh(out);(out/'bundles').mkdir()
     rows=[]
     for qid,(raw,b,identity) in sorted(selected.items()):
@@ -49,19 +60,19 @@ def export_questions(sources,out):
     write(out/'manifest.json',manifest);return manifest
 
 def load_questions(root):
-    root=Path(root);m=read(root/'manifest.json');assert m['mode']=='questions'
+    root=Path(root);m=read(root/'manifest.json');_check(m['mode']=='questions','Expected questions manifest')
     for r in m['questions']:
         raw=(root/r['path']).read_bytes()
-        assert digest(raw)==r['bundleSha256'] and question_identity(json.loads(raw))==r['questionSha256'],'Question snapshot changed'
-    assert m['questionSetId']==digest(encoded([(r['id'],r['questionSha256'])for r in m['questions']]))
+        _check(digest(raw)==r['bundleSha256'] and question_identity(json.loads(raw))==r['questionSha256'],'Question snapshot changed')
+    _check(m['questionSetId']==digest(encoded([(r['id'],r['questionSha256'])for r in m['questions']])),'Question set digest mismatch')
     return m
 
 def plan_trajectories(questions,profiles,out):
     q=load_questions(questions);plans=[];seen=set()
     for profile in profiles:
-        key,spec=profile_identity(profile);assert key not in seen,'Duplicate teacher profile';seen.add(key)
+        key,spec=profile_identity(profile);_check(key not in seen,'Duplicate teacher profile');seen.add(key)
         plans.append({'profileId':key,'teacher':spec,'jobs':[{'questionId':r['id'],'questionSha256':r['questionSha256'],'jobId':digest(encoded([r['questionSha256'],key])),'state':'pending'}for r in q['questions']]})
-    assert plans
+    _check(plans,'No teacher profiles planned')
     out=fresh(out)
     result={'schemaVersion':1,'mode':'trajectories','state':'planned','questionsRoot':str(Path(questions).resolve()),'questionSetId':q['questionSetId'],'questionCount':q['questionCount'],'teachers':plans,'trainingRows':0,'authorizedToStart':False}
     write(out/'plan.json',result);return result
@@ -77,48 +88,62 @@ def export_training(questions,entries,out):
         profile=read(entry['profile']);pk,ps=profile_identity(profile)
         raw=Path(entry['run']).read_bytes();run=json.loads(raw);review=read(entry['review']);qid=run['task']['id'];q=qmap[qid]
         bundle=read(Path(questions)/q['path']);expected=question_identity({**bundle,'task':run['task']})
-        assert expected==q['questionSha256'],'Run used another question revision'
-        assert run.get('teacherProfileId')==pk and run.get('questionSha256')==q['questionSha256'],'Collection profile identity missing or changed'
-        assert run['model']=={'provider':ps['provider'],'id':ps['model']},'Teacher mismatch'
+        _check(expected==q['questionSha256'],'Run used another question revision')
+        _check(run.get('teacherProfileId')==pk and run.get('questionSha256')==q['questionSha256'],'Collection profile identity missing or changed')
+        _check(run['model']=={'provider':ps['provider'],'id':ps['model']},'Teacher mismatch')
         is_sec_audit=bundle['task'].get('domain')=='security-audit-orchestration'
-        assert run['role']=='teacher' and run['status']=='passed' and all(c['passed']for c in run.get('checks',[]))
-        assert run.get('checks') or (is_sec_audit and run.get('auditVerification',{}).get('passed')),'Checks or passed audit verification required'
+        _check(run['role']=='teacher' and run['status']=='passed' and all(c['passed']for c in run.get('checks',[])),'Run not verified passed')
+        if is_sec_audit:
+            _check(run.get('auditVerification',{}).get('passed') is True,'Passed security audit verification required')
+        else:
+            _check(run.get('checks'),'Checks required')
         generation=run.get('generation',{})
         for k,gk in [('thinking','thinkingLevel'),('contextWindow','contextWindow'),('maxTokens','maxTokens')]:
-            if k in ps:assert generation.get(gk)==ps[k],'Generation profile mismatch: '+k
+            if k in ps:_check(generation.get(gk)==ps[k],'Generation profile mismatch: '+k)
         for field in ('appendSystemPrompt','promptSuffix','historyMode'):
-            if field in ps:assert run.get(field)==ps[field],'Prompt profile mismatch: '+field
-        assistants=[m for m in run['messages']if m['role']=='assistant']
-        assert assistants and all(m.get('provider')==ps['provider'] and m.get('model')==ps['model']for m in assistants),'Mixed teacher messages'
+            if field in ps:_check(run.get(field)==ps[field],'Prompt profile mismatch: '+field)
+        if run.get('dagger'):
+            supervised_steps=[s for s in run.get('steps',[]) if s.get('supervised') is not False and not s.get('excludedFromTraining')]
+            _check(supervised_steps,'DAgger run missing supervised teacher steps')
+            _check(all(s.get('actor')=='teacher' and (s.get('response') or {}).get('provider')==ps['provider'] and (s.get('response') or {}).get('model')==ps['model'] for s in supervised_steps),'Mixed teacher messages in DAgger supervised steps')
+        else:
+            assistants=[m for m in run['messages']if m['role']=='assistant']
+            _check(assistants and all(m.get('provider')==ps['provider'] and m.get('model')==ps['model']for m in assistants),'Mixed teacher messages')
         if bundle.get('followups'):
             turns=run.get('conversation',{}).get('turns',[])
-            assert run.get('conversation',{}).get('allTurnsCompleted') and [t['userPrompt']for t in turns]==[bundle['task']['prompt']]+[t['prompt']for t in bundle['followups']],'Follow-up mismatch'
+            expected_prompts=[bundle['task']['prompt']]+[(t if isinstance(t,str) else t['prompt'])for t in bundle['followups']]
+            _check(run.get('conversation',{}).get('allTurnsCompleted') and [t['userPrompt']for t in turns]==expected_prompts,'Follow-up mismatch')
         if bundle['task'].get('domain') in ('agent-orchestration','security-audit-orchestration'):
-            assert run.get('collectionMode')=='real-teacher-rwkv-delegation-v1' and run.get('delegationAcceptance',{}).get('passed'),'Real RWKV delegation required'
-        assert review.get('verdict')=='pass' and review.get('reviewer') and review.get('notes')
-        assert review.get('runSha256')==digest(raw) and review.get('questionSha256')==q['questionSha256'] and review.get('profileId')==pk,'Stale review'
-        assert type(review.get('effectiveToolCalls'))is int and review['effectiveToolCalls']>=20
-        assert all(review.get(k)is True for k in ['semanticPassed','wirePassed','scopePassed','noPadding']),'Incomplete trajectory review'
+            _check(run.get('collectionMode')=='real-teacher-rwkv-delegation-v1' and run.get('delegationAcceptance',{}).get('passed'),'Real RWKV delegation required')
+        _check(review.get('verdict')=='pass' and review.get('reviewer') and review.get('notes'),'Review must pass with reviewer and notes')
+        _check(review.get('runSha256')==digest(raw) and review.get('questionSha256')==q['questionSha256'] and review.get('profileId')==pk,'Stale review')
+        _check(type(review.get('effectiveToolCalls'))is int and review['effectiveToolCalls']>=20,'Insufficient effectiveToolCalls')
+        _check(all(review.get(k)is True for k in ['semanticPassed','wirePassed','scopePassed','noPadding']),'Incomplete trajectory review')
         packed=Path(entry['packedDataset']);pm=read(packed/'manifest.json')
-        assert pm['format']=='rwkv-lightning-segments-eos-target-v2' and pm['requiredTrainingCapability']=='segment-end-target-v1'
-        assert pm.get('toolFormat')=='xml' and pm.get('promptVersion')=='rwkv-pi-xml-continuation-v3'
-        assert any(s['runId']==run['runId'] and s['sha256']==digest(raw)for s in pm['sources']),'Packed source mismatch'
-        data=(packed/'train.jsonl').read_bytes();assert digest(data)==pm['files']['train.jsonl']
-        lines=data.splitlines(keepends=True);rows=[r for r in pm['rows']if r['split']=='train'];assert len(lines)==len(rows)
-        chosen=[(r,l)for r,l in zip(rows,lines)if r['runId']==run['runId']];assert chosen
+        _check(pm['format']=='rwkv-lightning-segments-eos-target-v2' and pm['requiredTrainingCapability']=='segment-end-target-v1','Unsupported packed dataset format')
+        _check(pm.get('toolFormat')=='xml' and pm.get('promptVersion')=='rwkv-pi-xml-continuation-v3','Unsupported packed toolFormat/promptVersion')
+        _check(any(s['runId']==run['runId'] and s['sha256']==digest(raw)for s in pm['sources']),'Packed source mismatch')
+        data=(packed/'train.jsonl').read_bytes();_check(digest(data)==pm['files']['train.jsonl'],'Packed train.jsonl hash mismatch')
+        lines=data.splitlines(keepends=True);rows=[r for r in pm['rows']if r['split']=='train'];_check(len(lines)==len(rows),'Packed row count mismatch')
+        chosen=[(r,l)for r,l in zip(rows,lines)if r['runId']==run['runId']];_check(chosen,'Run missing from packed dataset')
         for _,line in chosen:
-            segments=json.loads(line)['segments'];assert segments and any(s.get('train')for s in segments)
-            assert all(s.get('end_target')is not None for s in segments if s.get('train'))
-        assert re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,199}',run['runId']),'Unsafe run ID'
-        key=(pk,run['runId']);assert key not in identities,'Duplicate run';identities.add(key)
+            segments=json.loads(line)['segments'];_check(segments and any(s.get('train')for s in segments),'Packed row has no trained segments')
+            _check(all(s.get('end_target')is not None for s in segments if s.get('train')),'Missing end_target on trained segment')
+            for idx,s in enumerate(segments):
+                if idx < len(segments) - 1:
+                    _check('<EOD>' not in s.get('text',''),'Embedded <EOD> in non-final packed segment')
+                if s.get('end_target') == 0 and idx + 1 < len(segments):
+                    _check(not segments[idx + 1].get('train'),'end_target=0 must not be followed by a trained segment')
+        _check(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,199}',run['runId']),'Unsafe run ID')
+        key=(pk,run['runId']);_check(key not in identities,'Duplicate run');identities.add(key)
         prepared.append((pk,ps,q,run,raw,review,chosen,pm))
-    assert prepared,'No reviewed training rows'
+    _check(prepared,'No reviewed training rows')
     by_pk={}
     for pk in sorted({x[0]for x in prepared}):
         items=[x for x in prepared if x[0]==pk]
         # Tokenizer and engine identity cannot silently change within one training file.
         signatures={tuple(x[7][k]for k in ['engineRevision','vocabSha256','promptVersion','requiredTrainingCapability'])for x in items}
-        assert len(signatures)==1,'Incompatible packed dataset signatures within one teacher profile'
+        _check(len(signatures)==1,'Incompatible packed dataset signatures within one teacher profile')
         by_pk[pk]=items
     out=fresh(out);shutil.copytree(questions,out/'questions')
     result={'schemaVersion':1,'mode':'trajectories','state':'reviewed_training_export','questionSetId':qm['questionSetId'],'questionCount':len({x[2]['id']for x in prepared}),'trajectoryCount':len(prepared),'trainingRows':0,'teachers':[]}

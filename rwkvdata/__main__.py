@@ -55,8 +55,14 @@ def cmd_faults(args) -> None:
         if target.exists():
             return
         root = task / "environment" / "workspace"
-        files = {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8", errors="replace")
-                 for p in root.rglob("*") if p.is_file()}
+        files = {}
+        for p in root.rglob("*"):
+            if not p.is_file():
+                continue
+            try:
+                files[p.relative_to(root).as_posix()] = p.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
         commands = tomllib.loads((task / "task.toml").read_text())["metadata"]["test_commands"]
         try:
             report = faults.validate(files, commands, faults.candidates(files, task.name), runner)
@@ -124,7 +130,9 @@ def cmd_finalize(args) -> None:
                                 reasoning_effort=args.reasoning_effort)
             merged = json.loads(out.read_text())
             agent_steps = [s for s in merged["steps"] if s["source"] == "agent"]
-            row.update(atif_valid=True, user_turns=sum(s["source"] == "user" for s in merged["steps"]),
+            schema_validated = merged.get("extra", {}).get("atif_schema_validated")
+            row.update(atif_valid=bool(schema_validated), atif_schema_validated=bool(schema_validated),
+                       user_turns=sum(s["source"] == "user" for s in merged["steps"]),
                        agent_steps=len(agent_steps),
                        with_reasoning=sum(bool(s.get("reasoning_content")) for s in agent_steps))
         except (ValueError, FileNotFoundError) as exc:
@@ -132,12 +140,14 @@ def cmd_finalize(args) -> None:
         rows.append(row)
     if not getattr(args, "all_trials", False):
         best_by_task: dict[str, int] = {}
+        def _rank(r: dict) -> tuple[int, int]:
+            return (1 if r["verdict"] == "accept" else 0, 1 if r.get("atif_valid") else 0)
         for idx, row in enumerate(rows):
             if row["status"] != "ok":
                 continue
             tid = row["task_id"]
             prev = best_by_task.get(tid)
-            if prev is None or (row["verdict"] == "accept" or rows[prev]["verdict"] != "accept"):
+            if prev is None or _rank(row) >= _rank(rows[prev]):
                 best_by_task[tid] = idx
         for idx, row in enumerate(rows):
             if row["status"] == "ok" and best_by_task.get(row["task_id"]) != idx:

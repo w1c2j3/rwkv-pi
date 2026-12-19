@@ -3,7 +3,7 @@ import { countTokensLocal } from "./local-tokenizer.js";
 import { promptForRequest, STOP_TEXTS } from "./prompt.js";
 import { findRepeatedProseCutIndex, repeatedProse } from "./stall-detector.js";
 import { estimateRwkvTokens } from "./worklist.js";
-import { ContinuationParser } from "./xml.js";
+import { ContinuationParser, parseCalls } from "./xml.js";
 
 const RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504]);
 const TRANSIENT_FETCH_ERROR_RE = /ECONNREFUSED|ECONNRESET|EPIPE|socket hang up|fetch failed|UND_ERR_SOCKET|UND_ERR_CONNECT/i;
@@ -218,13 +218,35 @@ interface LoopCheckState {
   lastProseLoopCheckLen: number;
 }
 
+function salvageCompleteXmlToolCalls(
+  raw: string,
+  tools: any[],
+  choice: any,
+  recover: boolean,
+): Record<string, unknown>[] | undefined {
+  const closeThink = raw.indexOf("</think>");
+  const visible = closeThink >= 0 ? raw.slice(closeThink + "</think>".length) : raw;
+  const firstOpen = visible.search(/<tool_calls?>/);
+  if (firstOpen < 0) return undefined;
+  const lastCloseMatch = Math.max(visible.lastIndexOf("</tool_call>"), visible.lastIndexOf("</tool_calls>"));
+  if (lastCloseMatch < firstOpen) return undefined;
+  const closeLen = visible.startsWith("</tool_calls>", lastCloseMatch) ? "</tool_calls>".length : "</tool_call>".length;
+  const slice = visible.slice(firstOpen, lastCloseMatch + closeLen);
+  try {
+    const calls = parseCalls(slice, tools, choice, recover);
+    return calls.length > 0 ? calls : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function checkStreamLoopOrBudget(
   parser: ContinuationParser,
   options: SseStreamOptions,
   state: LoopCheckState,
 ): { abortReason: "loop" | "budget" | "prose_loop"; thinkBody?: string } | undefined {
   if (options.detectThinkingLoop && parser.inThinking) {
-    const thinkBody = parser.raw.startsWith(">") ? parser.raw.slice(1) : parser.raw;
+    const thinkBody = parser.raw.replace(/^\s*>/, "");
     if (thinkBody.length >= 768 && thinkBody.length - state.lastLoopCheckLen >= 256) {
       state.lastLoopCheckLen = thinkBody.length;
       if (repeatedProse(thinkBody)) {
@@ -454,6 +476,14 @@ async function consumeIrwkvSseStream(
           const safe = pending.slice(0, -IRWKV_STOP_HOLD);
           pending = pending.slice(-IRWKV_STOP_HOLD);
           for (const delta of parser.push(safe)) emitDelta(delta);
+        } else if (!finish && matchedStop === undefined && parser.inThinking) {
+          const closeIdx = pending.indexOf("</think>");
+          if (closeIdx >= 0) {
+            const flushUpTo = closeIdx + "</think>".length;
+            const safe = pending.slice(0, flushUpTo);
+            pending = pending.slice(flushUpTo);
+            for (const delta of parser.push(safe)) emitDelta(delta);
+          }
         }
       }
       if (!parser.inThinking && !reasoningFlushed) flushBufferedReasoning();
@@ -466,7 +496,8 @@ async function consumeIrwkvSseStream(
     }
   }
   if (!done || !finish || buffer.trim()) throw new Error("Incomplete iRWKV stream; tool execution refused.");
-  const validFinish = finish === "stop" ? matchedStop !== undefined : finish === "length" && matchedStop === undefined;
+  if (finish === "length" && matchedStop !== undefined) finish = "stop";
+  const validFinish = finish === "stop" ? matchedStop !== undefined : finish === "length";
   if (!validFinish) throw new Error("iRWKV stopped without a configured text boundary; tool execution refused.");
   const tail = pending + (matchedStop ?? "");
   if (tail) for (const delta of parser.push(tail)) emitDelta(delta);
@@ -628,10 +659,14 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
           let closedThink = "";
           let closedThinkTokens = 0;
           let salvagedProseLoop = false;
+          let salvagedCalls: Record<string, unknown>[] | undefined;
           if (outcome.abortedForLoop && outcome.abortReason === "prose_loop") {
             await cancelNative();
             await activeReader.cancel().catch(() => {});
-            if (emittedToolCalls) {
+            salvagedCalls = format === "xml"
+              ? salvageCompleteXmlToolCalls(activeParser.raw, chat.tools ?? [], chat.tool_choice ?? "auto", config.toolCallRecovery)
+              : undefined;
+            if (emittedToolCalls || salvagedCalls) {
               salvagedProseLoop = true;
             } else {
               throw new Error(`${engineLabel} prose repetition loop aborted.`);
@@ -650,13 +685,17 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
             // Emit ONLY the finalized thinking so pi-ai history, StallDetector, and prefix cache stay byte-identical.
             if (trimmedThink) send(chunk({ reasoning_content: trimmedThink }));
             closedThink = `>${trimmedThink}</think>\n`;
-            closedThinkTokens = await countFast(closedThink, config, fetcher, init.signal);
+            const [thinkTok, combinedPrefill] = await Promise.all([
+              countFast(closedThink, config, fetcher, init.signal),
+              countFast(prompt + closedThink, config, fetcher, init.signal),
+            ]);
+            closedThinkTokens = thinkTok;
             if (cancelled || init.signal?.aborted) throw new Error("Request aborted.");
-            const remainingCtx = config.contextWindow - count - closedThinkTokens;
+            const remainingCtx = config.contextWindow - Math.max(combinedPrefill, count + closedThinkTokens);
             if (!Number.isSafeInteger(remainingCtx) || remainingCtx < 1) {
               throw new Error("RWKV context exhausted; input truncation is disabled.");
             }
-            const contMax = Math.min(max, remainingCtx);
+            const contMax = Math.min(Math.max(1, max - closedThinkTokens), remainingCtx);
             controller = new AbortController();
             signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
             requestId = undefined;
@@ -705,7 +744,10 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
             if (outcome.abortedForLoop && outcome.abortReason === "prose_loop") {
               await cancelNative();
               await activeReader.cancel().catch(() => {});
-              if (emittedToolCalls) {
+              salvagedCalls = format === "xml"
+                ? salvageCompleteXmlToolCalls(activeParser.raw, chat.tools ?? [], chat.tool_choice ?? "auto", config.toolCallRecovery)
+                : undefined;
+              if (emittedToolCalls || salvagedCalls) {
                 salvagedProseLoop = true;
               } else {
                 throw new Error(`${engineLabel} prose repetition loop aborted.`);
@@ -716,7 +758,7 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
           }
           const generated = activeParser.raw;
           const parsed = salvagedProseLoop
-            ? { deltas: [] as Record<string, unknown>[], reason: "tool_calls" as const }
+            ? { deltas: salvagedCalls ? [{ tool_calls: salvagedCalls } as Record<string, unknown>] : ([] as Record<string, unknown>[]), reason: "tool_calls" as const }
             : activeParser.finish(outcome.finish!, outcome.matchedStop);
           // Text-stop tokens were generated and consumed by the native model,
           // even though their display suffix is removed by the client parser.

@@ -70,6 +70,11 @@ export function capReadOutput(
     const footer = `\n\n[Showing lines ${first}-${last} (capped to ${budgetTokens} tokens). Use read with offset=${last + 1} to continue.]`;
     return `${lines.slice(0, count).join("\n")}${footer}`;
   };
+  if (measureTokens(render(1), vocabPath) > budgetTokens) {
+    const kept = fitSlice(text, Math.max(64, budgetTokens - 40), false, vocabPath);
+    const omitted = Buffer.byteLength(text.slice(kept.length), "utf8");
+    return `${kept}\n\n[Output truncated (${omitted} bytes omitted to fit ${budgetTokens}-token window). Use bash or read with offset/limit to inspect specific ranges.]`;
+  }
   let lo = 1;
   let hi = lines.length;
   while (lo < hi) {
@@ -171,6 +176,15 @@ export function withResultBudget<T extends ToolDefinition<any, any, any>>(
         const startLine = typeof params?.offset === "number" && Number.isFinite(params.offset) && params.offset >= 1
           ? Math.floor(params.offset)
           : 1;
+        // Preserve leading path-repair notice without shifting file line numbers by +1.
+        const repairMatch = /^(\[[^\n]+ does not exist; used [^\n]+ instead\.\]\n)/.exec(text);
+        if (repairMatch) {
+          const prefix = repairMatch[1]!;
+          const bodyBudget = Math.max(64, budgetTokens - measureTokens(prefix, options.vocabPath));
+          const cappedBody = capReadOutput(text.slice(prefix.length), bodyBudget, startLine, options.vocabPath);
+          if (cappedBody === undefined) return result;
+          return { ...result, content: [{ type: "text", text: prefix + cappedBody }] };
+        }
         const capped = capReadOutput(text, budgetTokens, startLine, options.vocabPath);
         if (capped === undefined) return result;
         return { ...result, content: [{ type: "text", text: capped }] };

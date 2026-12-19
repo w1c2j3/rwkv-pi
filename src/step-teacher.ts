@@ -5,7 +5,7 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { computeFoldedUnreadPaths, setFoldedUnreadPaths } from "./auto-fold.js";
 import { readConfig, type RwkvConfig } from "./config.js";
 import { object } from "./tasks.js";
-import { foldHistoryRequest } from "./transport.js";
+import { applyThinkingHistoryPolicy, foldHistoryRequest } from "./transport.js";
 
 function withStepHistoryFolding(
   api: ProviderStreams,
@@ -19,7 +19,11 @@ function withStepHistoryFolding(
       onPayload: async (payload, requestModel) => {
         const effectiveMode = getModeOverride?.() ?? config.historyMode;
         const effectiveCfg = effectiveMode === config.historyMode ? config : { ...config, historyMode: effectiveMode };
-        const nextPayload = effectiveMode !== "full" && object(payload) ? foldHistoryRequest(payload, effectiveCfg) : payload;
+        let nextPayload = effectiveMode !== "full" && object(payload) ? foldHistoryRequest(payload, effectiveCfg) : payload;
+        if (config.thinkingHistory !== "full" && object(nextPayload) && Array.isArray(nextPayload.messages)) {
+          const applied = applyThinkingHistoryPolicy(nextPayload.messages as Record<string, any>[], config.thinkingHistory);
+          if (applied.mutated) nextPayload = { ...nextPayload, messages: applied.messages };
+        }
         if (object(payload) && Array.isArray(payload.messages) && object(nextPayload) && Array.isArray(nextPayload.messages)) {
           setFoldedUnreadPaths(
             sessionId,

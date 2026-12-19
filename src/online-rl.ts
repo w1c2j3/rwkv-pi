@@ -1,7 +1,7 @@
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -20,7 +20,7 @@ import {
 import { repeatedIdenticalCall, repeatedTargetFailure } from "./loop-guard.js";
 import { withResultBudget } from "./result-budget.js";
 import { materializeEnvironment } from "./environment.js";
-import { renderPrompt, STOP_TEXTS } from "./prompt.js";
+import { collapseBlock, renderPrompt, STOP_TEXTS } from "./prompt.js";
 import { WorkspaceSandbox } from "./sandbox.js";
 import { object, parseTask, taskPath, type Task } from "./tasks.js";
 import { hostFs, TOLERANT_TOOL_NAMES, withTolerance } from "./tolerant-tools.js";
@@ -335,7 +335,7 @@ function slimToolResult(text: string, maxChars: number): string {
   const head = Math.floor(maxChars * 0.72);
   const tail = Math.max(200, maxChars - head);
   const omitted = text.length - head - tail;
-  return `${text.slice(0, head)}\n\n[... ${omitted} characters omitted; use read with offset/limit or grep for targeted lines ...]\n\n${text.slice(text.length - tail)}`;
+  return `${text.slice(0, head)}\n[... ${omitted} characters omitted; use read with offset/limit or grep for targeted lines ...]\n${text.slice(text.length - tail)}`;
 }
 
 /**
@@ -356,7 +356,7 @@ export function buildToolObservationText(
 
   let out = "";
   for (let i = 0; i < toolResults.length; i++) {
-    const content = toolResults[i]!;
+    const content = collapseBlock(toolResults[i]!);
     if (i === 0 && stopStr === "\nUser:") {
       out += ` <tool_response>\n${content}\n</tool_response>\n\n`;
       continue;
@@ -387,7 +387,7 @@ export function buildFollowupUserText(
   const effectiveTail = stopStr === "<EOD>" && rawGeneratedText.endsWith("<EOD>")
     ? rawGeneratedText.slice(0, -"<EOD>".length)
     : rawGeneratedText;
-  const trimmed = followupPrompt.trim();
+  const trimmed = collapseBlock(followupPrompt);
   if (stopStr === "\nUser:") {
     return ` ${trimmed}\n\nAssistant: <think`;
   }
@@ -564,6 +564,7 @@ async function createRolloutEnv(
       } else {
         await execFileAsync("/bin/bash", [".task-setup.sh"], { cwd, timeout: 30_000, maxBuffer: 1024 * 1024 });
       }
+      await rm(join(cwd, ".task-setup.sh"), { force: true });
     }
     const rawTools = sandbox?.tools(piTools) ?? hostTools(cwd, piTools);
     const wsFs = sandbox?.fs ?? hostFs;
@@ -680,6 +681,10 @@ async function executeParsedCall(
     const prepared = typeof prepare === "function" ? prepare(value) : value;
     parsedArgs = object(prepared) ? prepared : value;
   } catch (error) {
+    if (call.name === "edit") {
+      env.editCalls++;
+      env.editFailures++;
+    }
     return {
       text: `Error: Invalid arguments for ${call.name}: ${error instanceof Error ? error.message : String(error)}`,
       isError: true,
@@ -688,6 +693,10 @@ async function executeParsedCall(
   }
   const schemaErr = validateRlToolArgs(tool, parsedArgs);
   if (schemaErr) {
+    if (call.name === "edit") {
+      env.editCalls++;
+      env.editFailures++;
+    }
     return {
       text: `Validation failed for tool "${call.name}": ${schemaErr}`,
       isError: true,
@@ -721,8 +730,9 @@ async function executeParsedCall(
     }
     const rawText = slimToolResult(extractToolText(output), options.maxToolResultChars);
     const text = env.cwd !== "/workspace" ? rawText.replaceAll(env.cwd, "/workspace") : rawText;
+    const readOnlyTool = call.name === "read" || call.name === "grep" || call.name === "find" || call.name === "ls";
     const isError = Boolean(object(output) && output.isError === true)
-      || /^Error:/.test(text)
+      || (!readOnlyTool && /^Error:/.test(text))
       || (call.name === "bash" && /(?:^|\n)Command exited with code [1-9]\d*/.test(text));
     if (call.name === "edit" && isError) env.editFailures++;
     return { text, isError, loopBlocked: false };
@@ -847,9 +857,10 @@ export async function rolloutTaskGroup(
 
           const parser = new ContinuationParser(true, env.openaiTools, "auto", "xml", true);
           let parsedDeltas: Record<string, unknown>[];
+          let matchedStop: string | undefined;
           try {
             const pushDeltas = parser.push(item.text);
-            const matchedStop = resolveMatchedStopText(item.matched_stop, item.text);
+            matchedStop = resolveMatchedStopText(item.matched_stop, item.text);
             const fin = parser.finish(item.finish_reason, matchedStop);
             parsedDeltas = [...pushDeltas, ...fin.deltas];
           } catch (error) {
@@ -884,7 +895,7 @@ export async function rolloutTaskGroup(
                 env.finalStopReason = "max_turns";
                 return;
               }
-              const followupText = buildFollowupUserText(nextFollowup, item.text, item.matched_stop);
+              const followupText = buildFollowupUserText(nextFollowup, item.text, matchedStop);
               const followupIds = await rank.tokenize(followupText);
               if (env.historyIds.length + followupIds.length + options.minGenHeadroom >= rank.health.ctx) {
                 env.active = false;
@@ -917,15 +928,34 @@ export async function rolloutTaskGroup(
             return;
           }
 
-          // Record assistant message for loop-guard before executing calls.
+          // Keep env.guardMessages at completed prior turns while checking/executing
+          // this parallel batch so repeatedIdenticalCall and repeatedTargetFailure see
+          // exact completed batches without partial-turn blind spots.
           const assistantContent: any[] = [];
+          const pendingResultMessages: Message[] = [];
+          const toolResultTexts: string[] = [];
+          let hitLoopGuard = false;
           for (const tc of toolCalls) {
             let argsObj: Record<string, unknown> = {};
             try {
               const v = JSON.parse(tc.argumentsText);
               if (object(v)) argsObj = v;
             } catch {}
+            const execRes = await executeParsedCall(env, tc, options);
+            toolResultTexts.push(execRes.text);
             assistantContent.push({ type: "toolCall", id: tc.id, name: tc.name, arguments: argsObj });
+            pendingResultMessages.push({
+              role: "toolResult",
+              toolCallId: tc.id,
+              toolName: tc.name,
+              content: [{ type: "text", text: execRes.text }],
+              isError: execRes.isError,
+              timestamp: Date.now(),
+            } as Message);
+            if (execRes.loopBlocked) {
+              hitLoopGuard = true;
+              break;
+            }
             env.toolCallsLog.push({ name: tc.name, arguments: argsObj });
           }
           env.guardMessages.push({
@@ -937,23 +967,7 @@ export async function rolloutTaskGroup(
             usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
             stopReason: "toolUse",
             timestamp: Date.now(),
-          } as Message);
-
-          const toolResultTexts: string[] = [];
-          let hitLoopGuard = false;
-          for (const tc of toolCalls) {
-            const execRes = await executeParsedCall(env, tc, options);
-            toolResultTexts.push(execRes.text);
-            if (execRes.loopBlocked) hitLoopGuard = true;
-            env.guardMessages.push({
-              role: "toolResult",
-              toolCallId: tc.id,
-              toolName: tc.name,
-              content: [{ type: "text", text: execRes.text }],
-              isError: execRes.isError,
-              timestamp: Date.now(),
-            } as Message);
-          }
+          } as Message, ...pendingResultMessages);
 
           if (hitLoopGuard) {
             env.active = false;
@@ -969,7 +983,7 @@ export async function rolloutTaskGroup(
             return;
           }
 
-          const obsText = buildToolObservationText(toolResultTexts, item.text, item.matched_stop);
+          const obsText = buildToolObservationText(toolResultTexts, item.text, matchedStop);
           const obsIds = await rank.tokenize(obsText);
           if (env.historyIds.length + obsIds.length + options.minGenHeadroom >= rank.health.ctx) {
             env.active = false;
@@ -1013,7 +1027,10 @@ export async function rolloutTaskGroup(
         }
         const checks = canPass ? await evaluateChecks(entry.task, env.cwd, env.sandbox) : [];
         const passed = canPass && checks.length === entry.task.checks.length && checks.every((c) => c.passed);
-        const languageMismatch = canPass && hasFinalAnswerLanguageMismatch(entry.task.prompt, env.finalAnswerText);
+        const finalUserPrompt = env.userTurnIndex > 0
+          ? entry.followups[env.userTurnIndex - 1]!
+          : entry.task.prompt;
+        const languageMismatch = canPass && hasFinalAnswerLanguageMismatch(finalUserPrompt, env.finalAnswerText);
         const { reward, breakdown } = computeEpisodeReward({
           passed,
           truncated: env.truncated,
@@ -1051,11 +1068,13 @@ export async function rolloutTaskGroup(
       }),
     );
 
-    const rewards = episodes.map((e) => e.reward);
+    const trainable = episodes.filter((e) => e.generatedTokens > 0);
+    const statEps = trainable.length > 0 ? trainable : episodes;
+    const rewards = statEps.map((e) => e.reward);
     const mean = rewards.reduce((a, b) => a + b, 0) / rewards.length;
     const variance = rewards.reduce((a, r) => a + (r - mean) ** 2, 0) / rewards.length;
-    const std = Math.sqrt(variance);
-    const passRate = episodes.filter((e) => e.passed).length / episodes.length;
+    const std = trainable.length >= 2 ? Math.sqrt(variance) : 0;
+    const passRate = statEps.filter((e) => e.passed).length / statEps.length;
 
     return {
       task: entry.task,
@@ -1118,13 +1137,15 @@ export async function buildTrainingBatch(
 
   // Score reference logprobs in parallel across all ranks if klBeta > 0.
   const klStart = performance.now();
-  const refLogprobsByRank: (number[][][] | null)[] = await Promise.all(
+  const refLogprobsByRank: ((number[] | null)[][] | null)[] = await Promise.all(
     cluster.ranks.map(async (rank, rIdx) => {
       if (options.klBeta <= 0) return null;
       const rankGroups = groupsByRank[rIdx]!;
       const flatSeqs: number[][] = [];
       for (const g of rankGroups) {
-        for (const ep of g.episodes) flatSeqs.push(ep.fullTokens);
+        for (const ep of g.episodes) {
+          if (ep.generatedTokens > 0) flatSeqs.push(ep.fullTokens);
+        }
       }
       if (!flatSeqs.length) return [];
       const flatRef: number[][] = [];
@@ -1133,11 +1154,11 @@ export async function buildTrainingBatch(
         const res = await rank.logprobs(slice, options.temperature, rank.referenceVersion);
         flatRef.push(...res.logprobs);
       }
-      const nested: number[][][] = [];
+      const nested: (number[] | null)[][] = [];
       let cursor = 0;
       for (const g of rankGroups) {
-        const gRefs: number[][] = [];
-        for (let i = 0; i < g.episodes.length; i++) gRefs.push(flatRef[cursor++]!);
+        const gRefs: (number[] | null)[] = [];
+        for (const ep of g.episodes) gRefs.push(ep.generatedTokens > 0 ? flatRef[cursor++]! : null);
         nested.push(gRefs);
       }
       return nested;
@@ -1159,10 +1180,11 @@ export async function buildTrainingBatch(
       const std = Math.max(group.rewardStd, 1e-8);
       for (let eIdx = 0; eIdx < group.episodes.length; eIdx++) {
         const ep = group.episodes[eIdx]!;
+        if (ep.generatedTokens <= 0) continue;
         const baseAdv = options.algorithm === "dr_grpo"
           ? (ep.reward - mean) * drGrpoScale
           : (ep.reward - mean) / std;
-        const refSeq = rankRefs?.[gIdx]?.[eIdx];
+        const refSeq = rankRefs?.[gIdx]?.[eIdx] ?? null;
         const trainTurns: TrainTurn[] = [];
         for (const turn of ep.turns) {
           if (turn.lossMask === 0) {
@@ -1323,7 +1345,7 @@ export async function runOnlineRl(cluster: OnlineRlCluster, options: OnlineRlOpt
         let total = 0;
         let rewardSum = 0;
         for (let k = 0; k < buckets[rIdx]!.length; k++) {
-          const g = await rolloutTaskGroup(rank, buckets[rIdx]![k]!, evalOpts, options.seed + 900_000 + serverStep * 100 + rIdx * 1000 + k, scratchRoot);
+          const g = await rolloutTaskGroup(rank, buckets[rIdx]![k]!, evalOpts, options.seed + 900_000 + serverStep * 100_003 + rIdx * 10_007 + k, scratchRoot);
           if (!g) continue;
           total++;
           if (g.episodes[0]!.passed) passed++;
@@ -1373,7 +1395,8 @@ export async function runOnlineRl(cluster: OnlineRlCluster, options: OnlineRlOpt
               ctxSkipped++;
               continue;
             }
-            if (group.rewardStd < 1e-6 || (options.requirePassVariance && (group.passRate <= 0 || group.passRate >= 1))) {
+            const trainableCount = group.episodes.filter((e) => e.generatedTokens > 0).length;
+            if (trainableCount < 2 || group.rewardStd < 1e-6 || (options.requirePassVariance && (group.passRate <= 0 || group.passRate >= 1))) {
               zeroVarSkipped++;
               continue;
             }
@@ -1387,7 +1410,7 @@ export async function runOnlineRl(cluster: OnlineRlCluster, options: OnlineRlOpt
     const rolloutSeconds = (performance.now() - rolloutStart) / 1000;
 
     const flatGroups = groupsByRank.flat();
-    const totalTrainableEpisodes = flatGroups.reduce((s, g) => s + g.episodes.length, 0);
+    const totalTrainableEpisodes = flatGroups.reduce((s, g) => s + g.episodes.filter((e) => e.generatedTokens > 0).length, 0);
     if (!flatGroups.length || (cluster.dpWorldSize > 1 && totalTrainableEpisodes < cluster.dpWorldSize)) {
       consecutiveSkips++;
       console.warn(`[online-rl] iter=${attemptIter} (completed=${updatesCompleted}/${options.steps}): insufficient informative episodes (${totalTrainableEpisodes} across ${cluster.dpWorldSize} ranks) after resampling; skipping optimizer step.`);

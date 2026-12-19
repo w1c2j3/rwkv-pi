@@ -280,6 +280,9 @@ export class SubagentManager {
     // A read-only host mount still permits reading files: mask known paid main-agent key files.
     const keyCandidates = [
       process.env.TEACHER_API_KEY_FILE,
+      process.env.STEP_API_KEY_FILE,
+      process.env.RWKV_API_KEY_FILE,
+      join(homedir(), ".pi", "agent", "auth.json"),
       join(homedir(), ".config", "rwkv-pi", "deepseek.key"),
       join(homedir(), ".config", "rwkv-pi-paid-pilot", "deepseek.key"),
     ].filter((p): p is string => Boolean(p && existsSync(p)));
@@ -480,8 +483,31 @@ export class SubagentManager {
     const base = this.bases.get(id)!;
     const fork = join(agent.dir, "workspace");
     const rootAbs = resolve(this.cwd);
+    const rootReal = realpathSync(rootAbs);
     const wanted = files?.length ? new Set(files) : undefined;
     const selected = (agent.changes ?? []).filter((c) => !wanted || wanted.has(c.path));
+
+    const assertNoEscapingAncestor = (relPath: string): void => {
+      const parts = relPath.split("/").filter(Boolean);
+      let cur = rootAbs;
+      // Check every existing ancestor directory (excluding final leaf) for symlinks or escape out of rootReal.
+      for (let i = 0; i < parts.length - 1; i++) {
+        cur = join(cur, parts[i]!);
+        try {
+          const st = lstatSync(cur);
+          if (st.isSymbolicLink()) {
+            throw new Error(`Refusing to traverse symlinked directory in workspace: ${relPath}`);
+          }
+          const real = realpathSync(cur);
+          if (real !== rootReal && !real.startsWith(rootReal + "/")) {
+            throw new Error(`Refusing to apply through ancestor escaping workspace: ${relPath}`);
+          }
+        } catch (e: any) {
+          if (e?.code === "ENOENT") break;
+          throw e;
+        }
+      }
+    };
 
     // Pre-flight ALL conflict checks and symlink-escape validations BEFORE mutating the workspace.
     const ready: FileChange[] = [];
@@ -491,6 +517,7 @@ export class SubagentManager {
       if (target !== rootAbs && !target.startsWith(rootAbs + "/")) {
         throw new Error(`Refusing to apply path outside workspace: ${change.path}`);
       }
+      assertNoEscapingAncestor(change.path);
       if (change.kind !== "deleted") {
         const src = join(fork, change.path);
         const srcStat = lstatSync(src);

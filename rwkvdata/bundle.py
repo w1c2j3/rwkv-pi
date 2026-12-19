@@ -81,6 +81,23 @@ def _validate_id(task_id: str, path: Path) -> str:
     return task_id
 
 
+def _validate_rel_path(name: str, path: Path) -> str:
+    parts = Path(name).parts
+    if (
+        not isinstance(name, str)
+        or not name
+        or not parts
+        or name in (".", "..")
+        or name.startswith(("/", "\\"))
+        or "\\" in name
+        or "\x00" in name
+        or ".." in parts
+        or ":" in name
+    ):
+        raise ValueError(f"{path}: unsafe workspace path {name!r}")
+    return name
+
+
 def load(path: str | Path) -> Bundle:
     path = Path(path)
     raw = json.loads(path.read_text(encoding="utf-8"))
@@ -89,9 +106,7 @@ def load(path: str | Path) -> Bundle:
     task = raw["task"]
     task_id = _validate_id(task["id"], path)
     for name in task["files"]:
-        parts = Path(name).parts
-        if not name or not parts or name.startswith(("/", "\\")) or "\\" in name or "\x00" in name or ".." in parts or ":" in name:
-            raise ValueError(f"{path}: unsafe workspace path {name!r}")
+        _validate_rel_path(name, path)
     parsed_checks: list[Check] = []
     for c in task["checks"]:
         ctype = c.get("type")
@@ -110,18 +125,21 @@ def load(path: str | Path) -> Bundle:
                     (),
                     c.get("timeoutMs", 15000) / 1000,
                     kind="file_equals",
-                    path=str(c["path"]),
+                    path=_validate_rel_path(str(c["path"]), path),
                     expected=str(c["expected"]),
                 )
             )
+        else:
+            raise ValueError(f"{path}: unsupported check type {ctype!r}")
     checks = tuple(parsed_checks)
+    followups = tuple(f if isinstance(f, str) else f["prompt"] for f in raw.get("followups", []))
     return Bundle(
         id=task_id,
         family=task["family"],
         domain=task["domain"],
         difficulty=task.get("difficulty", ""),
         prompt=task["prompt"],
-        followups=tuple(f["prompt"] for f in raw.get("followups", [])),
+        followups=followups,
         files=dict(task["files"]),
         checks=checks,
         environment=raw.get("review", {}).get("baseEnvironmentId") or task["family"],

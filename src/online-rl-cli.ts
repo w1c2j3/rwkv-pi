@@ -132,21 +132,37 @@ try {
     const timeoutSec = posFloat(values["timeout-sec"], 3600, "timeout-sec");
     const topP = values["top-p"] !== undefined ? posFloat(values["top-p"], 1.0, "top-p") : undefined;
     if (topP !== undefined && topP > 1) throw new Error(`--top-p must be in (0, 1]: ${values["top-p"]}`);
+    const topK = values["top-k"] !== undefined ? intOpt(values["top-k"], 0, "top-k", 0) : undefined;
+    const presencePenalty = values["presence-penalty"] !== undefined
+      ? posFloat(values["presence-penalty"], 0.0, "presence-penalty", true)
+      : undefined;
+    const repetitionPenalty = values["repetition-penalty"] !== undefined
+      ? posFloat(values["repetition-penalty"], 0.0, "repetition-penalty", true)
+      : undefined;
+    const penaltyDecay = values["penalty-decay"] !== undefined
+      ? posFloat(values["penalty-decay"], 0.996, "penalty-decay")
+      : undefined;
+    if (penaltyDecay !== undefined && penaltyDecay > 1) {
+      throw new Error(`--penalty-decay must be in (0, 1]: ${values["penalty-decay"]}`);
+    }
+    if (topP !== undefined || topK !== undefined || presencePenalty !== undefined || repetitionPenalty !== undefined || penaltyDecay !== undefined) {
+      console.warn("[online-rl] warning: non-temperature sampling flags (--top-p/--top-k/--presence-penalty/--repetition-penalty/--penalty-decay) are currently ignored by rwkv_nora_tune_server /v1/completions.");
+    }
     const options: OnlineRlOptions = {
       tasksPath: values.tasks,
       evalTasksPath: values["eval-tasks"],
       outputDir: values.out,
       steps: intOpt(values.steps, 100, "steps", 1),
-      groupSize: intOpt(values["group-size"], 4, "group-size", 1),
+      groupSize: intOpt(values["group-size"], 4, "group-size", 2),
       tasksPerRank: intOpt(values["tasks-per-rank"], 1, "tasks-per-rank", 1),
       maxTurns: intOpt(values["max-turns"], 16, "max-turns", 1),
       maxTokensPerTurn: intOpt(values["max-tokens"], 2048, "max-tokens", 1),
       temperature: posFloat(values.temperature, 1.0, "temperature"),
       ...(topP !== undefined ? { topP } : {}),
-      ...(values["top-k"] !== undefined ? { topK: intOpt(values["top-k"], 0, "top-k", 0) } : {}),
-      ...(values["presence-penalty"] !== undefined ? { presencePenalty: num(values["presence-penalty"], 0.0, "presence-penalty") } : {}),
-      ...(values["repetition-penalty"] !== undefined ? { repetitionPenalty: num(values["repetition-penalty"], 0.0, "repetition-penalty") } : {}),
-      ...(values["penalty-decay"] !== undefined ? { penaltyDecay: posFloat(values["penalty-decay"], 0.996, "penalty-decay") } : {}),
+      ...(topK !== undefined ? { topK } : {}),
+      ...(presencePenalty !== undefined ? { presencePenalty } : {}),
+      ...(repetitionPenalty !== undefined ? { repetitionPenalty } : {}),
+      ...(penaltyDecay !== undefined ? { penaltyDecay } : {}),
       requirePassVariance: values["require-pass-variance"],
       algorithm,
       drGrpoGroupBudget: values["dr-grpo-group-budget"] !== undefined ? intOpt(values["dr-grpo-group-budget"], 1, "dr-grpo-group-budget", 1) : undefined,
@@ -167,7 +183,7 @@ try {
       checkpointEvery: intOpt(values["checkpoint-every"], 20, "checkpoint-every", 0),
       evalEvery: intOpt(values["eval-every"], 20, "eval-every", 0),
       evalLimit: intOpt(values["eval-limit"], 64, "eval-limit", 0),
-      seed: intOpt(values.seed, 1234, "seed", Number.MIN_SAFE_INTEGER),
+      seed: intOpt(values.seed, 1234, "seed", 0),
       keepWorkspaces: values["keep-workspaces"],
     };
     const cluster = new OnlineRlCluster(urls, timeoutSec * 1000);

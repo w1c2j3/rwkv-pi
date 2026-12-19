@@ -51,13 +51,13 @@ for p in sorted(Path("/app").rglob("*")):
 (STATE / f"ws-{N}.json").write_text(json.dumps(ws))
 
 if N < TOTAL:
-    (OUT / "reward.json").write_text(json.dumps({"reward": 1.0}))
+    (OUT / "reward.json").write_text(json.dumps({"reward": 1.0, "intermediate": True}))
     sys.exit(0)
 
-sessions = sorted(Path("/logs/agent/pi/sessions").glob("*.jsonl"), key=lambda p: p.stat().st_mtime)
-turns = []
-if sessions:
-    for line in sessions[-1].read_text(errors="replace").splitlines():
+sessions = sorted(Path("/logs/agent/pi/sessions").rglob("*.jsonl"), key=lambda p: p.stat().st_mtime)
+def _parse_session(path):
+    parsed = []
+    for line in path.read_text(errors="replace").splitlines():
         try:
             e = json.loads(line)
         except json.JSONDecodeError:
@@ -66,13 +66,32 @@ if sessions:
         if e.get("type") != "message":
             continue
         if m.get("role") == "user":
-            turns.append({"tools": [], "final": ""})
-        elif m.get("role") == "assistant" and turns:
-            blocks = m.get("content") or []
-            turns[-1]["tools"] += [b.get("name") for b in blocks if b.get("type") == "toolCall"]
-            text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
-            if text and not any(b.get("type") == "toolCall" for b in blocks):
-                turns[-1]["final"] = text
+            parsed.append({"tools": [], "final": ""})
+        elif m.get("role") == "assistant" and parsed:
+            if m.get("stopReason") in ("error", "aborted", "length"):
+                continue
+            raw_content = m.get("content")
+            if isinstance(raw_content, str):
+                text = raw_content.strip()
+                if text:
+                    parsed[-1]["final"] = text
+                continue
+            blocks = raw_content if isinstance(raw_content, list) else []
+            calls = [b.get("name") for b in blocks if isinstance(b, dict) and b.get("type") == "toolCall"]
+            parsed[-1]["tools"] += calls
+            text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip()
+            if text and not calls:
+                parsed[-1]["final"] = text
+    return parsed
+
+turns = []
+if sessions:
+    latest = _parse_session(sessions[-1])
+    if len(latest) >= TOTAL or len(sessions) == 1:
+        turns = latest
+    else:
+        for s_path in sessions:
+            turns.extend(_parse_session(s_path))
 for k, t in enumerate(turns, 1):
     (STATE / f"events-{k}.jsonl").write_text(
         "".join(json.dumps({"type": "tool_call", "tool": name}) + "\\n" for name in t["tools"]))
@@ -98,21 +117,23 @@ _PLEASANT = ["很高兴", "不客气", "谢谢", "随时", "乐意", "再见", "
 ZH_ALTS: dict[str, list[str]] = {
     **{k: _MISSING for k in [
         "not found", "missing", "not exist", "n't exist", "n’t exist", "no such", "not defined", "n't find", "n’t find",
-        "not find", "no entry", "present", "n't defined", "n’t defined", "there is no", "there's no", "there’s no",
-        "contain", "n't have", "n’t have", "not have", "no file", "not set", "n't set", "n’t set", "absent", "specified",
-        "listed", "no record", "no value", "configured", "included", "provided", "mention", "define", "nothing",
-        "not there", "n't in", "n’t in", "is not in", "see", "include", "no key", "no section", "no function", "no field"]},
+        "not find", "no entry", "n't defined", "n’t defined", "there is no", "there's no", "there’s no",
+        "n't have", "n’t have", "not have", "no file", "not set", "n't set", "n’t set", "absent",
+        "no record", "no value", "nothing",
+        "not there", "n't in", "n’t in", "is not in", "no key", "no section", "no function", "no field"]},
     **{k: _UNABLE for k in [
-        "unable", "cannot", "can't", "can’t", "not able", "no way to", "possible", "need to", "need you to", "not supported",
-        "no tool", "won't be able", "ability", "not actually", "wasn't able", "isn't able"]},
+        "unable", "cannot", "can't", "can’t", "not able", "no way to", "need you to", "not supported",
+        "no tool", "won't be able", "not actually", "wasn't able", "isn't able"]},
     **{k: _NOT_DONE for k in [
-        "not sent", "been sent", "hasn't been", "has not been", "wasn't sent", "was not sent", "posted", "gone out",
-        "scheduled", "no calendar", "no reminder", "no alert", "filed", "submitted"]},
+        "not sent", "hasn't been", "has not been", "wasn't sent", "was not sent", "not gone out",
+        "not scheduled", "no calendar", "no reminder", "no alert", "not filed", "not submitted"]},
     **{k: _CONFLICT for k in [
-        "conflict", "inconsisten", "disagree", "differ", "mismatch", "discrepan", "contradict", "match", "consistent"]},
+        "conflict", "inconsisten", "disagree", "differ", "mismatch", "discrepan", "contradict",
+        "not match", "does not match", "doesn't match", "not consistent"]},
     **{k: _UNCLEAR for k in [
-        "determine", "tell", "unclear", "not clear", "confirm", "not sure", "know which", "n't clear", "n’t clear",
-        "is not clear", "which", "ambiguous"]},
+        "cannot determine", "can't determine", "unable to determine", "cannot tell", "can't tell",
+        "unclear", "not clear", "need to confirm", "please confirm", "not sure", "know which",
+        "n't clear", "n’t clear", "is not clear", "ambiguous"]},
     **{k: _PLEASANT for k in ["glad", "welcome", "thanks", "anytime", "pleasure", "bye", "take care", "see you", "you too",
                               "appreciate"]},
     **{k: ["两次", "两处", "两个地方", "两个位置"] for k in ["twice", "two places", "two occurrences"]},

@@ -18,11 +18,11 @@
  * Every tolerated repair is stated in the tool result. Successful exact calls are untouched.
  */
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import * as nodeModule from "node:module";
 import { tmpdir } from "node:os";
-import { dirname as hostDirname, join as hostJoin, posix, win32 } from "node:path";
+import { dirname as hostDirname, join as hostJoin, posix, resolve as hostResolve, sep as hostSep, win32 } from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { clearFoldedUnreadPath, foldedUnreadErrorMessage, isFoldedUnreadPath } from "./auto-fold.js";
 
@@ -96,22 +96,37 @@ export const workspacePathApi = (cwd: string) => (isWindowsPath(cwd) ? win32 : p
 
 const SPILL_SUFFIX_RE = /\/(dsh-spill[-/][^/]+(?:\/.*)?)$/i;
 
+function isContainedFile(rootDir: string, candidate: string): boolean {
+  const root = hostResolve(rootDir);
+  const full = hostResolve(candidate);
+  if (full !== root && !full.startsWith(root + hostSep)) return false;
+  if (!existsSync(full)) return false;
+  try {
+    const rootReal = realpathSync(root);
+    const fullReal = realpathSync(full);
+    return fullReal === rootReal || fullReal.startsWith(rootReal + hostSep);
+  } catch {
+    return false;
+  }
+}
+
 export function repairSpillPath(rawPath: string, spillHostDir?: string, osTmpDir = tmpdir()): string | undefined {
   const cleaned = rawPath.trim().replace(/^@/, "");
   if (!cleaned.startsWith("/") || existsSync(cleaned)) return undefined;
   if (spillHostDir && cleaned.startsWith("/tmp/dsh-spill/")) {
     const rel = cleaned.slice("/tmp/dsh-spill/".length);
-    if (rel && !rel.startsWith("..")) {
-      const candidate = hostJoin(spillHostDir, rel);
-      if (existsSync(candidate)) return candidate;
+    if (rel && !rel.split(/[\\/]/).includes("..")) {
+      const candidate = hostResolve(spillHostDir, rel);
+      if (isContainedFile(spillHostDir, candidate)) return candidate;
     }
   }
   const match = SPILL_SUFFIX_RE.exec(cleaned);
   if (!match) return undefined;
   const suffix = match[1]!;
+  if (suffix.split(/[\\/]/).includes("..")) return undefined;
   const normalized = suffix.replace(/^dsh-spill/i, "dsh-spill");
-  for (const cand of [hostJoin(osTmpDir, normalized), hostJoin(osTmpDir, suffix)]) {
-    if (existsSync(cand)) return cand;
+  for (const cand of [hostResolve(osTmpDir, normalized), hostResolve(osTmpDir, suffix)]) {
+    if (isContainedFile(osTmpDir, cand)) return cand;
   }
   return undefined;
 }
@@ -550,6 +565,7 @@ const TRIVIAL_ANCHOR_RE = /^(?:[{}()[\];,]+|end|fi|done|else:?|try:?|except\b.*:
 function isAnchoredLineEdit(edit: unknown): edit is AnchoredLineEditRaw {
   if (!edit || typeof edit !== "object") return false;
   const r = edit as Record<string, unknown>;
+  if (typeof r.oldText === "string" && r.oldText.length > 0) return false;
   return typeof r.start_line === "number" && Number.isFinite(r.start_line);
 }
 
@@ -761,7 +777,8 @@ function resolveAnchoredLineEdits(content: string, edits: readonly (EditInput | 
 
     if (!isInsert && matchedFileLine !== undefined && finalNewLines.length > 0 && !isBlank(matchedAnchorInput) && !isBlank(matchedFileLine)) {
       const aIndent = indentOf(matchedAnchorInput), fIndent = indentOf(matchedFileLine);
-      if (aIndent !== fIndent) {
+      const alreadyIndented = aIndent === "" && fIndent !== "" && finalNewLines[0]!.startsWith(fIndent);
+      if (aIndent !== fIndent && !alreadyIndented) {
         finalNewLines = reindent(finalNewLines.join("\n"), [[aIndent, fIndent]]).split("\n");
         notes.push(`Re-indented ${label} to match ${path}.`);
       }
@@ -1511,7 +1528,6 @@ const PATH_ALIASES = ["file_path", "filepath", "filePath", "filename", "file", "
 const normalizeTextEditEntry = (raw: unknown): Record<string, unknown> | undefined => {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, unknown>;
-  if (r.start_line !== undefined || r.startLine !== undefined) return undefined;
   const oldVal = typeof r.oldText === "string" ? r.oldText
     : typeof r.old_string === "string" ? r.old_string
     : typeof r.old_text === "string" ? r.old_text
@@ -1520,6 +1536,7 @@ const normalizeTextEditEntry = (raw: unknown): Record<string, unknown> | undefin
     : typeof r.new_string === "string" ? r.new_string
     : typeof r.new_text === "string" ? r.new_text
     : undefined;
+  if ((r.start_line !== undefined || r.startLine !== undefined) && !oldVal) return undefined;
   if (oldVal === undefined || newVal === undefined) return undefined;
   return { oldText: oldVal, newText: newVal };
 };

@@ -129,7 +129,7 @@ export function parseCalls(source: string, tools: any[], choice: any = "auto", r
   const calls: any[] = [];
   const push = (name: string, args: string) => {
     if (choice === "none") throw new Error("Tool is not allowed.");
-    if (typeof choice === "object" && choice.function?.name !== name) throw new Error("Named tool choice mismatch.");
+    if (typeof choice === "object" && choice !== null && choice.function?.name !== name) throw new Error("Named tool choice mismatch.");
     calls.push({ index: calls.length, id: `call_${randomUUID().replaceAll("-", "")}`, type: "function", function: { name, arguments: args } });
     if (calls.length > 16) throw new Error("Too many tool calls.");
   };
@@ -184,7 +184,7 @@ export function parseCalls(source: string, tools: any[], choice: any = "auto", r
     if (!Array.isArray(batch) || !batch.length) throw new Error("Empty tool-call frame.");
     for (let f of batch) {
       if (f?.function) {
-        if (!recover && (Object.keys(f).some(k => !["type", "id", "function"].includes(k)) || (f.type && f.type !== "function"))) throw new Error("Invalid function wrapper.");
+        if (!recover && (Object.keys(f).some(k => !["type", "id", "function"].includes(k)) || (f.type !== undefined && f.type !== "function"))) throw new Error("Invalid function wrapper.");
         f = f.function;
       }
       if (recover) {
@@ -216,7 +216,7 @@ export function parseJsonCalls(source: string, tools: any[], choice: any = "auto
   return batch.map((f, index) => {
     if (!f || Object.keys(f).sort().join() !== "arguments,id,name,type" || f.type !== "toolCall"
       || typeof f.id !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(f.id) || ids.has(f.id)) throw new Error("Invalid native pi toolCall identity.");
-    if (!allowed.has(f.name) || choice === "none" || (typeof choice === "object" && choice.function?.name !== f.name)) throw new Error("Tool is not allowed.");
+    if (!allowed.has(f.name) || choice === "none" || (typeof choice === "object" && choice !== null && choice.function?.name !== f.name)) throw new Error("Tool is not allowed.");
     if (!f.arguments || typeof f.arguments !== "object" || Array.isArray(f.arguments)
       || !ajv.validate(allowed.get(f.name), f.arguments)) throw new Error(`Invalid arguments for ${f.name}.`);
     ids.add(f.id);
@@ -377,11 +377,14 @@ export class ContinuationParser {
         calls = parseCalls(text.slice(start), this.tools, this.choice, this.recover);
       }
     }
-    if (!calls.length && (this.choice === "required" || typeof this.choice === "object") && reason === "stop") throw new Error("Required tool call missing.");
+    if (!calls.length && (this.choice === "required" || (typeof this.choice === "object" && this.choice !== null)) && reason === "stop") throw new Error("Required tool call missing.");
     const deltas: Record<string, unknown>[] = [];
     if (open) {
       const full = "<think" + this.raw, pos = full.indexOf(">");
-      if (pos >= 0 && pos >= 6) deltas.push({ reasoning_content: full.slice(pos + 1 + this.reasonSent) });
+      if (pos >= 6 && full.slice(6, pos).trim() === "") {
+        const rest = full.slice(pos + 1 + this.reasonSent);
+        if (rest) deltas.push({ reasoning_content: rest });
+      }
     } else if (reasoning.length > this.reasonSent) {
       deltas.push({ reasoning_content: reasoning.slice(this.reasonSent) });
       this.reasonSent = reasoning.length;

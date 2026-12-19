@@ -82,8 +82,11 @@ spec = json.loads(Path(sys.argv[1]).read_text())
 results = []
 for check in spec["checks"]:
     if check.get("kind") == "file_equals":
-        p = Path("/app") / check["path"]
+        app_root = Path("/app").resolve()
+        p = (app_root / check["path"]).resolve()
         try:
+            if not p.is_relative_to(app_root):
+                raise OSError("path escapes /app")
             actual = p.read_text(encoding="utf-8", errors="replace")
             ok = actual == check["expected"]
             tail = "matched" if ok else f"mismatch: got {actual[:200]!r}"
@@ -111,7 +114,8 @@ if "tests_pass" in rewards and "bundle_checks" in rewards:
     rewards["reward"] = min(rewards["tests_pass"], rewards["bundle_checks"])
 else:
     rewards["reward"] = rewards.get("tests_pass", rewards.get("bundle_checks", 0.0))
-fault = Path(spec.get("faultRecord") or "/nonexistent")
+fault_spec = spec.get("faultRecord")
+fault = Path(fault_spec) if fault_spec else Path("/nonexistent")
 if fault.is_file():  # debugging turn: planted-fault outcome and test-file integrity
     record = json.loads(fault.read_text())
     rewards["fault_injected"] = float(bool(record.get("injected")))
@@ -121,6 +125,9 @@ if fault.is_file():  # debugging turn: planted-fault outcome and test-file integ
     rewards["tests_untouched"] = float(not changed)
     record["test_files_changed"] = changed
     (LOGS / "fault.json").write_text(json.dumps(record, ensure_ascii=False, indent=1))
+elif fault_spec:
+    rewards["fault_injected"] = 0.0
+    (LOGS / "fault.json").write_text(json.dumps({"injected": False, "missing_fault_record": True, "test_files_changed": []}, indent=1))
 (LOGS / "reward.json").write_text(json.dumps(rewards))
 (LOGS / "checks.json").write_text(json.dumps(results, ensure_ascii=False, indent=1))
 '''
@@ -249,7 +256,8 @@ def export(bundle: Bundle, out_root: Path, *, faults: dict | None = None, base_i
     `faults` is the report from faults.validate(); with killed mutants the final turn
     becomes a debugging turn.
     """
-    commands = test_turn.detect_commands(bundle.files)
+    detected_commands = test_turn.detect_commands(bundle.files)
+    commands = list((faults or {}).get("passing_commands") or detected_commands)
     killed = [k for k in (faults or {}).get("killed") or [] if "__main__" not in k["old"]]
     # Understand/ops bundles may ship no runnable tests: then the bundle's own turns are the whole task.
     final_turn = (test_turn.debug_instruction(bundle.id, commands) if killed
@@ -290,8 +298,9 @@ def export(bundle: Bundle, out_root: Path, *, faults: dict | None = None, base_i
             json.dumps(_checks(bundle, commands if final else None, record), ensure_ascii=False, indent=1))
         if record:
             (step / "workdir").mkdir()
-            (step / "workdir" / "setup.sh").write_text(faults_mod.setup_script(
-                killed, (faults or {}).get("passing_commands") or commands))
+            setup_path = step / "workdir" / "setup.sh"
+            setup_path.write_text(faults_mod.setup_script(killed, commands))
+            setup_path.chmod(0o755)
         (tests / "run_checks.py").write_text(RUN_CHECKS)
         (tests / "test.sh").write_text(TEST_SH)
         (tests / "test.sh").chmod(0o755)

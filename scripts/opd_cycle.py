@@ -254,6 +254,8 @@ def collect(c, profile, workers, requests, timeout):
     records = keyed(
         v for fn in ("accepted.jsonl", "failed.jsonl") if (out / fn).exists() for v in rows(out / fn)
     )
+    if (out / "failed_traces.jsonl").exists():
+        keyed(rows(out / "failed_traces.jsonl"))
     require(
         records.keys() == keyed(rows(c / "queue.jsonl")).keys(), "incomplete collection, resume collect"
     )
@@ -296,7 +298,7 @@ def label(c):
                 verdict = check(patch, task["tests"])
             except subprocess.TimeoutExpired:
                 verdict = "timeout"
-        if verdict in ("error", "timeout"):
+        if verdict == "timeout":
             stats["inconclusive"] += 1
             continue
         sampled = verdict == "pass"
@@ -330,6 +332,7 @@ def label(c):
 def split(vocab, prefix, action):
     # If an RWKV token covers both sides, mask that token in its entirety.
     text = prefix + action
+    require("<EOD>" not in text, "embedded EOD")
     full = vocab.encode(text)
     cut = len(prefix)
     ids = vocab.encode(prefix)
@@ -346,7 +349,8 @@ def split(vocab, prefix, action):
                     continue
         ids = vocab.encode(text[:cut])
     require(cut < len(text) and ids + vocab.encode(text[cut:]) == full, "token boundary mismatch")
-    # The Lightning loader writes label 0 onto the first *following* masked token.
+    # The Lightning loader writes label 0 onto the first *following* masked token
+    # and maps an isolated "<EOD>" segment to single token id 0.
     suffix = "<EOD>"
     require(full + vocab.encode(suffix) == vocab.encode(text + suffix), "EOS boundary mismatch")
     parts = [
@@ -354,7 +358,7 @@ def split(vocab, prefix, action):
         {"text": text[cut:], "train": True, "end_target": 0},
         {"text": suffix, "train": False},
     ]
-    return parts, len(full) + len(vocab.encode(suffix)), len(full) - len(ids) + 1
+    return parts, len(full) + 1, len(full) - len(ids) + 1
 
 
 def valid_edit(a, only_core=False):
@@ -713,7 +717,7 @@ def fit(c, base, engine, align, gpu, context, batch, lr, seed, expected):
         with log.open("w") as fp:
             subprocess.run(
                 list(map(str, args)),
-                env={**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu)},
+                env={**os.environ, "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": str(gpu)},
                 stdout=fp,
                 stderr=subprocess.STDOUT,
                 check=True,
@@ -899,6 +903,8 @@ def evaluate(c, harbor, settings, run):
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", k) and (root / k / "task.toml").is_file(), k)
         check_harbor_layout(root / k)
         link = stage / k
+        if link.is_symlink() and not link.exists():
+            link.unlink()
         if not link.exists():
             link.symlink_to((root / k).resolve(), target_is_directory=True)
         require(link.resolve() == (root / k).resolve(), "stale staged task " + k)
@@ -1012,11 +1018,12 @@ def drift(c):
         elif a[0] < 0:
             ce += 1
     require(ce + len(records) > 0, "empty loss")
+    q = max(1, len(records) // 4) if records else 0
     data = dict(
         ce=ce,
-        all=clip_report(records),
-        first=clip_report(records[: len(records) // 4]),
-        last=clip_report(records[-(len(records) // 4) :]),
+        all=clip_report(records) if records else None,
+        first=clip_report(records[:q]) if records else None,
+        last=clip_report(records[-q:]) if records else None,
         interpretation="Offline teacher forcing against a frozen snapshot. Not rollout ratios or a PPO gain.",
     )
     put(c / "drift.json", data, replace=True)

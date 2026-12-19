@@ -143,7 +143,9 @@ def tok_len(text: str) -> int:
 def seg_fingerprint(segs: list[dict]) -> bytes:
     h = hashlib.blake2b(digest_size=12)
     h.update(str(len(segs)).encode())
-    for s in segs[:3]:
+    if segs:
+        h.update(segs[0].get("text", "").encode("utf-8", errors="ignore"))
+    for s in segs[1:3]:
         h.update(s.get("text", "")[:512].encode("utf-8", errors="ignore"))
     if len(segs) > 3:
         h.update(segs[-2].get("text", "")[:512].encode("utf-8", errors="ignore"))
@@ -163,9 +165,11 @@ def verify_and_compact_segs(segs: list[dict], max_ctx: int = 20470) -> tuple[int
     sup_toks = 0
     eos_pending = False
     clean_segs = []
-    for seg in segs:
+    for idx, seg in enumerate(segs):
         txt = seg.get("text", "")
         if "\x00" in txt or SECRET_RE.search(txt):
+            return None
+        if idx < len(segs) - 1 and "<EOD>" in txt:
             return None
         try:
             raw_txt = txt.encode("utf-8")
@@ -250,6 +254,11 @@ def pack_turns_9k6(preamble: str, pairs: list[tuple[str, str]], id_prefix: str) 
             ctx_start < idx
             and all(pairs[k][1].endswith(assistant_tail) for k in range(ctx_start, idx))
         )
+        fallback_pre = preamble
+        if idx > 0 and preamble.endswith(assistant_tail):
+            noted = preamble[: -len(assistant_tail)] + f"\n\n[Prior {idx} tool steps completed.]" + assistant_tail
+            if tok_len(noted) <= 12500:
+                fallback_pre = noted
         if can_carry_ctx:
             note = ""
             if ctx_start > 0:
@@ -266,10 +275,11 @@ def pack_turns_9k6(preamble: str, pairs: list[tuple[str, str]], id_prefix: str) 
                 segs.append({"text": cur_text, "train": False})
                 cur_tok = c_tok
             else:
-                segs.append({"text": preamble, "train": False})
-                cur_tok = pre_tok
+                segs.append({"text": fallback_pre, "train": False})
+                cur_tok = tok_len(fallback_pre)
         else:
-            segs.append({"text": preamble, "train": False})
+            segs.append({"text": fallback_pre, "train": False})
+            cur_tok = tok_len(fallback_pre)
 
         added = 0
         while idx < n:
@@ -287,7 +297,13 @@ def pack_turns_9k6(preamble: str, pairs: list[tuple[str, str]], id_prefix: str) 
             cur_tok += a_tok
             added += 1
             idx += 1
-            if u_txt and idx < n and cur_tok + u_tok <= 18500 and cur_tok <= 11500:
+            if (
+                u_txt
+                and idx < n
+                and cur_tok + u_tok + pair_toks[idx][0] + 2 <= 19200
+                and cur_tok + u_tok <= 18500
+                and cur_tok <= 11500
+            ):
                 segs.append({"text": u_txt, "train": False})
                 cur_tok += u_tok
             else:
@@ -336,10 +352,12 @@ def convert_swe_rebench_batch(rows_and_tools: tuple[list[dict], str]) -> list[tu
             content = (m.get("content") or "").strip()
             call_lines = []
             thought_parts = []
+            folded_think_ids: set[str] = set()
+            folded_think_ordinals: set[int] = set()
             if tcalls:
                 if content:
                     thought_parts.append(clean_think(content))
-                for tc in tcalls:
+                for tc_ord, tc in enumerate(tcalls):
                     fn_obj = tc.get("function") or {}
                     fn_name = fn_obj.get("name") or ""
                     raw_args = fn_obj.get("arguments")
@@ -353,6 +371,10 @@ def convert_swe_rebench_batch(rows_and_tools: tuple[list[dict], str]) -> list[tu
                         break
                     if fn_name == "think" and isinstance(args_obj, dict) and "thought" in args_obj and len(tcalls) > 1:
                         thought_parts.append(clean_think(str(args_obj["thought"])))
+                        tc_id = tc.get("id")
+                        if isinstance(tc_id, str) and tc_id:
+                            folded_think_ids.add(tc_id)
+                        folded_think_ordinals.add(tc_ord)
                         continue
                     call_lines.append(
                         "<tool_call>"
@@ -368,6 +390,8 @@ def convert_swe_rebench_batch(rows_and_tools: tuple[list[dict], str]) -> list[tu
                         + "</tool_call>"
                     )
                     thought_parts = []
+                    folded_think_ids.clear()
+                    folded_think_ordinals.clear()
                 think_str = nl2.join(p for p in thought_parts if p)
                 a_body = f">{think_str}</think>\n" + nl1.join(call_lines) + nl2
             else:
@@ -377,16 +401,26 @@ def convert_swe_rebench_batch(rows_and_tools: tuple[list[dict], str]) -> list[tu
                 cleaned_c = clean_think(content)
                 a_body = f"></think>\n{cleaned_c}\n\n"
 
-            obs_chunks = []
+            obs_blocks = []
+            tool_resp_ord = 0
             while i < len(msgs) and msgs[i].get("role") in ("tool", "user"):
                 tm = msgs[i]
                 i += 1
-                tc_out = truncate_obs((tm.get("content") or "").strip())
                 if tm.get("role") == "tool":
-                    obs_chunks.append(f"<tool_response>\n{tc_out}\n</tool_response>")
+                    cur_ord = tool_resp_ord
+                    tool_resp_ord += 1
+                    tm_call_id = tm.get("tool_call_id")
+                    if (isinstance(tm_call_id, str) and tm_call_id in folded_think_ids) or (
+                        not tm_call_id and cur_ord in folded_think_ordinals
+                    ):
+                        continue
+                    tc_out = re.sub(r"\n{2,}", "\n", truncate_obs((tm.get("content") or "").strip()))
+                    obs_blocks.append(f"User: <tool_response>\n{tc_out}\n</tool_response>")
                 else:
-                    obs_chunks.append(tc_out)
-            u_body = ("User: " + nl1.join(obs_chunks) + "\n\nAssistant: <think") if obs_chunks else ""
+                    u_out = re.sub(r"\n{2,}", "\n", truncate_obs((tm.get("content") or "").strip()))
+                    if u_out:
+                        obs_blocks.append(f"User: {u_out}")
+            u_body = (nl2.join(obs_blocks) + "\n\nAssistant: <think") if obs_blocks else ""
             pairs.append((a_body, u_body))
         if bad or len(pairs) < 2:
             continue
@@ -505,9 +539,19 @@ def convert_terminalbench_clean() -> list[tuple[str, bytes, int, int, bytes]]:
                         if not msg:
                             continue
                         a_body = f"></think>\n{msg}\n\n"
-                    obs = truncate_obs((s.get("obs") or "").strip())
+                    obs_blocks = []
+                    obs = re.sub(r"\n{2,}", "\n", truncate_obs((s.get("obs") or "").strip()))
+                    while pos < len(steps) and steps[pos].get("src") != "agent":
+                        extra = steps[pos]
+                        pos += 1
+                        if extra.get("src") == "user":
+                            utxt = re.sub(r"\n{2,}", "\n", truncate_obs((extra.get("msg") or "").strip()))
+                            if utxt and utxt != "Warmup":
+                                obs_blocks.append(f"User: {utxt}")
                     has_more_agent = any(st.get("src") == "agent" for st in steps[pos:])
-                    u_body = f"User: <tool_response>\n{obs}\n</tool_response>\n\nAssistant: <think" if (obs or (tcs and has_more_agent)) else ""
+                    if obs or (tcs and has_more_agent):
+                        obs_blocks.insert(0, f"User: <tool_response>\n{obs}\n</tool_response>")
+                    u_body = (nl2.join(obs_blocks) + "\n\nAssistant: <think") if obs_blocks else ""
                     pairs.append((a_body, u_body))
                 if len(pairs) >= 2:
                     trial_full = str(r.get("trial_id") or "")

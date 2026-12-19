@@ -13,9 +13,9 @@ from pipeline.datakit import read_json, require_data_root, sha256_file, write_js
 DOMAINS = (
     "linux-shell", "git", "python", "node-typescript", "sqlite-sql",
     "data-processing", "config-deploy", "compiled-languages",
-    "data-management", "agent-orchestration",
+    "data-management", "agent-orchestration", "security-audit-orchestration",
 )
-FOCUS = {"data-management", "agent-orchestration"}
+FOCUS = {"data-management", "agent-orchestration", "security-audit-orchestration"}
 REVIEW_CHECKS = (
     "prompt_fixture_consistent", "acceptance_independent", "correct_alternatives_accepted",
     "wrong_behaviors_rejected", "difficulty_appropriate", "mechanism_distinct",
@@ -36,8 +36,12 @@ def digest(raw):
 
 
 def safe_relative(name):
+    if not isinstance(name, str) or not name or name in (".", "..") or "\x00" in name or ":" in name or "\\" in name:
+        return False
+    if name.startswith("/") or name.endswith("/"):
+        return False
     path = Path(name)
-    return bool(name) and bool(path.parts) and not path.is_absolute() and ".." not in path.parts and "\\" not in name
+    return bool(path.parts) and not path.is_absolute() and ".." not in path.parts and "." not in path.parts
 
 
 def metadata(bundle):

@@ -635,9 +635,10 @@ export function computeFoldedUnreadPaths(
     const fp = pathOfArgs(e.call.args, cwd);
     if (!fp) continue;
     const isMasked = e.text.startsWith(FOLDED_OUTPUT_MARKER)
-      || e.text.startsWith("[Earlier read of ")
-      || e.text.startsWith("[Read ")
-      || e.text.includes("[superseded code window folded]");
+      || /^\[Earlier read of [^\]]+ folded\b/.test(e.text)
+      || /^\[Read [^\]]+ folded:/.test(e.text)
+      || e.text.includes("[superseded code window folded]")
+      || e.text.includes("\n...(prior-turn output folded)...\n");
     if (!isMasked) {
       if (e.call.id) survivedCallIds.add(e.call.id);
       if (READ_TOOLS.has(e.call.name) || (WRITE_TOOLS.has(e.call.name) && POST_EDIT_WINDOW_RE.test(e.text))) {
@@ -686,12 +687,7 @@ export function clearFoldedUnreadPath(keys: readonly (string | undefined)[], raw
     const cleanKey = key.replaceAll("\\", "/").replace(/\/+$/, "");
     const set = foldedUnreadByKey.get(cleanKey);
     if (!set) continue;
-    for (const entry of [...set]) {
-      if (entry === norm || entry.endsWith(`/${norm}`) || norm.endsWith(`/${entry}`)) {
-        set.delete(entry);
-      }
-    }
-    if (set.size === 0) foldedUnreadByKey.delete(cleanKey);
+    if (set.delete(norm) && set.size === 0) foldedUnreadByKey.delete(cleanKey);
   }
 }
 
@@ -702,12 +698,7 @@ export function isFoldedUnreadPath(keys: readonly (string | undefined)[], rawPat
     if (!key) continue;
     const cleanKey = key.replaceAll("\\", "/").replace(/\/+$/, "");
     const set = foldedUnreadByKey.get(cleanKey);
-    if (!set || set.size === 0) continue;
-    for (const entry of set) {
-      if (entry === norm || entry.endsWith(`/${norm}`) || norm.endsWith(`/${entry}`)) {
-        return true;
-      }
-    }
+    if (set && set.has(norm)) return true;
   }
   return false;
 }

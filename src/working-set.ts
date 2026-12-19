@@ -435,9 +435,10 @@ function smartSlimToolMessage(
 ): OpenAIMessage {
   if (msg.role !== "tool" || maxResultTokens <= 0) return msg;
   const raw = messageText(msg.content);
-  if (!raw || isNumberedFileOutput(raw) || count(raw) <= maxResultTokens) return msg;
-  const maxChars = Math.max(1400, Math.floor(maxResultTokens * 3.0));
-  if (raw.length <= maxChars) return msg;
+  if (!raw || isNumberedFileOutput(raw)) return msg;
+  const rawTok = count(raw);
+  if (rawTok <= maxResultTokens) return msg;
+  const maxChars = Math.max(600, Math.min(Math.floor(maxResultTokens * 3.0), Math.floor(raw.length * (maxResultTokens / rawTok) * 0.9)));
 
   const lines = raw.split(/\r?\n/);
   const store = new PagedDocumentStore();
