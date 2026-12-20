@@ -47,6 +47,8 @@
 !/pipeline/answer-evidence.mjs
 !/pipeline/compile-lightning-dataset.mjs
 !/pipeline/datakit.py
+!/pipeline/run_pro8_g1n_2p9b_6b_wsd.sh
+!/pipeline/train_rwkv7_full_wsd.py
 !/pipeline/trajectory-packing.mjs
 !/scripts/activate-pi.sh
 !/scripts/autochain-gcp-6p5b.py
