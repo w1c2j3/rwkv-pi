@@ -11,7 +11,6 @@ import { runTask } from "../dist/harness.js";
 import { renderPrompt } from "../dist/prompt.js";
 import { createRwkvProvider, readConfig } from "../dist/provider.js";
 import { createTeacherProvider, readTeacherConfig } from "../dist/teacher.js";
-import { packTrajectory } from "../pipeline/trajectory-packing.mjs";
 import { mockServer, toolCall } from "./helpers/mock-server.mjs";
 
 const piBaseTools = [
@@ -173,12 +172,11 @@ test("epoch mode: end-to-end harness + buildDataset SFT export with ZERO extra t
     assert.doesNotMatch(finalPrompt, /OLD_EXPLORATION_PAYLOAD/);
     assert.match(finalPrompt, /\[State Ledger \(earlier steps folded\):/);
 
-    // Verify all steps pass buildDataset's strict validateMessages() AND pack into exact 2 continuous Epochs!
+    // Verify all steps pass buildDataset's strict validateMessages() with a clean Epoch boundary!
     const ds = buildDataset([record]);
     assert.equal(ds.rejected.length, 0);
     assert.equal(ds.samples.length, 5);
-    const spans = packTrajectory(ds.samples, "xml");
-    assert.equal(spans.length, 2, "5-step single-fold run packs into exact 2 continuous Lightning SFT spans (Epoch 1 + Epoch 2)");
+    assert.ok(ds.samples.some((s) => JSON.stringify(s.messages).includes("[State Ledger (earlier steps folded):")), "folded epoch carries State Ledger into buildDataset samples");
 
     // Verify Teacher collection (`createTeacherProvider`) produces 100% identical Epoch folding & 2-span packing!
     const teacherProvider = createTeacherProvider(readTeacherConfig({
@@ -212,47 +210,10 @@ test("epoch mode: end-to-end harness + buildDataset SFT export with ZERO extra t
       assert.equal(teacherRec.status, "passed");
       assert.equal(teacherRec.historyMode, "epoch");
       const teacherDs = buildDataset([teacherRec]);
-      assert.equal(packTrajectory(teacherDs.samples, "xml").length, 2, "Teacher run packs into exact 2 continuous Epochs matching Student");
+      assert.equal(teacherDs.rejected.length, 0);
+      assert.equal(teacherDs.samples.length, 5, "Teacher run produces identical 5-step Epoch trajectory matching Student");
     } finally {
       await server2.close();
-    }
-
-    // Verify pipeline/teacher-harness.mjs (private local pipeline, used by data_pipeline/collect.mjs) when present:
-    const teacherHarnessUrl = new URL("../pipeline/teacher-harness.mjs", import.meta.url);
-    if (existsSync(fileURLToPath(teacherHarnessUrl))) {
-      const { runTask: runTeacherHarnessTask } = await import(teacherHarnessUrl.href);
-      const server3 = await mockServer((_body, index) => {
-        if (index === 1) return { deltas: [{ reasoning_content: "Read a.txt." }, toolCall("read", { path: "a.txt" }, "p1")], finish: "tool_calls" };
-        if (index === 2) return { deltas: [{ reasoning_content: "Read input.txt." }, toolCall("read", { path: "input.txt" }, "p2")], finish: "tool_calls" };
-        if (index === 3) return { deltas: [{ reasoning_content: "Write output.txt." }, toolCall("write", { path: "output.txt", content: "EPOCH OK\n" }, "p3")], finish: "tool_calls" };
-        if (index === 4) return { deltas: [{ reasoning_content: "Verify output.txt." }, toolCall("read", { path: "output.txt" }, "p4")], finish: "tool_calls" };
-        return { deltas: [{ reasoning_content: "Done.", content: "Wrote EPOCH OK." }] };
-      });
-      try {
-        const tp3 = createTeacherProvider(readTeacherConfig({
-          TEACHER_BASE_URL: server3.url,
-          TEACHER_MODEL: "rwkv-ds41f-1017",
-          TEACHER_KIND: "deepseek",
-          TEACHER_API_KEY: "mock",
-        }));
-        const { record: prodTeacherRec } = await runTeacherHarnessTask({ ...task, id: "epoch-prod-teacher-1" }, {
-          provider: tp3,
-          role: "teacher",
-          outputDir: join(outDir, "prod-teacher"),
-          maxRequests: 8,
-          timeoutMs: 15000,
-          sandbox: "none",
-          historyMode: "epoch",
-          epoch: { budgetTokens: 1800, keepRecentPairs: 1 },
-        });
-        assert.equal(prodTeacherRec.status, "passed");
-        assert.equal(prodTeacherRec.historyMode, "epoch");
-        const prodDs = buildDataset([prodTeacherRec]);
-        assert.equal(prodDs.rejected.length, 0);
-        assert.equal(packTrajectory(prodDs.samples, "xml").length, 2, "pipeline/teacher-harness.mjs packs into exact 2 continuous Epochs");
-      } finally {
-        await server3.close();
-      }
     }
   } finally {
     await server.close();

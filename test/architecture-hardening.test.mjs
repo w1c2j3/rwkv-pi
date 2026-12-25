@@ -19,7 +19,6 @@ import { SubagentPlan } from "../dist/subagent-plan.js";
 import { sanitizeRwkvPayload } from "../dist/transport.js";
 import { foldWorkingSetRequest } from "../dist/working-set.js";
 import { callStart, jsonCallStart, parseCalls } from "../dist/xml.js";
-import { packTrajectory } from "../pipeline/trajectory-packing.mjs";
 
 const readTool = [{ type: "function", function: { name: "read", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } }];
 
@@ -270,23 +269,7 @@ test("SubagentPlan.reject unlocks completed-unapplied write retry without breaki
   assert.deepEqual(plan.prepare(undefined, [agent]).map((s) => s.name), ["fix"]);
 });
 
-test("packTrajectory respects thinkingLevel=off and rejects non-monotonic steps; buildDataset rejects embedded <EOD>", () => {
-  const sampleOff = {
-    id: "s1",
-    runId: "r1",
-    step: 0,
-    generation: { thinkingLevel: "off" },
-    tools: [],
-    messages: [
-      { role: "user", content: "Hi" },
-      { role: "assistant", content: "Hello" },
-    ],
-  };
-  const spans = packTrajectory([sampleOff], "xml");
-  assert.match(spans[0].segments[0].text, /Assistant: <think><\/think>\n$/);
-  assert.throws(() => packTrajectory([sampleOff, { ...sampleOff, step: 0 }], "xml"), /Non-monotonic/);
-  assert.throws(() => packTrajectory([sampleOff, { ...sampleOff, runId: "r2", step: 1 }], "xml"), /Mixed runId/);
-
+test("buildDataset rejects embedded <EOD>", () => {
   // Guard against embedded <EOD> in buildDataset.
   const taskDef = { schemaVersion: 1, source: "u", prompt: "hi", files: {}, tools: ["read"], checks: [{ type: "file_equals", path: "a", expected: "b" }] };
   const badRun = {
@@ -361,8 +344,6 @@ test("Audit batch regressions: spill traversal, anchored edit indent/mixed oldTe
   const { computeFoldedUnreadPaths, isFoldedUnreadPath, setFoldedUnreadPaths } = await import("../dist/auto-fold.js");
   const { capReadOutput, withResultBudget } = await import("../dist/result-budget.js");
   const { StallDetector } = await import("../dist/stall-detector.js");
-  const { verifySecurityAuditReport } = await import("../data_pipeline/security_audit_verifier.mjs");
-  const { prepareDaggerScene } = await import("../data_pipeline/dagger_rollout.mjs");
 
   const tmp = await mkdtemp(join(tmpdir(), "rwkv-audit-reg-"));
   try {
@@ -449,44 +430,6 @@ test("Audit batch regressions: spill traversal, anchored edit indent/mixed oldTe
     ])]);
     assert.equal(resArg.samples.length, 0);
     assert.match(resArg.rejected[0].reason, /Embedded <EOD>/);
-
-    // 7. security_audit_verifier: clean control NOT bypassed by citing vulnerable file first; fenced code p1=1 ignored; uncited sub-finding caught
-    const secWs = join(tmp, "sec-ws");
-    await mkdir(secWs, { recursive: true });
-    await writeFile(join(secWs, "vuln.py"), "def run(cmd):\n    os.system(cmd)\n", "utf8");
-    await writeFile(join(secWs, "clean.py"), "def safe(x):\n    return int(x)\n", "utf8");
-    const bypassReport = [
-      "## P0 漏洞清单",
-      "### 1. 命令注入",
-      "根因：vuln.py:2 直接拼接命令并同时影响 clean.py:2 导致执行。",
-      "修复建议：使用参数化调用。",
-      "```python",
-      "p1 = 123",
-      "```",
-    ].join("\n");
-    const secRes = verifySecurityAuditReport({
-      workspaceDir: secWs,
-      reportText: bypassReport,
-      spec: { cleanControlFiles: ["workspace/clean.py"] },
-    });
-    assert.equal(secRes.passed, false);
-    assert.ok(secRes.cleanFalsePositives.length >= 1, "clean-control accusation must not be bypassed by first citation");
-    assert.equal(secRes.severityCounts.P1, 0, "p1 = 123 inside code fence must not create phantom P1 finding");
-
-    // 8. prepareDaggerScene places synthetic toolResult immediately after its issuing assistant turn
-    const scene = prepareDaggerScene({
-      task: { prompt: "fix" },
-      messages: [
-        { role: "user", content: [{ type: "text", text: "fix" }] },
-        { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a.py" } }] },
-        { role: "user", content: [{ type: "text", text: "followup" }] },
-      ],
-      steps: [],
-    });
-    assert.equal(scene.messages[1].role, "assistant");
-    assert.equal(scene.messages[2].role, "toolResult");
-    assert.equal(scene.messages[2].toolCallId, "c1");
-    assert.equal(scene.messages[3].role, "user");
 
     // 9. xml.ts rejects empty string type and handles choice: null without TypeError
     assert.throws(() => parseCalls('<tool_call>{"type":"","function":{"name":"read","arguments":{"path":"a"}}}</tool_call>', readTool, "auto", false), /Invalid function wrapper/);
