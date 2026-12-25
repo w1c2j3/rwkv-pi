@@ -319,6 +319,34 @@ function summarizeResult(result: unknown): string {
   return "";
 }
 
+export function resolveInspectorActor(
+  model?: { id?: string; provider?: string },
+  toolName?: string,
+): string {
+  if (toolName === "rwkv_batch_generate") return "RWKV·批量";
+  const provider = model?.provider?.trim();
+  if (!provider || provider === "rwkv") return "RWKV";
+  const id = model?.id?.trim() ?? "";
+  if (/qwen4/i.test(id)) return "主控·Qwen4";
+  if (/qwen/i.test(id)) return "主控·Qwen";
+  if (/deepseek/i.test(id) || /deepseek/i.test(provider)) return "主控·DeepSeek";
+  if (/claude/i.test(id)) return "主控·Claude";
+  if (/gpt/i.test(id)) return "主控·GPT";
+  if (/gemini/i.test(id)) return "主控·Gemini";
+  if (id) {
+    const shortId = id.length > 16 ? `${id.slice(0, 15)}…` : id;
+    return `主控·${shortId}`;
+  }
+  return "主控";
+}
+
+function normalizeActorLabel(actor: string): string {
+  if (!actor || actor === "rwkv") return "RWKV";
+  if (actor === "rwkv-teacher" || actor === "teacher") return "主控";
+  if (actor === "rwkv-deepseek" || actor === "deepseek-main") return "主控·DeepSeek";
+  return actor;
+}
+
 export class RwkvInspectorStore {
   readonly config: RwkvConfig;
   readonly hostCwd: string;
@@ -330,6 +358,7 @@ export class RwkvInspectorStore {
   private listeners = new Set<() => void>();
 
   activeModelLabel: string;
+  activeProvider = "rwkv";
   agentRunning = false;
   turnCount = 0;
   responseCount = 0;
@@ -349,7 +378,7 @@ export class RwkvInspectorStore {
   private toolSeq = 0;
   private diffSeq = 0;
   private toolById = new Map<string, InspectorToolEntry>();
-  private preEditSnapshots = new Map<string, { path: string; hostPath: string; snapshot: FileSnapshot }>();
+  private preEditSnapshots = new Map<string, Array<{ path: string; hostPath: string; snapshot: FileSnapshot }>>();
   private subagentDiffCache = new Map<string, { key: string; diffText: string | undefined }>();
   private msgStartedAt: number | undefined;
 
@@ -417,7 +446,8 @@ export class RwkvInspectorStore {
 
   setActiveModel(modelId?: string, provider?: string): void {
     if (!modelId) return;
-    this.activeModelLabel = provider && provider !== "rwkv" ? `${modelId} (${provider})` : modelId;
+    this.activeProvider = provider?.trim() || "rwkv";
+    this.activeModelLabel = modelId;
     this.emit();
   }
 
@@ -498,27 +528,46 @@ export class RwkvInspectorStore {
   }
 
   capturePreEdit(toolCallId: string, toolName: string, args: unknown): void {
-    if (toolName !== "edit" && toolName !== "write") return;
     if (!args || typeof args !== "object") return;
     const a = args as Record<string, unknown>;
-    const rawPath = String(a.path ?? a.file_path ?? a.filepath ?? a.filePath ?? a.filename ?? a.file ?? "");
-    if (!rawPath) return;
-    const hostPath = resolveHostFile(this.hostCwd, rawPath);
-    if (!hostPath) return;
-    this.preEditSnapshots.set(toolCallId, {
-      path: toRelPath(this.hostCwd, rawPath),
-      hostPath,
-      snapshot: readSnapshot(hostPath),
-    });
+    if (toolName === "edit" || toolName === "write") {
+      const rawPath = String(a.path ?? a.file_path ?? a.filepath ?? a.filePath ?? a.filename ?? a.file ?? "");
+      if (!rawPath) return;
+      const hostPath = resolveHostFile(this.hostCwd, rawPath);
+      if (!hostPath) return;
+      this.preEditSnapshots.set(toolCallId, [{
+        path: toRelPath(this.hostCwd, rawPath),
+        hostPath,
+        snapshot: readSnapshot(hostPath),
+      }]);
+      return;
+    }
+    if (toolName === "rwkv_batch_generate" && a.write !== false && Array.isArray(a.tasks)) {
+      const snaps: Array<{ path: string; hostPath: string; snapshot: FileSnapshot }> = [];
+      for (const item of a.tasks) {
+        if (!item || typeof item !== "object") continue;
+        const rawPath = String((item as Record<string, unknown>).path ?? "").trim();
+        if (!rawPath) continue;
+        const hostPath = resolveHostFile(this.hostCwd, rawPath);
+        if (!hostPath) continue;
+        snaps.push({
+          path: toRelPath(this.hostCwd, rawPath),
+          hostPath,
+          snapshot: readSnapshot(hostPath),
+        });
+      }
+      if (snaps.length > 0) this.preEditSnapshots.set(toolCallId, snaps);
+    }
   }
 
-  recordBlockedTool(toolCallId: string, toolName: string, args: unknown, reason: string, actor = "rwkv"): void {
+  recordBlockedTool(toolCallId: string, toolName: string, args: unknown, reason: string, actor = "RWKV"): void {
+    const label = normalizeActorLabel(actor);
     this.blockedCalls++;
     const now = Date.now();
     const existing = this.toolById.get(toolCallId);
     if (existing) {
       existing.toolName = toolName;
-      existing.actor = actor;
+      existing.actor = label;
       existing.args = args;
       existing.status = "blocked";
       existing.blockReason = reason;
@@ -529,7 +578,7 @@ export class RwkvInspectorStore {
         seq: ++this.toolSeq,
         toolCallId,
         toolName,
-        actor,
+        actor: label,
         args,
         status: "blocked",
         blockReason: reason,
@@ -543,13 +592,15 @@ export class RwkvInspectorStore {
     this.emit();
   }
 
-  onToolStart(toolCallId: string, toolName: string, args: unknown, actor = "rwkv"): void {
+  onToolStart(toolCallId: string, toolName: string, args: unknown, actor = "RWKV"): void {
+    const label = normalizeActorLabel(actor);
     if (!this.preEditSnapshots.has(toolCallId)) {
       this.capturePreEdit(toolCallId, toolName, args);
     }
     const existing = this.toolById.get(toolCallId);
     if (existing) {
       existing.args = args;
+      existing.actor = label;
       this.emit();
       return;
     }
@@ -557,7 +608,7 @@ export class RwkvInspectorStore {
       seq: ++this.toolSeq,
       toolCallId,
       toolName,
-      actor,
+      actor: label,
       args,
       status: "running",
       startedAt: Date.now(),
@@ -566,7 +617,8 @@ export class RwkvInspectorStore {
     this.emit();
   }
 
-  onToolEnd(toolCallId: string, toolName: string, result: unknown, isError: boolean, durationMs?: number, actor = "rwkv"): void {
+  onToolEnd(toolCallId: string, toolName: string, result: unknown, isError: boolean, durationMs?: number, actor = "RWKV"): void {
+    const label = normalizeActorLabel(actor);
     const now = Date.now();
     let entry = this.toolById.get(toolCallId);
     if (!entry) {
@@ -574,40 +626,44 @@ export class RwkvInspectorStore {
         seq: ++this.toolSeq,
         toolCallId,
         toolName,
-        actor,
+        actor: label,
         args: undefined,
         status: isError ? "error" : "ok",
         startedAt: now,
       };
       this.pushTool(entry);
     }
+    entry.actor = label;
     entry.status = entry.status === "blocked" ? "blocked" : isError ? "error" : "ok";
     entry.finishedAt = now;
     entry.durationMs = durationMs ?? Math.max(0, now - entry.startedAt);
     entry.resultSummary = summarizeResult(result);
 
-    const snap = this.preEditSnapshots.get(toolCallId);
+    const snaps = this.preEditSnapshots.get(toolCallId);
     this.preEditSnapshots.delete(toolCallId);
-    if (snap && !isError && (toolName === "edit" || toolName === "write")) {
-      const after = readSnapshot(snap.hostPath);
-      if (snap.snapshot.status !== "skipped" && after.status !== "skipped") {
-        const beforeText = snap.snapshot.status === "ok" ? snap.snapshot.text : undefined;
-        const afterText = after.status === "ok" ? after.text : undefined;
-        const diff = computeUnifiedDiff(beforeText, afterText);
-        if (diff.addedLines > 0 || diff.removedLines > 0) {
-          this.diffs.push({
-            seq: ++this.diffSeq,
-            ts: now,
-            actor,
-            toolName,
-            path: snap.path,
-            kind: diff.kind,
-            addedLines: diff.addedLines,
-            removedLines: diff.removedLines,
-            hunkLines: diff.hunkLines,
-            applied: true,
-          });
-          if (this.diffs.length > MAX_DIFF_ENTRIES) this.diffs.shift();
+    if (snaps && !isError && (toolName === "edit" || toolName === "write" || toolName === "rwkv_batch_generate")) {
+      const diffActor = toolName === "rwkv_batch_generate" ? "RWKV·批量" : label;
+      for (const snap of snaps) {
+        const after = readSnapshot(snap.hostPath);
+        if (snap.snapshot.status !== "skipped" && after.status !== "skipped") {
+          const beforeText = snap.snapshot.status === "ok" ? snap.snapshot.text : undefined;
+          const afterText = after.status === "ok" ? after.text : undefined;
+          const diff = computeUnifiedDiff(beforeText, afterText);
+          if (diff.addedLines > 0 || diff.removedLines > 0) {
+            this.diffs.push({
+              seq: ++this.diffSeq,
+              ts: now,
+              actor: diffActor,
+              toolName,
+              path: snap.path,
+              kind: diff.kind,
+              addedLines: diff.addedLines,
+              removedLines: diff.removedLines,
+              hunkLines: diff.hunkLines,
+              applied: true,
+            });
+            if (this.diffs.length > MAX_DIFF_ENTRIES) this.diffs.shift();
+          }
         }
       }
     }
@@ -746,8 +802,9 @@ class InspectorHeaderComponent implements Component {
         : cfg.historyMode === "auto-fold"
           ? `auto-fold(13.5k→9k${this.store.payload?.foldedLedger ? "·折" : ""})`
           : cfg.historyMode;
+    const modeTitle = this.store.activeProvider !== "rwkv" ? "◆ 主控⇄RWKV" : "◆ RWKV";
     const line1 = truncateToWidth(
-      ` ${t.bold(t.fg("accent", "◆ RWKV"))} ${statusDot} ${t.fg("text", this.store.activeModelLabel)} ${t.fg("dim", `(text/${histTag}/${this.store.sandboxMode})`)}`,
+      ` ${t.bold(t.fg("accent", modeTitle))} ${statusDot} ${t.fg("text", this.store.activeModelLabel)} ${t.fg("dim", `(text/${histTag}/${this.store.sandboxMode})`)}`,
       w,
     );
 
@@ -804,10 +861,21 @@ class InspectorBodyComponent implements Component {
     }
   }
 
+  private formatActorBadge(actor: string): string {
+    const t = this.theme;
+    const norm = normalizeActorLabel(actor);
+    if (norm === "RWKV·批量") return `${t.bold(t.fg("accent", "[RWKV·批量]"))} `;
+    if (norm.startsWith("子Agent")) return `${t.bold(t.fg("success", `[${norm}]`))} `;
+    if (norm.startsWith("主控")) return `${t.fg("warning", `[${norm}]`)} `;
+    if (norm === "RWKV") return `${t.fg("accent", "[RWKV]")} `;
+    return `${t.fg("dim", `[${norm}]`)} `;
+  }
+
   private renderDiffBlock(out: string[], diff: InspectorDiffEntry, width: number, maxLines = 40): void {
     const t = this.theme;
     const badge = diff.kind === "added" ? "NEW" : diff.kind === "deleted" ? "DEL" : "MOD";
-    const hdr = ` ${t.bold(t.fg("accent", `▸ [${badge}] ${diff.path}`))} ${t.fg("toolDiffAdded", `+${diff.addedLines}`)}/${t.fg("toolDiffRemoved", `-${diff.removedLines}`)} ${t.fg("dim", `(${diff.actor} · ${diff.toolName} · ${fmtTime(diff.ts)})`)}`;
+    const actorTag = this.formatActorBadge(diff.actor).trim();
+    const hdr = ` ${t.bold(t.fg("accent", `▸ [${badge}] ${diff.path}`))} ${actorTag} ${t.fg("toolDiffAdded", `+${diff.addedLines}`)}/${t.fg("toolDiffRemoved", `-${diff.removedLines}`)} ${t.fg("dim", `(${diff.toolName} · ${fmtTime(diff.ts)})`)}`;
     out.push(truncateToWidth(hdr, width));
     const lines = diff.hunkLines.slice(0, maxLines);
     for (const hl of lines) {
@@ -834,7 +902,7 @@ class InspectorBodyComponent implements Component {
             ? t.fg("warning", "⊘ 拦截")
             : t.fg("error", "✗ 错误");
     const dur = item.durationMs !== undefined ? t.fg("dim", ` ${fmtDuration(item.durationMs)}`) : "";
-    const actorTag = item.actor !== "rwkv" ? t.fg("dim", `[${item.actor}] `) : "";
+    const actorTag = this.formatActorBadge(item.actor);
     out.push(
       truncateToWidth(
         ` ${statusBadge} ${t.fg("dim", `#${item.seq}`)} ${actorTag}${t.bold(t.fg("text", item.toolName))}${dur} ${t.fg("dim", fmtTime(item.startedAt))}`,
@@ -906,19 +974,24 @@ class InspectorBodyComponent implements Component {
       }
 
       if (this.store.subagents.length > 0) {
-        out.push(truncateToWidth(` ${t.bold(t.fg("accent", "❖ 并发 RWKV 子 Agent"))}`, w));
+        out.push(truncateToWidth(` ${t.bold(t.fg("success", "❖ RWKV 子 Agent（独立沙盒执行）"))}`, w));
         for (const s of this.store.subagents) {
           const icon =
             s.state === "running" ? t.fg("warning", "◐") : s.state === "completed" ? t.fg("success", "✓") : t.fg("error", "✗");
           const editStr = s.write ? ` +${s.addedLines}/-${s.removedLines}${s.applied ? " 已合入" : ""}` : " 只读";
           out.push(
             truncateToWidth(
-              `  ${icon} ${t.bold(s.name)} ${t.fg("dim", `(${s.id} · ${s.requests}轮 · ${s.toolCalls}工具 · ${s.seconds}s${editStr})`)}`,
+              `  ${icon} ${t.bold(t.fg("success", `[子Agent·${s.id}]`))} ${t.bold(s.name)} ${t.fg("dim", `(${s.requests}轮 · ${s.toolCalls}工具 · ${s.seconds}s${editStr})`)}`,
               w,
             ),
           );
           if (s.lastTool && s.state === "running") {
             this.pushWrapped(out, t.fg("muted", `→ ${s.lastTool}`), w, "     ");
+          } else if (s.recentTools.length > 0) {
+            for (const rt of s.recentTools.slice(-2)) {
+              const rIcon = rt.isError ? t.fg("error", "✗") : t.fg("dim", "•");
+              this.pushWrapped(out, `${rIcon} ${t.fg("text", rt.toolName)} ${t.fg("muted", rt.argsPreview)}`, w, "     ");
+            }
           }
         }
         out.push("");
@@ -932,7 +1005,11 @@ class InspectorBodyComponent implements Component {
         return out;
       }
 
-      out.push(truncateToWidth(` ${t.bold(t.fg("accent", "▸ 工具调用与执行过程"))}`, w));
+      const toolsSectionTitle =
+        this.store.activeProvider !== "rwkv"
+          ? "▸ 主控调用与 RWKV 批量执行"
+          : "▸ RWKV 工具调用与执行过程";
+      out.push(truncateToWidth(` ${t.bold(t.fg("accent", toolsSectionTitle))}`, w));
       for (const item of this.store.tools.slice(-24)) {
         this.renderToolCard(out, item, w, false);
       }
@@ -949,14 +1026,46 @@ class InspectorBodyComponent implements Component {
     }
 
     if (tab === "tools") {
-      if (this.store.tools.length === 0) {
+      const subWithTools = this.store.subagents.filter((s) => s.recentTools.length > 0);
+      if (this.store.tools.length === 0 && subWithTools.length === 0) {
         out.push(truncateToWidth(` ${t.fg("dim", "尚无工具调用记录。")}`, w));
         out.push("");
         this.renderRuntimeParamsSection(out, w);
         return out;
       }
+      const mainCount = this.store.tools.filter((x) => normalizeActorLabel(x.actor).startsWith("主控")).length;
+      const batchCount = this.store.tools.filter((x) => normalizeActorLabel(x.actor) === "RWKV·批量").length;
+      const rwkvMainCount = this.store.tools.filter((x) => normalizeActorLabel(x.actor) === "RWKV").length;
+      const subToolCount = this.store.subagents.reduce((acc, s) => acc + s.toolCalls, 0);
+      if (mainCount > 0 || batchCount > 0 || this.store.subagents.length > 0) {
+        const parts: string[] = [];
+        if (mainCount > 0) parts.push(`${t.fg("warning", "主控")} ${mainCount}`);
+        if (rwkvMainCount > 0) parts.push(`${t.fg("accent", "RWKV主")} ${rwkvMainCount}`);
+        if (batchCount > 0) parts.push(`${t.bold(t.fg("accent", "RWKV批量"))} ${batchCount}`);
+        if (this.store.subagents.length > 0) {
+          parts.push(`${t.bold(t.fg("success", "RWKV子Agent"))} ${subToolCount}次/${this.store.subagents.length}个`);
+        }
+        out.push(truncateToWidth(` ${t.fg("dim", "角色分流:")} ${parts.join(t.fg("dim", " · "))}`, w));
+        out.push("");
+      }
       for (const item of this.store.tools) {
         this.renderToolCard(out, item, w, true);
+        out.push("");
+      }
+      if (subWithTools.length > 0) {
+        out.push(truncateToWidth(` ${t.bold(t.fg("success", "❖ RWKV 子 Agent 内部工具调用"))}`, w));
+        for (const s of subWithTools) {
+          for (const rt of s.recentTools) {
+            const icon = rt.isError ? t.fg("error", "✗") : t.fg("success", "✓");
+            const dur = rt.durationMs !== undefined ? t.fg("dim", ` ${fmtDuration(rt.durationMs)}`) : "";
+            this.pushWrapped(
+              out,
+              `${icon} ${t.bold(t.fg("success", `[子Agent·${s.id}]`))} ${t.bold(t.fg("text", rt.toolName))}${dur} ${t.fg("muted", rt.argsPreview)}`,
+              w,
+              " ",
+            );
+          }
+        }
         out.push("");
       }
       return out;
@@ -1301,12 +1410,12 @@ export function installRwkvInspector(
   });
 
   pi.on("tool_execution_start", (event, ctx) => {
-    const actor = ctx.model?.provider && ctx.model.provider !== "rwkv" ? ctx.model.provider : "rwkv";
+    const actor = resolveInspectorActor(ctx.model, event.toolName);
     store.onToolStart(event.toolCallId, event.toolName, event.args, actor);
   });
 
   pi.on("tool_execution_end", (event, ctx) => {
-    const actor = ctx.model?.provider && ctx.model.provider !== "rwkv" ? ctx.model.provider : "rwkv";
+    const actor = resolveInspectorActor(ctx.model, event.toolName);
     store.onToolEnd(event.toolCallId, event.toolName, event.result, event.isError, event.durationMs, actor);
   });
 

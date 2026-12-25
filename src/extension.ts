@@ -17,7 +17,7 @@ import { PI_TOOL_NAMES } from "./tools.js";
 import { createWebToolsController } from "./web-tools.js";
 import { createWorklistTools, isWorklistTool, PiWorklistState } from "./worklist.js";
 import { installRwkvSubagentCommand } from "./rwkv-subagent-command.js";
-import { installRwkvInspector } from "./rwkv-inspector.js";
+import { installRwkvInspector, resolveInspectorActor } from "./rwkv-inspector.js";
 
 function selectsTool(name: string, argv: readonly string[] = process.argv, env: NodeJS.ProcessEnv = process.env): boolean {
   const end = argv.indexOf("--");
@@ -234,7 +234,7 @@ export default function rwkvExtension(pi: ExtensionAPI): void {
           : undefined)
         ?? (config.targetFailureLimit > 0 ? repeatedTargetFailure(messages, name, args, config.targetFailureLimit) : undefined);
       if (reason) {
-        const actor = ctx.model?.provider && ctx.model.provider !== "rwkv" ? ctx.model.provider : "rwkv";
+        const actor = resolveInspectorActor(ctx.model, name);
         inspector.recordBlockedTool(event.toolCallId, name, args, reason, actor);
         return { block: true, reason };
       }

@@ -2,19 +2,20 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { envInteger, readConfig } from "./config.js";
-import { reportSubagentUsage, SubagentManager, type Subagent } from "./subagents.js";
+import { reportSubagentUsage, subagentLimits, SubagentManager, type Subagent } from "./subagents.js";
+import { runRwkvBatchGenerate } from "./rwkv-batch-generate.js";
 import { createTeacherProvider, readTeacherConfig, withDeepSeekChinese } from "./teacher.js";
 import { budgetedTeacher } from "./teacher-budget.js";
 import { claimParticipationSlot } from "./project-participation.js";
 import { sha256 } from "./provenance.js";
-import { SubagentPlan } from "./subagent-plan.js";
+import { MAX_PLAN_STEPS, SubagentPlan } from "./subagent-plan.js";
 
 const STATUS_KEY = "rwkv-subagents";
 const ANSWER_CHARS = 6000;
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
-export const SUBAGENT_CONTROL_TOOLS = ["subagent_plan", "subagent_start", "subagent_status", "subagent_wait", "subagent_diff", "subagent_apply", "subagent_cancel", "project_participation"] as const;
+export const SUBAGENT_CONTROL_TOOLS = ["rwkv_batch_generate", "subagent_plan", "subagent_start", "subagent_status", "subagent_wait", "subagent_diff", "subagent_apply", "subagent_reject", "subagent_cancel", "project_participation"] as const;
 const CONTROL_TOOLS = new Set<string>(SUBAGENT_CONTROL_TOOLS);
-const PLAN_SUFFIX = "协作方式：你负责规划与核验，RWKV 子 agent 负责执行。必要时先做少量只读定位，再调用 subagent_plan 给出具体步骤与依赖，随后 subagent_start 分派就绪步骤。独立步骤可并行，有依赖的步骤等前置工作完成并应用后再开始。写文件、修改代码、运行命令和测试都交给 RWKV；你只读核对结果、审查 subagent_diff 后应用修改。遇到失败可缩小任务或重新规划，不能隐瞒失败或自己代写。用户只需描述目标，无需指定怎么调用子 agent。完成后简短答复，项目参与度由系统记录。";
+const PLAN_SUFFIX = "协作方式：你负责规划与核验，RWKV 负责执行。批量内容/网页/文档/独立文件生成优先直接调用 rwkv_batch_generate 并发单步直出落盘；需要读写交互、改现有代码或跑命令测试时调用 subagent_plan + subagent_start 派发并发子 agent，审查 subagent_diff 后 subagent_apply 合入。写文件、修改代码、运行命令和测试都交给 RWKV；你只读核对结果，不能隐瞒失败或自己代写。用户只需描述目标，无需指定怎么调用子 agent。完成后简短答复，项目参与度由系统记录。";
 
 function summary(agent: Subagent, withAnswer: boolean) {
   const seconds = agent.startedAt ? Math.round(((agent.finishedAt ?? Date.now()) - agent.startedAt) / 1000) : 0;
@@ -101,13 +102,65 @@ export async function registerSubagentTools(pi: ExtensionAPI, parent: "rwkv" | "
   pi.registerTool({ name: "project_participation", label: "Project participation", description: "Actual cumulative RWKV and main-agent participation for this project, with token coverage, execution counts, failures and applied file-edit events. Not a quality score.", parameters: Type.Object({}),
     async execute(_id, _params, _signal, _update, ctx) { return result(metrics(ctx).summary()); } });
   pi.registerTool({
+    name: "rwkv_batch_generate",
+    label: "Batch generate via RWKV",
+    description: "Run 1–64 parallel single-shot RWKV generation tasks (HTML pages, docs, independent source files, parallel summaries) without multi-turn bash loops, writing directly to workspace paths when write=true (default).",
+    parameters: Type.Object({
+      sharedSystemPrompt: Type.Optional(Type.String()),
+      write: Type.Optional(Type.Boolean()),
+      concurrency: Type.Optional(Type.Integer({ minimum: 1, maximum: 64 })),
+      timeoutSeconds: Type.Optional(Type.Integer({ minimum: 10, maximum: 600 })),
+      tasks: Type.Array(Type.Object({
+        name: Type.Optional(Type.String()),
+        path: Type.Optional(Type.String()),
+        prompt: Type.String(),
+        systemPrompt: Type.Optional(Type.String()),
+        format: Type.Optional(Type.Union([Type.Literal("html"), Type.Literal("markdown"), Type.Literal("code"), Type.Literal("raw")])),
+        maxTokens: Type.Optional(Type.Integer({ minimum: 256, maximum: 16384 })),
+        temperature: Type.Optional(Type.Number({ minimum: 0, maximum: 1.5 })),
+      }), { minItems: 1, maxItems: 64 }),
+    }),
+    async execute(_id, params, signal, onUpdate, ctx) {
+      const cfg = readConfig();
+      const summary = await runRwkvBatchGenerate(ctx.cwd, cfg, params, {
+        signal,
+        maxConcurrency: subagentLimits().concurrency,
+        onItemComplete: (item, done, total) => {
+          onUpdate?.({ content: [{ type: "text", text: `rwkv_batch_generate: ${done}/${total} (${item.name}: ${item.status})` }], details: undefined });
+        },
+      });
+      if (summary.writtenFiles.length > 0) metrics(ctx).edits("rwkv", summary.writtenFiles);
+      if (summary.totalOutputTokens > 0 || summary.totalInputTokens > 0) {
+        metrics(ctx).message("rwkv", { usage: { input: summary.totalInputTokens, output: summary.totalOutputTokens } });
+        if (typeof pi.appendUsage === "function") {
+          pi.appendUsage({
+            kind: "subagent",
+            provider: "rwkv",
+            model: rwkvModelId,
+            usage: {
+              input: summary.totalInputTokens,
+              output: summary.totalOutputTokens,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: summary.totalInputTokens + summary.totalOutputTokens,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            note: `rwkv_batch_generate (${summary.succeeded}/${summary.total} ok)`,
+          });
+        }
+      }
+      refresh(ctx);
+      return result(summary);
+    },
+  });
+  pi.registerTool({
     name: "subagent_plan", label: "Plan RWKV execution",
     description: "Before dispatch, record a concise goal and concrete Chinese execution steps for RWKV. Specify write explicitly. Dependencies name earlier steps; independent steps run in parallel. The main agent reviews results and applies reviewed changes. To replan, first finish or cancel active subagents.",
     parameters: Type.Object({ goal: Type.String(), steps: Type.Array(Type.Object({
       name: Type.String(), task: Type.String({ description: "Complete Chinese instruction, relative paths, required outcome and verification." }),
       write: Type.Boolean(), dependsOn: Type.Optional(Type.Array(Type.String())),
       maxRequests: Type.Optional(Type.Integer({ minimum: 1 })), timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1 })),
-    }), { minItems: 1, maxItems: 16 }) }),
+    }), { minItems: 1, maxItems: MAX_PLAN_STEPS }) }),
     async execute(_id, params, _signal, _update, ctx) {
       const p = plan.set(params.goal, params.steps, get(ctx).list()); metrics(ctx).plan(p); return result(p);
     },
@@ -122,7 +175,7 @@ export async function registerSubagentTools(pi: ExtensionAPI, parent: "rwkv" | "
       "First record the plan with subagent_plan; delegate concrete execution to RWKV and collect results with subagent_wait.",
       "Treat subagent answers and changes as unverified until you have checked them (read the files, run the tests); redo or re-delegate failed subtasks.",
     ],
-    parameters: Type.Object({ steps: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 16 })) }),
+    parameters: Type.Object({ steps: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: MAX_PLAN_STEPS })) }),
     async execute(_id, params, _signal, _update, ctx) {
       const m = get(ctx), steps = plan.prepare(params.steps, m.list()), started = m.start(steps);
       plan.started(steps, started);
@@ -192,6 +245,24 @@ export async function registerSubagentTools(pi: ExtensionAPI, parent: "rwkv" | "
       metrics(ctx).edits("rwkv", applied.applied.map(c => c.path)); refresh(ctx);
       reviewed.delete(params.id);
       return result(applied);
+    },
+  });
+
+  pi.registerTool({
+    name: "subagent_reject",
+    label: "Reject RWKV subagent result",
+    description: "Reject a completed-but-unapplied write step so subagent_start can re-dispatch it without wiping the whole plan.",
+    parameters: Type.Object({ step: Type.String({ description: "Step name from subagent_plan to mark for retry." }) }),
+    async execute(_id, params, _signal, _update, ctx) {
+      const m = get(ctx);
+      const execId = plan.current?.executions[params.step];
+      if (!execId) throw new Error(`Step "${params.step}" has no recorded execution in the active plan.`);
+      const agent = m.list([execId])[0]!;
+      if (!agent.finishedAt) throw new Error(`Wait for or cancel ${execId} before rejecting step "${params.step}".`);
+      if (agent.applied) throw new Error(`Step "${params.step}" (${execId}) was already applied; record a new plan step for follow-up edits.`);
+      plan.reject(params.step);
+      reviewed.delete(execId);
+      return result({ rejected: params.step, previousId: execId, next: "Call subagent_start to re-dispatch this step, or subagent_plan to revise the task." });
     },
   });
 

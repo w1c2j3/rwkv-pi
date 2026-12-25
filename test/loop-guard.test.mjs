@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { repeatedIdenticalCall, repeatedToolFailure, repeatedWorklistSpin } from "../dist/loop-guard.js";
+import { repeatedIdenticalCall, repeatedTargetFailure, repeatedToolFailure, repeatedWorklistSpin } from "../dist/loop-guard.js";
 import { readConfig } from "../dist/config.js";
 import { withRwkvTransport } from "../dist/transport.js";
 
@@ -163,4 +163,60 @@ test("repeatedIdenticalCall blocks consecutive and alternating duplicate file mu
   ];
   assert.equal(repeatedIdenticalCall(shiftingCycle.slice(0, 4), "edit", additiveEdit, 2), undefined);
   assert.match(repeatedIdenticalCall(shiftingCycle, "edit", additiveEdit, 2) ?? "", /RWKV_REPEAT_GUARD: edit 与另一操作已交替重复 2 轮/);
+});
+
+test("failed mutation guards explicitly state FILE UNCHANGED so models never misread blocks as success", () => {
+  const turn = (id, name, args, text, isError = false) => [
+    { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id, name, arguments: args }] },
+    { role: "toolResult", toolCallId: id, toolName: name, isError, content: [{ type: "text", text }] },
+  ];
+
+  // 1. repeatedTargetFailure on edit / edit_file / write after consecutive mismatches
+  const threeFailedEdits = [
+    ...turn("e1", "edit", { path: "src/Inventory.java", oldText: "a", newText: "b" }, "Could not find the edit in src/Inventory.java.", true),
+    ...turn("e2", "edit", { path: "src/Inventory.java", oldText: "a2", newText: "b" }, "Could not find the edit in src/Inventory.java.", true),
+    ...turn("e3", "edit", { path: "src/Inventory.java", oldText: "a3", newText: "b" }, "Could not find the edit in src/Inventory.java.", true),
+  ];
+  const targetMsg = repeatedTargetFailure(threeFailedEdits, "edit", { path: "src/Inventory.java", oldText: "a4", newText: "b" }, 3) ?? "";
+  assert.match(targetMsg, /RWKV_TARGET_GUARD: edit 对 src\/Inventory\.java 已连续失败 3 次，本次未执行/);
+  assert.match(targetMsg, /NO CHANGE APPLIED/);
+  assert.match(targetMsg, /严禁误以为修改已成功/);
+
+  const threeFailedEditFile = [
+    ...turn("ef1", "edit_file", { path: "App.java", oldText: "x", newText: "y" }, "Could not find", true),
+    ...turn("ef2", "edit_file", { path: "App.java", oldText: "x2", newText: "y" }, "Could not find", true),
+    ...turn("ef3", "edit_file", { path: "App.java", oldText: "x3", newText: "y" }, "Could not find", true),
+  ];
+  assert.match(repeatedTargetFailure(threeFailedEditFile, "edit_file", { path: "App.java", oldText: "x4", newText: "y" }, 3) ?? "", /NO CHANGE APPLIED/);
+
+  // 2. repeatedIdenticalCall after identical failed edits explicitly warns NO CHANGE APPLIED
+  const twoFailedWrites = [
+    ...turn("w1", "write", { path: "Main.java", content: "broken {" }, "Your write to Main.java was NOT applied: syntax error", true),
+    ...turn("w2", "write", { path: "Main.java", content: "broken {" }, "Your write to Main.java was NOT applied: syntax error", true),
+  ];
+  const repeatFailMsg = repeatedIdenticalCall(twoFailedWrites, "write", { path: "Main.java", content: "broken {" }, 2) ?? "";
+  assert.match(repeatFailMsg, /RWKV_REPEAT_GUARD: write 已连续 2 次以完全相同的参数返回相同错误，本次未执行/);
+  assert.match(repeatFailMsg, /NO CHANGE APPLIED/);
+  assert.match(repeatFailMsg, /严禁误以为上次修改已成功/);
+
+  // Non-mutating failed repeat stays concise without NO CHANGE APPLIED noise
+  const twoFailedBash = [
+    ...turn("b1", "bash", { command: "mvn test" }, "BUILD FAILURE\nCommand exited with code 1", true),
+    ...turn("b2", "bash", { command: "mvn test" }, "BUILD FAILURE\nCommand exited with code 1", true),
+  ];
+  const bashFailMsg = repeatedIdenticalCall(twoFailedBash, "bash", { command: "mvn test" }, 2) ?? "";
+  assert.match(bashFailMsg, /RWKV_REPEAT_GUARD: bash 已连续 2 次以完全相同的参数返回相同错误/);
+  assert.doesNotMatch(bashFailMsg, /NO CHANGE APPLIED/);
+
+  // 3. Period-2 ping-pong where the blocked edit FAILED warns NO CHANGE APPLIED and never tells the model to finish
+  const failedEditPingPong = [
+    ...turn("p1", "edit", { path: "Order.java", oldText: "wrong", newText: "fix" }, "Could not find the edit in Order.java.", true),
+    ...turn("p2", "read", { path: "Order.java" }, "class Order {}", false),
+    ...turn("p3", "edit", { path: "Order.java", oldText: "wrong", newText: "fix" }, "Could not find the edit in Order.java.", true),
+    ...turn("p4", "read", { path: "Order.java" }, "class Order {}", false),
+  ];
+  const pingPongFailMsg = repeatedIdenticalCall(failedEditPingPong, "edit", { path: "Order.java", oldText: "wrong", newText: "fix" }, 2) ?? "";
+  assert.match(pingPongFailMsg, /RWKV_REPEAT_GUARD: edit 与另一操作已交替重复 2 轮/);
+  assert.match(pingPongFailMsg, /NO CHANGE APPLIED/);
+  assert.match(pingPongFailMsg, /不要直接交卷/);
 });

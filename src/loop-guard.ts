@@ -155,8 +155,8 @@ export function repeatedTargetFailure(
     const call = calls.get(message.toolCallId);
     if (!message.isError || call?.name !== name || targetOf(call.arguments) !== target) break;
     if (++count >= limit) {
-      const next = name === "edit" || name === "write"
-        ? `请先重新读取 ${target}，按文件原文逐字复制要替换的内容后再修改。`
+      const next = MUTATING_FILE_TOOLS.has(name)
+        ? `文件未被修改（NO CHANGE APPLIED，严禁误以为修改已成功）。请先用 read 重新读取 ${target} 原文再精确替换，或改用 write 重写完整文件。`
         : name === "web_fetch"
           ? "该 URL 无法访问（可能不存在或已被目标站点拦截），请改用搜索结果中的其他官方 URL 或结合已有证据作答。"
           : "请先用 ls 或 find 确认路径后再试。";
@@ -240,7 +240,10 @@ export function repeatedIdenticalCall(
       return `${REPEAT_GUARD_PREFIX} ${name} 已连续 ${limit} 次以完全相同的参数调用并得到相同结果，本次未执行。请根据已有结果换一种操作，或给出最终答案。`;
     }
     if (streak.every(entry => entry.isError && entry.callKey === target && entry.resultKey === streak[0]!.resultKey)) {
-      return `${REPEAT_GUARD_PREFIX} ${name} 已连续 ${limit} 次以完全相同的参数返回相同错误，本次未执行。请仔细根据上一条报错修改参数（如先用 read 核对真实内容或更换路径/命令），不要原样重试。`;
+      const noChangeHint = MUTATING_FILE_TOOLS.has(name)
+        ? "文件未被修改（NO CHANGE APPLIED，严禁误以为上次修改已成功）。请先用 read 核对真实原文后再改，或改用 write 重写完整文件，不要原样重试。"
+        : "请仔细根据上一条报错修改参数（如先用 read 核对真实内容或更换路径/命令），不要原样重试。";
+      return `${REPEAT_GUARD_PREFIX} ${name} 已连续 ${limit} 次以完全相同的参数返回相同错误，本次未执行。${noChangeHint}`;
     }
   }
 
@@ -266,6 +269,10 @@ export function repeatedIdenticalCall(
         }
       }
       if (pingPong && (target === p1Call || (prevWasRepeatGuardBlock && target === p0Call))) {
+        const matchedEntry = target === p1Call ? window[1]! : window[0]!;
+        if (MUTATING_FILE_TOOLS.has(name) && matchedEntry.isError) {
+          return `${REPEAT_GUARD_PREFIX} ${name} 与另一操作已交替重复 ${limit} 轮且参数未变，本次未执行。文件未被修改（NO CHANGE APPLIED，严禁误以为上次修改已成功）；请先根据报错与文件原文修正参数后再修改，不要直接交卷或原样重试。`;
+        }
         return `${REPEAT_GUARD_PREFIX} ${name} 与另一操作已交替重复 ${limit} 轮且参数未变，本次未执行。不要再重复同一操作，请直接执行下一步修改或给出最终答案。`;
       }
     }

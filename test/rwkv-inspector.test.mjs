@@ -9,6 +9,7 @@ import {
   computeUnifiedDiff,
   formatToolArgsLines,
   installRwkvInspector,
+  resolveInspectorActor,
   RwkvInspectorStore,
 } from "../dist/rwkv-inspector.js";
 
@@ -230,6 +231,109 @@ test("installRwkvInspector mounts responsive HStack split-pane into TuiAltScreen
     assert.doesNotMatch(tui.getScreenLines().map(stripTerminalSequences).join("\n"), /◆ RWKV/);
 
     // Shutdown cleanly restores original layout root
+    handlers.get("session_shutdown")({}, fakeCtx);
+    tui.stop();
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("resolveInspectorActor and inspector TUI cleanly separate main orchestrator, RWKV batch, and RWKV subagents", async () => {
+  assert.equal(resolveInspectorActor({ id: "Qwen4-35B-A3B-Q8_0", provider: "teacher" }, "read"), "主控·Qwen4");
+  assert.equal(resolveInspectorActor({ id: "Qwen4-35B-A3B-Q8_0", provider: "teacher" }, "rwkv_batch_generate"), "RWKV·批量");
+  assert.equal(resolveInspectorActor({ id: "deepseek-chat", provider: "deepseek-main" }, "subagent_plan"), "主控·DeepSeek");
+  assert.equal(resolveInspectorActor({ id: "rwkv7-g1n", provider: "rwkv" }, "bash"), "RWKV");
+
+  const ws = mkdtempSync(join(tmpdir(), "rwkv-inspector-roles-"));
+  try {
+    const fakeTerminal = {
+      columns: 140,
+      rows: 32,
+      kittyProtocolActive: false,
+      start() {},
+      stop() {},
+      async drainInput() {},
+      write() {},
+      moveBy() {},
+      hideCursor() {},
+      showCursor() {},
+      clearLine() {},
+      clearFromCursor() {},
+      clearScreen() {},
+      setTitle() {},
+    };
+    const tui = new TuiAltScreen(fakeTerminal, false);
+    tui.setLayoutRoot(new VStack([{ component: new Text("LEFT"), basis: 0, grow: 1 }]));
+    const fakeTheme = { fg: (_c, s) => s, bg: (_c, s) => s, bold: (s) => s };
+
+    const handlers = new Map();
+    const commands = new Map();
+    const fakePi = {
+      on(ev, fn) { handlers.set(ev, fn); return () => {}; },
+      registerCommand(name, def) { commands.set(name, def); },
+      registerShortcut() {},
+    };
+    const cfg = readConfig({ RWKV_BASE_URL: "http://127.0.0.1:8000/v1", RWKV_MODEL: "rwkv7-g1n" });
+    const store = installRwkvInspector(fakePi, cfg, { hostCwd: ws, sandboxMode: "host" });
+    const fakeCtx = {
+      hasUI: true,
+      mode: "tui",
+      model: { id: "Qwen4-35B-A3B-Q8_0", provider: "teacher" },
+      ui: {
+        notify() {},
+        setWidget: (_k, f) => { if (typeof f === "function") f(tui, fakeTheme); },
+      },
+    };
+    handlers.get("session_start")({}, fakeCtx);
+    await new Promise((r) => setTimeout(r, 5));
+
+    // Main orchestrator read
+    handlers.get("tool_execution_start")({ toolCallId: "m1", toolName: "read", args: { path: "README.md" } }, fakeCtx);
+    handlers.get("tool_execution_end")({ toolCallId: "m1", toolName: "read", result: {}, isError: false, durationMs: 10 }, fakeCtx);
+
+    // RWKV batch generate writing a file
+    const batchArgs = { tasks: [{ name: "slide1", path: "slide_01.html", prompt: "make slide" }], write: true };
+    handlers.get("tool_call")({ toolCallId: "b1", toolName: "rwkv_batch_generate", input: batchArgs }, fakeCtx);
+    handlers.get("tool_execution_start")({ toolCallId: "b1", toolName: "rwkv_batch_generate", args: batchArgs }, fakeCtx);
+    writeFileSync(join(ws, "slide_01.html"), "<!DOCTYPE html>\n<html><body>Hi</body></html>\n", "utf8");
+    handlers.get("tool_execution_end")({ toolCallId: "b1", toolName: "rwkv_batch_generate", result: {}, isError: false, durationMs: 1200 }, fakeCtx);
+
+    // RWKV subagent running bash
+    store.syncSubagents([{
+      id: "rwkv-16",
+      name: "test_enhanced",
+      task: "run convert",
+      write: false,
+      maxRequests: 6,
+      timeoutSeconds: 120,
+      state: "completed",
+      dir: ws,
+      createdAt: Date.now() - 5000,
+      startedAt: Date.now() - 4000,
+      finishedAt: Date.now(),
+      requests: 2,
+      toolCalls: 1,
+      toolErrors: 0,
+      work: { responses: 2, inputTokens: 800, outputTokens: 200, toolCalls: 1, toolErrors: 0, unknownUsage: 0 },
+      recentTools: [{ ts: Date.now(), toolName: "bash", argsPreview: "{\"command\":\"python3 convert.py\"}", durationMs: 85 }],
+    }]);
+
+    tui.start();
+    await commands.get("rwkv-panel").handler("tools", fakeCtx);
+    tui.renderNow(true);
+    const toolsScreen = tui.getScreenLines().map(stripTerminalSequences).join("\n");
+    assert.match(toolsScreen, /◆ 主控⇄RWKV/);
+    assert.match(toolsScreen, /角色分流:/);
+    assert.match(toolsScreen, /\[主控·Qwen4\] read/);
+    assert.match(toolsScreen, /\[RWKV·批量\] rwkv_batch_generate/);
+    assert.match(toolsScreen, /\[子Agent·rwkv-16\] bash/);
+    assert.doesNotMatch(toolsScreen, /rwkv-teacher/);
+
+    // Batch write diff captured under RWKV·批量
+    assert.equal(store.diffs.length, 1);
+    assert.equal(store.diffs[0].actor, "RWKV·批量");
+    assert.equal(store.diffs[0].path, "slide_01.html");
+
     handlers.get("session_shutdown")({}, fakeCtx);
     tui.stop();
   } finally {

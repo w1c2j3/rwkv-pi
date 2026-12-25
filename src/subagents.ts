@@ -309,6 +309,7 @@ export class SubagentManager {
     let buffer = "";
     let lastAssistant: any;
     let generationPending = false;
+    let loopGuardHits = 0;
     const processLine = (line: string) => {
       if (!line.trim()) return;
       let event: any; try { event = JSON.parse(line); } catch { return; }
@@ -324,7 +325,13 @@ export class SubagentManager {
         agent.recentTools.push({ ts: Date.now(), toolName: String(event.toolName ?? ""), argsPreview });
         if (agent.recentTools.length > 24) agent.recentTools.shift();
       } else if (event.type === "tool_execution_end") {
-        if (event.isError) { agent.toolErrors++; agent.work.toolErrors++; }
+        if (event.isError) {
+          agent.toolErrors++; agent.work.toolErrors++;
+          const resText = (event.result?.content ?? []).filter((c: any) => c?.type === "text").map((c: any) => String(c.text ?? "")).join("\n");
+          if (/RWKV_REPEAT_GUARD|RWKV_TARGET_GUARD/.test(resText) && ++loopGuardHits >= 2) {
+            this.kill(agent, "failed", "Stopped early: repeated loop guard triggered.");
+          }
+        }
         const last = agent.recentTools?.[agent.recentTools.length - 1];
         if (last && last.durationMs === undefined) {
           last.isError = Boolean(event.isError);

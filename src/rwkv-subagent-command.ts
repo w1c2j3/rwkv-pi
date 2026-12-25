@@ -1,14 +1,16 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { createProvider, type Model } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { readConfig } from "./config.js";
+import { envInteger, readConfig } from "./config.js";
+import { sha256 } from "./provenance.js";
 import { createRwkvModel } from "./provider.js";
-import { SubagentPlan } from "./subagent-plan.js";
-import { reportSubagentUsage, SubagentManager, type Subagent } from "./subagents.js";
+import { MAX_PLAN_STEPS, SubagentPlan } from "./subagent-plan.js";
+import { reportSubagentUsage, subagentLimits, SubagentManager, type Subagent } from "./subagents.js";
+import { runRwkvBatchGenerate, type BatchGenerateSummary } from "./rwkv-batch-generate.js";
 import type { RwkvInspectorStore } from "./rwkv-inspector.js";
 
 const WIDGET_KEY = "rwkv-subagent-hud";
@@ -16,37 +18,30 @@ const STATUS_KEY = "rwkv-subagents";
 const ANSWER_CHARS = 6000;
 const READ_TOOLS = new Set(["read", "grep", "find", "ls", "web_search", "web_fetch"]);
 export const SUBAGENT_CMD_TOOLS = [
+  "rwkv_batch_generate",
   "subagent_plan",
   "subagent_start",
   "subagent_status",
   "subagent_wait",
   "subagent_diff",
   "subagent_apply",
+  "subagent_reject",
   "subagent_cancel",
 ] as const;
 const CONTROL_TOOLS = new Set<string>(SUBAGENT_CMD_TOOLS);
 
-const DELEGATION_PROMPT_SUFFIX =
-  "【/rwkv-subagent 协同编排模式已开启】\n" +
-  "分工约束：你（DeepSeek）负责架构分析、只读定位与质量审查；所有具体文件编写、代码修改、命令运行与单元测试执行全部派发给 RWKV-7 7.2B 子 Agent 并发完成。\n" +
-  "1. 先用极少量 `read`/`grep` 精确定位真正存在缺陷的文件与准确 1-based 行号（无缺陷文件严禁派发写任务；禁止给出“约 X-Y 行”等模糊多行区间以免误删邻行）。\n" +
-  "2. 调用 `subagent_plan` 将各独立文件的修改拆分为**无依赖并行步骤**（每个 `write: true` 步骤设 `maxRequests: 16`，要求子 Agent 先 `read` 目标行、精确修改后仅运行本模块单测如 `tests.test_xxx`，避免并行沙盒因其他文件尚未合入而误判失败），立即单次调用 `subagent_start` 全量并发拉起并用 `subagent_wait` 收集。\n" +
-  "3. 对已完成的写子任务依次 `subagent_diff` 审查后 `subagent_apply` 合入主工作区；全部合入后派发 1 个只读验证子任务（`write: false, maxRequests: 16`）仅运行单条 `python3 -m unittest discover -s tests -v` 返回退出码与统计即可收尾（严禁编写多行 python -c 内联测试脚本，严禁主模型越权代写）。\n" +
-  "4. 全程使用简明简体中文说明与总结。";
+function buildDelegationPromptSuffix(mainModelLabel: string, rwkvModelLabel: string): string {
+  return (
+    "【/rwkv-subagent 协同编排模式已开启】\n" +
+    `分工约束：你（${mainModelLabel}）负责全局规划、只读定位、内容/规格拆解与质量审查；所有具体文件编写、批量内容/网页/代码生成、代码修改、命令运行与验证测试全部派发给 RWKV（${rwkvModelLabel}）并发完成。用户只需自然描述目标，无需指定怎么调用子 Agent。\n` +
+    "1. **批量单步生成优先用 `rwkv_batch_generate`**：凡是批量转 HTML 网页、PPT 逐页转网页、批量写文档/章节、生成多个独立源码文件或并行文本转换/摘要，**优先直接调用 `rwkv_batch_generate`**（单步高并发直出并落盘，支持一次最多 64 个文件、共享 `sharedSystemPrompt` 命中前缀缓存，零 bash 踩坑与零工具死循环）。生成后你可用 `read` 抽检确认。\n" +
+    `2. **交互式工具任务再用 \`subagent_plan\` / \`subagent_start\`**：仅当需要编辑现有代码、运行命令/测试或提取二进制文件（如 docx）时派发多轮 RWKV 子 Agent（1–${MAX_PLAN_STEPS} 步无依赖并行）。注意：子 Agent 跑在**根目录只读**的 bwrap 沙盒中，严禁让其执行 \`apt-get\` / \`pip install\` 安装系统包；简单只读命令或二进制提取请给精确单条命令并设 \`write: false, maxRequests: 6\`。\n` +
+    "3. 对已完成的写子任务依次 `subagent_diff` 审查后 `subagent_apply` 合入主工作区；若不满意可用 `subagent_reject` 打回重派。严禁主模型越权直接写文件或跑命令。\n" +
+    "4. 遇到失败如实说明并调整粒度重派，全程使用简明简体中文沟通与总结。"
+  );
+}
 
-// Official public API pricing (CNY per 1M tokens) for transparent cost & savings comparison:
-// DeepSeek V3.2 official RMB pricing: Cache Hit ¥0.20/M, Cache Miss ¥2.00/M, Output ¥3.00/M
-const DS_IN_MISS_CNY_PER_M = 2.0;
-const DS_IN_HIT_CNY_PER_M = 0.2;
-// Multi-step coding loops average ~65% prefix KV cache hit + 35% miss => ¥0.83/M blended input
-const DS_BLENDED_IN_CNY_PER_M = 0.65 * DS_IN_HIT_CNY_PER_M + 0.35 * DS_IN_MISS_CNY_PER_M;
-const DS_OUT_CNY_PER_M = 3.0;
-
-// Flagship commercial coding API reference (Claude Sonnet 4: $3/M in, $15/M out @ 7.2 CNY/USD, ~65% cache read)
-const FLAGSHIP_BLENDED_IN_CNY_PER_M = 8.64;
-const FLAGSHIP_OUT_CNY_PER_M = 108.0;
-
-interface DeepSeekUsage {
+interface MainOrchestratorUsage {
   responses: number;
   inputMissTokens: number;
   cacheHitTokens: number;
@@ -61,28 +56,85 @@ interface DirectRwkvUsage {
   toolCalls: number;
 }
 
+interface GenericTeacherEndpoint {
+  baseUrl: string;
+  modelId: string;
+  apiKey: string;
+  contextWindow: number;
+  maxTokens: number;
+}
+
+type OrchestratorVariant = "teacher" | "chat" | "reasoner";
+
+const DS_PROVIDER_ID = "deepseek-main";
+const TEACHER_PROVIDER_ID = "teacher";
+
+function readKeyFile(file: string): string {
+  if (!existsSync(file)) return "";
+  let raw: string;
+  try {
+    raw = readFileSync(file, "utf8");
+  } catch {
+    return "";
+  }
+  if (file.endsWith(".env.local") || file.includes(".env")) {
+    const m = /^(?:DEEPSEEK_API_KEY|TEACHER_API_KEY)=(.+)$/m.exec(raw);
+    if (m?.[1]) return m[1].trim().replace(/^['"]|['"]$/g, "");
+  }
+  return raw.trim();
+}
+
+function resolveGenericTeacherEndpoint(env: NodeJS.ProcessEnv = process.env): GenericTeacherEndpoint | undefined {
+  const baseUrlRaw = env.TEACHER_BASE_URL?.trim();
+  const modelId = env.TEACHER_MODEL?.trim();
+  if (!baseUrlRaw || !modelId) return undefined;
+  const kind = (env.TEACHER_KIND?.trim() || "qwen").toLowerCase();
+  if (kind === "deepseek") return undefined;
+  const baseUrl = baseUrlRaw.replace(/\/+$/, "");
+  const keyFile = env.TEACHER_API_KEY_FILE?.trim();
+  const apiKey = env.TEACHER_API_KEY?.trim() || (keyFile ? readKeyFile(keyFile) : "") || "rwkv-local";
+  const contextWindow = envInteger(env, "TEACHER_CONTEXT_WINDOW", 131072, 1024);
+  const rawMaxTokens = envInteger(env, "TEACHER_MAX_TOKENS", 16384, 1);
+  const maxTokens = rawMaxTokens >= contextWindow ? Math.max(1024, Math.floor(contextWindow / 4)) : rawMaxTokens;
+  return { baseUrl, modelId, apiKey, contextWindow, maxTokens };
+}
+
+function createGenericTeacherModel(cfg: GenericTeacherEndpoint): Model<"openai-completions"> {
+  return {
+    id: cfg.modelId,
+    name: `${cfg.modelId} (主规划)`,
+    provider: TEACHER_PROVIDER_ID,
+    api: "openai-completions",
+    baseUrl: cfg.baseUrl,
+    reasoning: true,
+    input: ["text"],
+    contextWindow: cfg.contextWindow,
+    maxTokens: cfg.maxTokens,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    compat: {
+      supportsStore: false,
+      supportsDeveloperRole: false,
+      supportsReasoningEffort: false,
+      supportsStrictMode: false,
+      maxTokensField: "max_tokens",
+    },
+  };
+}
+
 function resolveDeepSeekApiKey(env: NodeJS.ProcessEnv = process.env): string {
-  const direct = env.DEEPSEEK_API_KEY?.trim() || env.TEACHER_API_KEY?.trim() || env.RWKV_WEB_API_KEY?.trim();
+  const teacherIsCustom = Boolean(resolveGenericTeacherEndpoint(env));
+  const direct = env.DEEPSEEK_API_KEY?.trim()
+    || (!teacherIsCustom ? env.TEACHER_API_KEY?.trim() : "")
+    || env.RWKV_WEB_API_KEY?.trim();
   if (direct) return direct;
   const candidates = [
-    env.TEACHER_API_KEY_FILE?.trim(),
+    !teacherIsCustom ? env.TEACHER_API_KEY_FILE?.trim() : undefined,
     join(homedir(), ".config/rwkv-pi/deepseek.key"),
     join(homedir(), ".config/rwkv-pi-paid-pilot/deepseek.key"),
   ].filter((p): p is string => Boolean(p));
   for (const file of candidates) {
-    if (!existsSync(file)) continue;
-    let raw: string;
-    try {
-      raw = readFileSync(file, "utf8");
-    } catch {
-      continue;
-    }
-    if (file.endsWith(".env.local") || file.includes(".env")) {
-      const m = /^DEEPSEEK_API_KEY=(.+)$/m.exec(raw);
-      if (m?.[1]) return m[1].trim().replace(/^['"]|['"]$/g, "");
-    } else if (raw.trim()) {
-      return raw.trim();
-    }
+    const key = readKeyFile(file);
+    if (key) return key;
   }
   return "";
 }
@@ -98,8 +150,6 @@ function resolveSubagentDataDir(env: NodeJS.ProcessEnv = process.env): string {
   mkdirSync(fallback, { recursive: true });
   return realpathSync(fallback);
 }
-
-const DS_PROVIDER_ID = "rwkv-deepseek";
 
 function createDeepSeekModels(baseUrl: string): { chat: Model<"openai-completions">; reasoner: Model<"openai-completions"> } {
   const common = {
@@ -141,12 +191,6 @@ function fmtTok(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
   return String(n);
-}
-
-function fmtCny(cny: number): string {
-  if (cny < 0.01 && cny > 0) return `¥${cny.toFixed(4)}`;
-  if (cny < 1) return `¥${cny.toFixed(4)}`;
-  return `¥${cny.toFixed(2)}`;
 }
 
 function pct(part: number, total: number): string {
@@ -196,17 +240,39 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
   const deepseekBaseUrl = (process.env.DEEPSEEK_BASE_URL?.trim() || "https://api.deepseek.com/v1").replace(/\/+$/, "");
   const dsModels = createDeepSeekModels(deepseekBaseUrl);
   const initialApiKey = resolveDeepSeekApiKey();
+  const initialTeacher = resolveGenericTeacherEndpoint();
 
   let enabled = false;
-  let activeDsVariant: "chat" | "reasoner" = "chat";
-  let providerRegistered = false;
+  let activeVariant: OrchestratorVariant = initialTeacher ? "teacher" : "chat";
+  let teacherEndpoint: GenericTeacherEndpoint | undefined = initialTeacher;
+  let teacherModel: Model<"openai-completions"> | undefined = initialTeacher ? createGenericTeacherModel(initialTeacher) : undefined;
+  let dsProviderRegistered = false;
+  let teacherProviderRegistered = false;
   let toolsRegistered = false;
 
-  // Pre-register passive provider metadata at load time when key is present so pi's async
-  // credential snapshot (`hasConfiguredAuth`) is already ready when `/rwkv-subagent` is invoked.
-  // Default model, tools, and prompts remain 100% pure RWKV with zero DeepSeek traffic until enabled.
-  if (initialApiKey) {
-    providerRegistered = true;
+  function registerTeacherProvider(cfg: GenericTeacherEndpoint) {
+    teacherEndpoint = cfg;
+    teacherModel = createGenericTeacherModel(cfg);
+    if (teacherProviderRegistered) return;
+    teacherProviderRegistered = true;
+    pi.registerProvider(createProvider({
+      id: TEACHER_PROVIDER_ID,
+      name: `Teacher (${cfg.modelId})`,
+      baseUrl: cfg.baseUrl,
+      models: [teacherModel],
+      api: openAICompletionsApi(),
+      auth: {
+        apiKey: {
+          name: "Teacher API Key",
+          resolve: async () => ({ auth: { apiKey: resolveGenericTeacherEndpoint()?.apiKey || cfg.apiKey } }),
+        },
+      },
+    }));
+  }
+
+  function registerDeepSeekProvider(apiKey: string) {
+    if (dsProviderRegistered) return;
+    dsProviderRegistered = true;
     pi.registerProvider(createProvider({
       id: DS_PROVIDER_ID,
       name: "DeepSeek (Orchestrator)",
@@ -216,20 +282,40 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
       auth: {
         apiKey: {
           name: "DeepSeek API Key",
-          resolve: async () => ({ auth: { apiKey: resolveDeepSeekApiKey() || initialApiKey } }),
+          resolve: async () => ({ auth: { apiKey: resolveDeepSeekApiKey() || apiKey } }),
         },
       },
     }));
   }
+
+  // Pre-register passive provider metadata at load time when configured so pi's async
+  // credential snapshot (`hasConfiguredAuth`) is already ready when `/rwkv-subagent` is invoked.
+  // Default model, tools, and prompts remain 100% pure RWKV unless explicitly enabled or RWKV_SUBAGENT_AUTO is set.
+  if (initialTeacher) registerTeacherProvider(initialTeacher);
+  if (initialApiKey) registerDeepSeekProvider(initialApiKey);
+
   let baselineRwkvTools: string[] | undefined;
   let manager: SubagentManager | undefined;
   let lastCtx: ExtensionContext | undefined;
   let subagentsCountAtTurnStart = 0;
+  let batchRunsAtTurnStart = 0;
 
   const plan = new SubagentPlan();
   const reviewed = new Map<string, string>();
-  const dsUsage: DeepSeekUsage = { responses: 0, inputMissTokens: 0, cacheHitTokens: 0, outputTokens: 0, readToolCalls: 0 };
+  const mainUsage: MainOrchestratorUsage = { responses: 0, inputMissTokens: 0, cacheHitTokens: 0, outputTokens: 0, readToolCalls: 0 };
   const directRwkv: DirectRwkvUsage = { responses: 0, inputTokens: 0, outputTokens: 0, toolCalls: 0 };
+  const batchHistory: Array<{ id: string; summary: BatchGenerateSummary }> = [];
+  let activeBatchStatus = "";
+
+  function activeMainModelId(): string {
+    if (activeVariant === "teacher") return teacherModel?.id ?? resolveGenericTeacherEndpoint()?.modelId ?? "teacher";
+    return activeVariant === "reasoner" ? "deepseek-reasoner" : "deepseek-chat";
+  }
+
+  function activeMainLabel(): string {
+    const id = activeMainModelId();
+    return activeVariant === "teacher" ? `${id} (自有卡)` : id;
+  }
 
   function computeMetrics() {
     const subs = manager?.list() ?? [];
@@ -246,52 +332,40 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
         removedLines += a.removedLines ?? 0;
       }
     }
-    const totalRwkvResponses = directRwkv.responses + subResponses;
-    const totalRwkvIn = directRwkv.inputTokens + subIn;
-    const totalRwkvOut = directRwkv.outputTokens + subOut;
-    const totalRwkvTools = directRwkv.toolCalls + subTools;
+    let batchResponses = 0, batchIn = 0, batchOut = 0, batchTools = 0;
+    for (const b of batchHistory) {
+      batchResponses += b.summary.total;
+      batchIn += b.summary.totalInputTokens;
+      batchOut += b.summary.totalOutputTokens;
+      batchTools += b.summary.succeeded;
+      appliedFiles += b.summary.writtenFiles.length;
+      addedLines += b.summary.totalAddedLines;
+    }
+    const totalRwkvResponses = directRwkv.responses + subResponses + batchResponses;
+    const totalRwkvIn = directRwkv.inputTokens + subIn + batchIn;
+    const totalRwkvOut = directRwkv.outputTokens + subOut + batchOut;
+    const totalRwkvTools = directRwkv.toolCalls + subTools + batchTools;
 
-    const totalTools = totalRwkvTools + dsUsage.readToolCalls;
-    const totalOut = totalRwkvOut + dsUsage.outputTokens;
-
-    const actualDsCny =
-      (dsUsage.inputMissTokens / 1_000_000) * DS_IN_MISS_CNY_PER_M +
-      (dsUsage.cacheHitTokens / 1_000_000) * DS_IN_HIT_CNY_PER_M +
-      (dsUsage.outputTokens / 1_000_000) * DS_OUT_CNY_PER_M;
-
-    const rwkvEquivalentDsCny =
-      (totalRwkvIn / 1_000_000) * DS_BLENDED_IN_CNY_PER_M +
-      (totalRwkvOut / 1_000_000) * DS_OUT_CNY_PER_M;
-
-    const soloDsCny = actualDsCny + rwkvEquivalentDsCny;
-    const savedDsCny = soloDsCny - actualDsCny;
-    const savedDsPct = soloDsCny > 0 ? (savedDsCny / soloDsCny) * 100 : 100;
-
-    const dsTotalIn = dsUsage.inputMissTokens + dsUsage.cacheHitTokens;
-    const soloFlagshipCny =
-      ((dsTotalIn + totalRwkvIn) / 1_000_000) * FLAGSHIP_BLENDED_IN_CNY_PER_M +
-      ((dsUsage.outputTokens + totalRwkvOut) / 1_000_000) * FLAGSHIP_OUT_CNY_PER_M;
-    const savedFlagshipCny = Math.max(0, soloFlagshipCny - actualDsCny);
-    const savedFlagshipPct = soloFlagshipCny > 0 ? (savedFlagshipCny / soloFlagshipCny) * 100 : 100;
+    const totalTools = totalRwkvTools + mainUsage.readToolCalls;
+    const totalOut = totalRwkvOut + mainUsage.outputTokens;
+    const mainTotalIn = mainUsage.inputMissTokens + mainUsage.cacheHitTokens;
 
     return {
       subs,
       subResponses, subIn, subOut, subTools,
       totalRwkvResponses, totalRwkvIn, totalRwkvOut, totalRwkvTools,
-      totalTools, totalOut,
+      totalTools, totalOut, mainTotalIn,
       appliedFiles, addedLines, removedLines,
-      actualDsCny, soloDsCny, savedDsCny, savedDsPct,
-      soloFlagshipCny, savedFlagshipCny, savedFlagshipPct,
     };
   }
 
   function refreshHud(ctx?: ExtensionContext) {
     if (inspector) {
-      const dsLabel = enabled
-        ? `主规划: ${activeDsVariant === "reasoner" ? "deepseek-reasoner" : "deepseek-chat"} ⇄ 子执行: RWKV-7 7.2B (${rwkvConfig.modelId})`
+      const modeLabel = enabled
+        ? `主规划: ${activeMainLabel()} ⇄ 子执行: RWKV (${rwkvConfig.modelId})`
         : "";
       inspector.syncSubagents(manager?.list() ?? [], {
-        modeLabel: dsLabel,
+        modeLabel,
         getDiff: manager ? (id) => manager!.diff(id, 6000) : undefined,
       });
     }
@@ -306,55 +380,62 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
     const running = m.subs.filter((a) => a.state === "running");
     const done = m.subs.filter((a) => a.state === "completed").length;
     const failed = m.subs.filter((a) => a.finishedAt && a.state !== "completed").length;
-    const activeAction = running[0]?.lastTool
-      ? `正在执行: ${running[0].name} → ${running[0].lastTool.slice(0, 58)}`
-      : m.subs.length
-        ? `子Agent累计: ${done} 完成${failed ? ` · ${failed} 异常` : ""}`
-        : "等待主Agent拆解规划并派发 RWKV 子任务…";
+    const batchDone = batchHistory.reduce((n, b) => n + b.summary.succeeded, 0);
+    const activeAction = activeBatchStatus
+      ? activeBatchStatus
+      : running[0]?.lastTool
+        ? `正在执行: ${running[0].name} → ${running[0].lastTool.slice(0, 58)}`
+        : m.subs.length || batchHistory.length
+          ? `子Agent: ${done}/${m.subs.length} 完成${failed ? ` · ${failed} 异常` : ""}${batchDone ? ` · 批量直出 ${batchDone} 项` : ""}`
+          : "等待主Agent拆解规划并派发 RWKV 任务…";
 
-    const dsName = activeDsVariant === "reasoner" ? "deepseek-reasoner" : "deepseek-chat";
+    const mainLabel = activeMainLabel();
     const lines = [
-      `┌─ ◆ /rwkv-subagent 已启用 │ 主规划: ${dsName} ⇄ 子执行: RWKV-7 7.2B (${rwkvConfig.modelId}) │ /rwkv-subagent off 切回纯RWKV`,
+      `┌─ ◆ /rwkv-subagent 已启用 │ 主规划: ${mainLabel} ⇄ 子执行: RWKV (${rwkvConfig.modelId}) │ /rwkv-subagent off 切回纯RWKV`,
       `│ 并发状态: ${running.length} 运行中 · ${done}/${m.subs.length} 完成 │ ${activeAction}`,
-      `│ 工作分担: 工具执行 RWKV ${m.totalRwkvTools}/${m.totalTools} (${pct(m.totalRwkvTools, m.totalTools)}) │ 代码写入 RWKV +${m.addedLines}/-${m.removedLines} 行 (${m.appliedFiles} 文件, 100%) │ 生成Token RWKV ${fmtTok(m.totalRwkvOut)} (${pct(m.totalRwkvOut, m.totalOut)})`,
-      `└─ 省钱账单: 实付 ${fmtCny(m.actualDsCny)} vs 纯DeepSeek独跑 ${fmtCny(m.soloDsCny)} → 省 ${fmtCny(m.savedDsCny)} (${m.savedDsPct.toFixed(1)}% · 千次省 ¥${(m.savedDsCny * 1000).toFixed(1)}) │ 对标Claude旗舰省 ${m.savedFlagshipPct.toFixed(1)}% (千次省 ¥${(m.savedFlagshipCny * 1000).toFixed(0)})`,
+      `└─ RWKV 工作量: 工具/任务 ${m.totalRwkvTools}/${m.totalTools} (${pct(m.totalRwkvTools, m.totalTools)}) │ 文件写入 +${m.addedLines}/-${m.removedLines} 行 (${m.appliedFiles} 文件) │ 生成Token ${fmtTok(m.totalRwkvOut)} (${pct(m.totalRwkvOut, m.totalOut)})`,
     ];
     ui.setWidget(WIDGET_KEY, lines, { placement: "aboveEditor" });
-    ui.setStatus(STATUS_KEY, `RWKV干活 ${pct(m.totalRwkvTools, m.totalTools)} · 已省 ${m.savedDsPct.toFixed(0)}%`);
+    ui.setStatus(STATUS_KEY, `RWKV干活 ${pct(m.totalRwkvTools, m.totalTools)} · 写入 ${m.appliedFiles} 文件 (+${m.addedLines}/-${m.removedLines}行)`);
   }
 
   function buildMarkdownReport(): string {
     const m = computeMetrics();
+    const mainLabel = activeMainLabel();
     const modeLabel = enabled
-      ? `DeepSeek (${activeDsVariant === "reasoner" ? "deepseek-reasoner" : "deepseek-chat"}) 主规划 + RWKV-7 7.2B (${rwkvConfig.modelId}) 并发子 Agent`
-      : `纯 RWKV-7 7.2B (${rwkvConfig.modelId}) 独立完成全部工作（零外部 API 调用）`;
+      ? `${mainLabel} 主规划 + RWKV (${rwkvConfig.modelId}) 并发执行`
+      : `纯 RWKV (${rwkvConfig.modelId}) 独立完成全部工作`;
 
-    const subLines = m.subs.length
-      ? m.subs.map((a) => {
-          const sec = a.startedAt ? Math.round(((a.finishedAt ?? Date.now()) - a.startedAt) / 1000) : 0;
-          const editTag = a.write ? ` | 改动 +${a.addedLines ?? 0}/-${a.removedLines ?? 0} 行${a.applied ? " (已合入)" : ""}` : " | 只读核查";
-          return `- \`${a.id}\` **${a.name}** [${a.state}]：${a.requests} 轮推理 · ${a.toolCalls} 次工具 · 输入 ${fmtTok(a.work.inputTokens)} / 输出 ${fmtTok(a.work.outputTokens)} tok · ${sec}s${editTag}`;
-        }).join("\n")
-      : "- （尚未派发子 Agent，所有任务均由主 RWKV 直接执行）";
+    const batchLines = batchHistory.map((b) => {
+      const s = b.summary;
+      const filesTag = s.writtenFiles.length ? ` | 写入 ${s.writtenFiles.length} 文件 (+${s.totalAddedLines} 行)` : " | 内存返回";
+      return `- \`${b.id}\` **并发批量直出** [${s.succeeded}/${s.total} 成功]：输入 ${fmtTok(s.totalInputTokens)} / 输出 ${fmtTok(s.totalOutputTokens)} tok · ${(s.elapsedMs / 1000).toFixed(1)}s (${s.aggregateTokPerSec} tok/s)${filesTag}`;
+    });
+    const detailLines = [
+      ...batchLines,
+      ...m.subs.map((a) => {
+        const sec = a.startedAt ? Math.round(((a.finishedAt ?? Date.now()) - a.startedAt) / 1000) : 0;
+        const editTag = a.write ? ` | 改动 +${a.addedLines ?? 0}/-${a.removedLines ?? 0} 行${a.applied ? " (已合入)" : ""}` : " | 只读核查";
+        return `- \`${a.id}\` **${a.name}** [${a.state}]：${a.requests} 轮推理 · ${a.toolCalls} 次工具 · 输入 ${fmtTok(a.work.inputTokens)} / 输出 ${fmtTok(a.work.outputTokens)} tok · ${sec}s${editTag}`;
+      }),
+    ];
+    const subLines = detailLines.length
+      ? detailLines.join("\n")
+      : "- （尚未派发子任务，所有工作均由主 RWKV 直接执行）";
 
     return [
-      `### ◆ RWKV 工作量分担与成本节省报告`,
+      `### ◆ RWKV 工作量分担报告`,
       `- **当前模式**：${modeLabel}`,
       ``,
-      `| 维度 | RWKV-7 7.2B (自有卡 ¥0) | DeepSeek 主规划 | RWKV 承担占比 |`,
+      `| 维度 | RWKV 执行 | ${mainLabel} 主规划 | RWKV 承担占比 |`,
       `| :--- | :---: | :---: | :---: |`,
-      `| **工具执行次数** (读写/编辑/单测) | **${m.totalRwkvTools} 次** | ${dsUsage.readToolCalls} 次 (仅只读) | **${pct(m.totalRwkvTools, m.totalTools)}** |`,
-      `| **模型推理轮数** | **${m.totalRwkvResponses} 轮** | ${dsUsage.responses} 轮 | **${pct(m.totalRwkvResponses, m.totalRwkvResponses + dsUsage.responses)}** |`,
-      `| **处理上下文输入 Token** | **${fmtTok(m.totalRwkvIn)}** | ${fmtTok(dsUsage.inputMissTokens + dsUsage.cacheHitTokens)} (缓存命中 ${fmtTok(dsUsage.cacheHitTokens)}) | **${pct(m.totalRwkvIn, m.totalRwkvIn + dsUsage.inputMissTokens + dsUsage.cacheHitTokens)}** |`,
-      `| **生成输出 Token** (含思考与代码) | **${fmtTok(m.totalRwkvOut)}** | ${fmtTok(dsUsage.outputTokens)} | **${pct(m.totalRwkvOut, m.totalOut)}** |`,
-      `| **落盘代码修改** | **${m.appliedFiles} 个文件 (+${m.addedLines} / -${m.removedLines} 行)** | 0 行 (严禁代写) | **100.0%** |`,
+      `| **工具 / 批量任务执行** | **${m.totalRwkvTools} 次** | ${mainUsage.readToolCalls} 次 (仅只读) | **${pct(m.totalRwkvTools, m.totalTools)}** |`,
+      `| **模型推理轮数** | **${m.totalRwkvResponses} 轮** | ${mainUsage.responses} 轮 | **${pct(m.totalRwkvResponses, m.totalRwkvResponses + mainUsage.responses)}** |`,
+      `| **处理上下文输入 Token** | **${fmtTok(m.totalRwkvIn)}** | ${fmtTok(m.mainTotalIn)} (缓存命中 ${fmtTok(mainUsage.cacheHitTokens)}) | **${pct(m.totalRwkvIn, m.totalRwkvIn + m.mainTotalIn)}** |`,
+      `| **生成输出 Token** (含思考与产出) | **${fmtTok(m.totalRwkvOut)}** | ${fmtTok(mainUsage.outputTokens)} | **${pct(m.totalRwkvOut, m.totalOut)}** |`,
+      `| **落盘文件修改** | **${m.appliedFiles} 个文件 (+${m.addedLines} / -${m.removedLines} 行)** | 0 行 (严禁代写) | **100.0%** |`,
       ``,
-      `#### ★ 真实 API 费用对比与节省测算`,
-      `- **本会话实付 API 成本**：**${fmtCny(m.actualDsCny)}**（RWKV 跑在自有显卡，边际 API 费为 \`¥0\`）`,
-      `- **对比 ① · 纯 DeepSeek V3.2 官方 API 独跑**：预估 **${fmtCny(m.soloDsCny)}** → 已省 **${fmtCny(m.savedDsCny)}（节省 ${m.savedDsPct.toFixed(1)}%，每 1,000 次同类任务省 ¥${(m.savedDsCny * 1000).toFixed(2)}）**`,
-      `- **对比 ② · 海外旗舰 Claude Sonnet 4 API 独跑**：预估 **${fmtCny(m.soloFlagshipCny)}** → 已省 **${fmtCny(m.savedFlagshipCny)}（节省 ${m.savedFlagshipPct.toFixed(1)}%，每 1,000 次同类任务省 ¥${(m.savedFlagshipCny * 1000).toFixed(0)}）**`,
-      ``,
-      `#### ❖ RWKV 子 Agent 执行明细`,
+      `#### ❖ RWKV 执行明细`,
       subLines,
     ].join("\n");
   }
@@ -403,21 +484,84 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
     toolsRegistered = true;
 
     pi.registerTool({
+      name: "rwkv_batch_generate",
+      label: "RWKV 并发批量直出",
+      defaultActive: false,
+      promptSnippet: "Generate up to 64 files/HTML pages/docs in parallel via single-shot RWKV calls (zero bash loops)",
+      description: "高并发单步直调 RWKV 批量生成文件或文本（如批量转 HTML 幻灯片、文档章节、独立代码文件、并行文本摘要）。零多轮 bash 循环与 JSON 转义截断，支持一次 1–64 项并发执行并直接写入工作区（write=true 默认）或返回内容（write=false）。",
+      parameters: Type.Object({
+        sharedSystemPrompt: Type.Optional(Type.String({ description: "所有子项共享的系统提示词（如统一视觉配色、排版模板与输出规范），利于 RWKV 前缀缓存加速。" })),
+        write: Type.Optional(Type.Boolean({ description: "默认 true，自动清洗并直接写入每项的 path；false 则不落盘直接返回各子项文本。" })),
+        concurrency: Type.Optional(Type.Integer({ minimum: 1, maximum: 64, description: "并发度，默认取 RWKV_SUBAGENT_CONCURRENCY（上限 64）。" })),
+        timeoutSeconds: Type.Optional(Type.Integer({ minimum: 10, maximum: 600, description: "单项超时秒数，默认 240。" })),
+        tasks: Type.Array(Type.Object({
+          name: Type.Optional(Type.String({ description: "易读名称（如 slide_01）。" })),
+          path: Type.Optional(Type.String({ description: "相对工作区的输出路径（write=true 时必填，如 slides/slide_01.html）。" })),
+          prompt: Type.String({ description: "完整自包含的生成指令与源素材内容。" }),
+          systemPrompt: Type.Optional(Type.String({ description: "单项补充系统提示词。" })),
+          format: Type.Optional(Type.Union([Type.Literal("html"), Type.Literal("markdown"), Type.Literal("code"), Type.Literal("raw")])),
+          maxTokens: Type.Optional(Type.Integer({ minimum: 256, maximum: 16384 })),
+          temperature: Type.Optional(Type.Number({ minimum: 0, maximum: 1.5 })),
+        }), { minItems: 1, maxItems: 64 }),
+      }),
+      async execute(_id, params, signal, onUpdate, ctx) {
+        const batchId = `batch-${batchHistory.length + 1}`;
+        activeBatchStatus = `批量直出 ${batchId}: 0/${params.tasks.length} 完成…`;
+        refreshHud(ctx);
+        try {
+          const summary = await runRwkvBatchGenerate(ctx.cwd || hostCwd, rwkvConfig, params, {
+            signal,
+            maxConcurrency: subagentLimits().concurrency,
+            onItemComplete: (item, done, total) => {
+              activeBatchStatus = `批量直出 ${batchId}: ${done}/${total} 完成 (${item.name}: ${item.status === "ok" ? `${item.outputTokens}tok` : "err"})`;
+              scheduleHudRefresh(ctx, done === total);
+              onUpdate?.({
+                content: [{ type: "text", text: `${batchId}: ${done}/${total} — ${item.name} [${item.status}] ${item.path ?? ""} (${item.lines} 行, ${item.outputTokens} tok, ${(item.elapsedMs / 1000).toFixed(1)}s)` }],
+                details: undefined,
+              });
+            },
+          });
+          batchHistory.push({ id: batchId, summary });
+          if (typeof pi.appendUsage === "function" && (summary.totalInputTokens > 0 || summary.totalOutputTokens > 0)) {
+            pi.appendUsage({
+              kind: "subagent",
+              provider: "rwkv",
+              model: rwkvConfig.modelId,
+              usage: {
+                input: summary.totalInputTokens,
+                output: summary.totalOutputTokens,
+                cacheRead: 0,
+                cacheWrite: 0,
+                totalTokens: summary.totalInputTokens + summary.totalOutputTokens,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+              },
+              note: `${batchId} rwkv_batch_generate (${summary.succeeded}/${summary.total} ok)`,
+            });
+          }
+          return jsonResult({ batchId, ...summary });
+        } finally {
+          activeBatchStatus = "";
+          refreshHud(ctx);
+        }
+      },
+    });
+
+    pi.registerTool({
       name: "subagent_plan",
       label: "规划 RWKV 子任务",
       defaultActive: false,
-      promptSnippet: "Record concrete parallel Chinese steps for RWKV-7 7.2B subagents",
-      description: "制定简洁目标与交给 RWKV-7 7.2B 子 Agent 执行的具体中文步骤。明确标记 write（写代码/跑测试设为 true，纯分析设为 false）。无依赖步骤将并发启动。",
+      promptSnippet: "Record concrete parallel Chinese steps for RWKV subagents",
+      description: `制定简洁目标与交给 RWKV 子 Agent 执行的具体中文步骤（1–${MAX_PLAN_STEPS} 步）。明确标记 write（写文件/改代码/跑命令设为 true，纯分析设为 false）。无依赖步骤将并发启动。`,
       parameters: Type.Object({
         goal: Type.String(),
         steps: Type.Array(Type.Object({
           name: Type.String(),
-          task: Type.String({ description: "完整清晰的中文指令：指明相对路径、修复目标与单测验收命令。" }),
+          task: Type.String({ description: "完整清晰的中文指令：指明相对路径、产出内容或目标要求以及验收方式。" }),
           write: Type.Boolean(),
           dependsOn: Type.Optional(Type.Array(Type.String())),
           maxRequests: Type.Optional(Type.Integer({ minimum: 1 })),
           timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1 })),
-        }), { minItems: 1, maxItems: 16 }),
+        }), { minItems: 1, maxItems: MAX_PLAN_STEPS }),
       }),
       async execute(_id, params, _signal, _update, ctx) {
         const p = plan.set(params.goal, params.steps, getManager(ctx).list());
@@ -430,9 +574,9 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
       name: "subagent_start",
       label: "启动 RWKV 子 Agent",
       defaultActive: false,
-      description: "并发派发 subagent_plan 中已就绪的步骤（省略 steps 则派发全部就绪步骤）。每个写步骤在独立 bwrap 沙盒副本中由 RWKV-7 7.2B 执行。",
-      promptSnippet: "Dispatch parallel RWKV-7 7.2B subagents in isolated sandboxes",
-      parameters: Type.Object({ steps: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 16 })) }),
+      description: "并发派发 subagent_plan 中已就绪的步骤（省略 steps 则派发全部就绪步骤）。每个写步骤在独立 bwrap 沙盒副本中由 RWKV 并发执行。",
+      promptSnippet: "Dispatch parallel RWKV subagents in isolated sandboxes",
+      parameters: Type.Object({ steps: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: MAX_PLAN_STEPS })) }),
       async execute(_id, params, _signal, _update, ctx) {
         const m = getManager(ctx);
         const steps = plan.prepare(params.steps, m.list());
@@ -497,7 +641,7 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
         const agent = m.list([params.id])[0]!;
         if (!agent.finishedAt) throw new Error("请先通过 subagent_wait 等待该子任务完成。");
         const fullDiff = m.diff(params.id, Infinity);
-        reviewed.set(params.id, fullDiff);
+        reviewed.set(params.id, sha256(fullDiff));
         const displayDiff = fullDiff.length > 12000 ? `${fullDiff.slice(0, 12000)}\n… diff truncated (${fullDiff.length} chars)` : fullDiff;
         return { content: [{ type: "text" as const, text: displayDiff }], details: undefined };
       },
@@ -512,13 +656,34 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
       parameters: Type.Object({ id: Type.String(), files: Type.Optional(Type.Array(Type.String())) }),
       async execute(_id, params, _signal, _update, ctx) {
         const m = getManager(ctx);
-        if (!reviewed.has(params.id) || reviewed.get(params.id) !== m.diff(params.id, Infinity)) {
+        if (!reviewed.has(params.id) || reviewed.get(params.id) !== sha256(m.diff(params.id, Infinity))) {
           throw new Error("请先调用 subagent_diff 审查最新补丁后再执行 subagent_apply。");
         }
         const applied = m.apply(params.id, params.files);
         reviewed.delete(params.id);
         refreshHud(ctx);
         return jsonResult(applied);
+      },
+    });
+
+    pi.registerTool({
+      name: "subagent_reject",
+      label: "打回 RWKV 子 Agent 补丁",
+      defaultActive: false,
+      promptSnippet: "Reject an unapplied write step so it can be re-dispatched cleanly",
+      description: "将审查未通过、尚未合入的写步骤标记为打回，随后可直接调用 subagent_start 重新派发该步，无需清空整份计划。",
+      parameters: Type.Object({ step: Type.String({ description: "subagent_plan 中的步骤名。" }) }),
+      async execute(_id, params, _signal, _update, ctx) {
+        const m = getManager(ctx);
+        const execId = plan.current?.executions[params.step];
+        if (!execId) throw new Error(`当前计划中未找到步骤 "${params.step}" 的执行记录。`);
+        const agent = m.list([execId])[0]!;
+        if (!agent.finishedAt) throw new Error(`请先等待或取消 ${execId} 再打回步骤 "${params.step}"。`);
+        if (agent.applied) throw new Error(`步骤 "${params.step}" (${execId}) 已合入主工作区，请用新计划步骤做后续修改。`);
+        plan.reject(params.step);
+        reviewed.delete(execId);
+        refreshHud(ctx);
+        return jsonResult({ rejected: params.step, previousId: execId, next: "可直接调用 subagent_start 重派该步骤，或调用 subagent_plan 调整指令。" });
       },
     });
 
@@ -551,38 +716,38 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
     }
   }
 
-  async function enableMode(variant: "chat" | "reasoner", ctx: ExtensionContext): Promise<boolean> {
+  function defaultVariant(): OrchestratorVariant {
+    return resolveGenericTeacherEndpoint() ? "teacher" : "chat";
+  }
+
+  async function enableMode(variant: OrchestratorVariant, ctx: ExtensionContext): Promise<boolean> {
     lastCtx = ctx;
-    const apiKey = resolveDeepSeekApiKey();
-    if (!apiKey) {
-      ctx.ui.notify("未找到 DEEPSEEK_API_KEY（请设置环境变量或在 RWKV-SearchReader/.env.local 中配置）。", "error");
-      return false;
+    let targetModel: Model<"openai-completions">;
+    if (variant === "teacher") {
+      const cfg = resolveGenericTeacherEndpoint();
+      if (!cfg) {
+        ctx.ui.notify("未配置主规划模型（请设置 TEACHER_BASE_URL 与 TEACHER_MODEL，例如 Qwen4-35B-A3B-Q8_0）。", "error");
+        return false;
+      }
+      registerTeacherProvider(cfg);
+      targetModel = teacherModel!;
+    } else {
+      const apiKey = resolveDeepSeekApiKey();
+      if (!apiKey) {
+        ctx.ui.notify("未找到 DEEPSEEK_API_KEY（可配置 DEEPSEEK_API_KEY，或设置 TEACHER_BASE_URL + TEACHER_MODEL 使用 Qwen4 等自有主模型）。", "error");
+        return false;
+      }
+      registerDeepSeekProvider(apiKey);
+      targetModel = variant === "reasoner" ? dsModels.reasoner : dsModels.chat;
     }
     if (!baselineRwkvTools) {
       baselineRwkvTools = pi.getActiveTools().filter((t) => !CONTROL_TOOLS.has(t));
     }
-    if (!providerRegistered) {
-      providerRegistered = true;
-      pi.registerProvider(createProvider({
-        id: DS_PROVIDER_ID,
-        name: "DeepSeek (Orchestrator)",
-        baseUrl: deepseekBaseUrl,
-        models: [dsModels.chat, dsModels.reasoner],
-        api: openAICompletionsApi(),
-        auth: {
-          apiKey: {
-            name: "DeepSeek API Key",
-            resolve: async () => ({ auth: { apiKey } }),
-          },
-        },
-      }));
-    }
     ensureSubagentToolsRegistered();
-    activeDsVariant = variant;
-    const targetModel = variant === "reasoner" ? dsModels.reasoner : dsModels.chat;
+    activeVariant = variant;
     const ok = await pi.setModel(targetModel);
     if (!ok) {
-      ctx.ui.notify(`切换到 ${targetModel.id} 失败，请检查 DeepSeek 密钥配置。`, "error");
+      ctx.ui.notify(`切换到 ${targetModel.id} 失败，请检查模型服务或密钥配置。`, "error");
       return false;
     }
     const readSubset = (baselineRwkvTools ?? ["read"]).filter((t) => READ_TOOLS.has(t));
@@ -590,7 +755,7 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
     enabled = true;
     refreshHud(ctx);
     ctx.ui.notify(
-      `已开启 /rwkv-subagent 协同模式：主规划=${targetModel.id}，执行子Agent=RWKV-7 7.2B (${rwkvConfig.modelId})。输入 /rwkv-subagent off 随时切回纯 RWKV。`,
+      `已开启 /rwkv-subagent 协同模式：主规划=${targetModel.id}，执行子Agent=RWKV (${rwkvConfig.modelId})。输入 /rwkv-subagent off 随时切回纯 RWKV。`,
       "info",
     );
     return true;
@@ -605,11 +770,11 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
       pi.setActiveTools(baselineRwkvTools);
     }
     refreshHud(ctx);
-    ctx.ui.notify(`已关闭 /rwkv-subagent：恢复纯 RWKV-7 7.2B (${rwkvConfig.modelId}) 独立完成全部工作（零 DeepSeek 调用）。`, "info");
+    ctx.ui.notify(`已关闭 /rwkv-subagent：恢复纯 RWKV (${rwkvConfig.modelId}) 独立完成全部工作（零主规划模型调用）。`, "info");
   }
 
   pi.registerCommand("rwkv-subagent", {
-    description: "开启/关闭 DeepSeek 主规划 + RWKV-7 7.2B 并发子Agent模式，或查看工作量与省钱账单 (on|off|reasoner|cost)",
+    description: "开启/关闭主规划模型 (Qwen4/Teacher 或 DeepSeek) + RWKV 并发模式，或查看工作量 (on|off|teacher|qwen|chat|reasoner|status)",
     handler: async (rawArgs, ctx) => {
       lastCtx = ctx;
       const arg = (rawArgs ?? "").trim().toLowerCase();
@@ -621,20 +786,28 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
         pi.sendMessage({ customType: "rwkv-subagent-report", content: buildMarkdownReport(), display: true });
         return;
       }
+      if (arg === "teacher" || arg === "qwen" || arg === "qwen4") {
+        await enableMode("teacher", ctx);
+        return;
+      }
       if (arg === "reasoner" || arg === "r1") {
         await enableMode("reasoner", ctx);
         return;
       }
-      if (arg === "on" || arg === "enable" || arg === "chat") {
+      if (arg === "chat") {
         await enableMode("chat", ctx);
+        return;
+      }
+      if (arg === "on" || arg === "enable") {
+        await enableMode(defaultVariant(), ctx);
         return;
       }
       // Bare `/rwkv-subagent`: toggle ON if currently OFF; if already ON, show report + toggle hint
       if (!enabled) {
-        await enableMode("chat", ctx);
+        await enableMode(defaultVariant(), ctx);
       } else {
         pi.sendMessage({ customType: "rwkv-subagent-report", content: buildMarkdownReport(), display: true });
-        ctx.ui.notify("当前已处于 /rwkv-subagent 模式（输 /rwkv-subagent off 切回纯 RWKV，输 /rwkv-subagent reasoner 切换深度思考主模型）。", "info");
+        ctx.ui.notify("当前已处于 /rwkv-subagent 模式（输 /rwkv-subagent off 切回纯 RWKV，或 teacher/chat/reasoner 切换主规划模型）。", "info");
       }
     },
   });
@@ -643,10 +816,12 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
   async function maybeAutoEnable(ctx: ExtensionContext): Promise<void> {
     if (autoApplied) return;
     const auto = process.env.RWKV_SUBAGENT_AUTO?.trim().toLowerCase();
-    if (auto === "1" || auto === "on" || auto === "chat" || auto === "reasoner") {
-      autoApplied = true;
-      await enableMode(auto === "reasoner" ? "reasoner" : "chat", ctx);
-    }
+    if (!auto || auto === "0" || auto === "off" || auto === "false") return;
+    autoApplied = true;
+    if (auto === "reasoner" || auto === "r1") await enableMode("reasoner", ctx);
+    else if (auto === "chat") await enableMode("chat", ctx);
+    else if (auto === "teacher" || auto === "qwen" || auto === "qwen4") await enableMode("teacher", ctx);
+    else if (auto === "1" || auto === "on" || auto === "true") await enableMode(defaultVariant(), ctx);
   }
 
   pi.on("session_start", async (_event, ctx) => {
@@ -665,21 +840,23 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
       reviewed.clear();
     }
     subagentsCountAtTurnStart = manager?.list().length ?? 0;
+    batchRunsAtTurnStart = batchHistory.length;
     const liveTools = pi.getActiveTools();
     if (event?.systemPromptOptions && Array.isArray(event.systemPromptOptions.selectedTools)) {
       event.systemPromptOptions.selectedTools = liveTools;
     }
     if (!enabled) return;
     const basePrompt = typeof event?.systemPrompt === "string" ? event.systemPrompt : "";
+    const suffix = buildDelegationPromptSuffix(activeMainModelId(), rwkvConfig.modelId);
     return {
-      systemPrompt: basePrompt ? `${basePrompt}\n\n${DELEGATION_PROMPT_SUFFIX}` : DELEGATION_PROMPT_SUFFIX,
+      systemPrompt: basePrompt ? `${basePrompt}\n\n${suffix}` : suffix,
     };
   });
 
   pi.on("tool_call", (event) => {
     if (!enabled) return;
     if (!READ_TOOLS.has(event.toolName) && !CONTROL_TOOLS.has(event.toolName)) {
-      return { block: true, reason: "/rwkv-subagent 模式下主模型仅负责只读定位与审查；请调用 subagent_plan / subagent_start 派发给 RWKV-7 7.2B 执行修改与测试。" };
+      return { block: true, reason: `/rwkv-subagent 模式下主模型仅负责只读定位、规划与审查；请调用 subagent_plan / subagent_start 派发给 RWKV (${rwkvConfig.modelId}) 并发执行。` };
     }
   });
 
@@ -688,11 +865,14 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
     const msg: any = event.message;
     if (msg?.role !== "assistant") return;
     const usage = msg.usage ?? {};
-    if (msg.provider === DS_PROVIDER_ID) {
-      dsUsage.responses++;
-      if (Number.isSafeInteger(usage.input) && usage.input > 0) dsUsage.inputMissTokens += usage.input;
-      if (Number.isSafeInteger(usage.cacheRead) && usage.cacheRead > 0) dsUsage.cacheHitTokens += usage.cacheRead;
-      if (Number.isSafeInteger(usage.output) && usage.output > 0) dsUsage.outputTokens += usage.output;
+    if (msg.provider === DS_PROVIDER_ID || msg.provider === TEACHER_PROVIDER_ID) {
+      mainUsage.responses++;
+      const inMiss = Number.isSafeInteger(usage.input) && usage.input > 0 ? usage.input : 0;
+      const cacheHit = Number.isSafeInteger(usage.cacheRead) && usage.cacheRead > 0 ? usage.cacheRead : 0;
+      const outTok = Number.isSafeInteger(usage.output) && usage.output > 0 ? usage.output : 0;
+      mainUsage.inputMissTokens += inMiss;
+      mainUsage.cacheHitTokens += cacheHit;
+      mainUsage.outputTokens += outTok;
     } else if (msg.provider === "rwkv") {
       directRwkv.responses++;
       for (const k of ["input", "cacheRead", "cacheWrite"]) {
@@ -706,8 +886,8 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
   pi.on("tool_execution_end", (event, ctx) => {
     lastCtx = ctx;
     if (CONTROL_TOOLS.has(event.toolName)) return;
-    if (enabled || ctx.model?.provider === DS_PROVIDER_ID) {
-      if (READ_TOOLS.has(event.toolName)) dsUsage.readToolCalls++;
+    if (enabled || ctx.model?.provider === DS_PROVIDER_ID || ctx.model?.provider === TEACHER_PROVIDER_ID) {
+      if (READ_TOOLS.has(event.toolName)) mainUsage.readToolCalls++;
     } else {
       directRwkv.toolCalls++;
     }
@@ -718,8 +898,10 @@ export function installRwkvSubagentCommand(pi: ExtensionAPI, hostCwd: string, in
     lastCtx = ctx;
     refreshHud(ctx);
     const currentSubs = manager?.list().length ?? 0;
-    if (enabled && currentSubs > subagentsCountAtTurnStart) {
+    const currentBatches = batchHistory.length;
+    if (enabled && (currentSubs > subagentsCountAtTurnStart || currentBatches > batchRunsAtTurnStart)) {
       subagentsCountAtTurnStart = currentSubs;
+      batchRunsAtTurnStart = currentBatches;
       const report = buildMarkdownReport();
       if ((ctx as { hasUI?: boolean }).hasUI) {
         pi.sendMessage({ customType: "rwkv-subagent-report", content: report, display: true });

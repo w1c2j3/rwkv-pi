@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
 export type ThinkingHistoryMode = "strip-all" | "keep-last-1" | "full";
+export type ThinkingModeOverride = "auto" | "full" | "off";
 export type RwkvBackend = "lightning" | "irwkv" | "openai";
 
 /** True for raw text-continuation RWKV engines that use the shared client renderer and parser. */
@@ -41,6 +42,8 @@ export interface RwkvConfig {
   historyMode: "auto-fold" | "full" | "epoch" | "worklist" | "working-set";
   /** How prior assistant `<think>` blocks are replayed (`RWKV_THINKING_HISTORY`, default `full`): `full` keeps past `<think>` in history; `keep-last-1` keeps only the most recent turn's `<think>`; `strip-all` clears completed `<think>` to `<think></think>`. */
   thinkingHistory: ThinkingHistoryMode;
+  /** Optional override for turn thinking prefix (`RWKV_THINKING_MODE`: `auto` | `full` | `off`). Unset preserves request `chat_template_kwargs`. */
+  thinkingMode?: ThinkingModeOverride;
   /** Exact RWKV token budget per tool result before head/tail truncation + spill (`RWKV_RESULT_TOKEN_BUDGET`, default 3000; 0 disables). */
   resultTokenBudget?: number;
   /** Optional auto-fold token thresholds for long-context models (`RWKV_AUTOFOLD_BUDGET_TOKENS`, `RWKV_AUTOFOLD_TARGET_TOKENS`, `RWKV_AUTOFOLD_HARD_CAP_TOKENS`); unset preserves legacy 13500/9000/14500 defaults. */
@@ -180,6 +183,10 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
   if (!["auto-fold", "full", "epoch", "worklist", "working-set"].includes(historyMode)) throw new Error("RWKV_HISTORY_MODE must be auto-fold, full, epoch, worklist, or working-set.");
   const thinkingHistory = env.RWKV_THINKING_HISTORY?.trim() || "full";
   if (!["strip-all", "keep-last-1", "full"].includes(thinkingHistory)) throw new Error("RWKV_THINKING_HISTORY must be strip-all, keep-last-1, or full.");
+  const thinkingModeRaw = env.RWKV_THINKING_MODE?.trim() || undefined;
+  if (thinkingModeRaw && !["auto", "full", "off"].includes(thinkingModeRaw)) {
+    throw new Error("RWKV_THINKING_MODE must be auto, full, or off.");
+  }
   const resultTokenBudget = envInteger(env, "RWKV_RESULT_TOKEN_BUDGET", 3000, 0);
   const autoFoldBudgetTokens = env.RWKV_AUTOFOLD_BUDGET_TOKENS?.trim() ? positiveInteger("RWKV_AUTOFOLD_BUDGET_TOKENS", 13500) : undefined;
   const autoFoldTargetTokens = env.RWKV_AUTOFOLD_TARGET_TOKENS?.trim() ? positiveInteger("RWKV_AUTOFOLD_TARGET_TOKENS", 9000) : undefined;
@@ -244,6 +251,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RwkvConfig {
     toolTolerance: toleranceRaw === "1",
     historyMode: historyMode as RwkvConfig["historyMode"],
     thinkingHistory: thinkingHistory as ThinkingHistoryMode,
+    ...(thinkingModeRaw ? { thinkingMode: thinkingModeRaw as ThinkingModeOverride } : {}),
     resultTokenBudget,
     ...(autoFoldBudgetTokens !== undefined ? { autoFoldBudgetTokens } : {}),
     ...(autoFoldTargetTokens !== undefined ? { autoFoldTargetTokens } : {}),

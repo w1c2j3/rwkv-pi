@@ -23,7 +23,14 @@ export async function budgetRwkvRequest(
   // RWKV prompts are measured only with the Lightning-native tokenizer, on the exact rendered continuation text.
   if (!isContinuationBackend(config.backend)) throw new Error("RWKV token budgets use the Lightning-native tokenizer; set RWKV_BACKEND=lightning or irwkv.");
   signal.throwIfAborted();
-  const renderedPrompt = promptForRequest(request, config.toolFormat === "json" ? "json" : "xml").prompt;
+  const thinkingOverride = config.thinkingMode === "auto"
+    ? "auto"
+    : config.thinkingMode === "full"
+      ? true
+      : config.thinkingMode === "off"
+        ? false
+        : undefined;
+  const renderedPrompt = promptForRequest(request, config.toolFormat === "json" ? "json" : "xml", thinkingOverride).prompt;
   const inputTokens = await countFast(renderedPrompt, config, fetcher, signal);
   depositPendingPromptCount(config, renderedPrompt, inputTokens);
   const outputTokens = Math.min(desired, config.maxTokens, config.contextWindow - inputTokens);

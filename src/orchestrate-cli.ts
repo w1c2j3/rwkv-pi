@@ -6,11 +6,11 @@ import { dirname, join, resolve } from "node:path";
 import { loadEnvFile } from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { readConfig } from "./config.js";
+import { SUBAGENT_CONTROL_TOOLS } from "./orchestrator-extension.js";
 import { subagentLimits, subagentRoot } from "./subagents.js";
 import { readTeacherConfig } from "./teacher.js";
 
-const ORCHESTRATOR_TOOLS = ["read", "grep", "find", "ls", "subagent_plan",
-  "subagent_start", "subagent_status", "subagent_wait", "subagent_diff", "subagent_apply", "subagent_cancel", "project_participation"];
+const ORCHESTRATOR_TOOLS = ["read", "grep", "find", "ls", ...SUBAGENT_CONTROL_TOOLS];
 
 /** The server's own context length when its /models reports one (vLLM max_model_len and similar). */
 async function serverContext(baseUrl: string, apiKey: string, modelId: string): Promise<number | undefined> {

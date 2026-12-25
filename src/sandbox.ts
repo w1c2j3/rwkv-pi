@@ -85,11 +85,52 @@ export class WorkspaceSandbox {
       const binary = hostBinary(name);
       if (binary) { this.prefix.push("--ro-bind", binary, `/opt/rwkv-pi/bin/${name}`); this.searchBinaries.add(name); }
     }
+    // Optional opt-in read-only user toolchains (e.g., pytest venv, rustc/cargo, portable JDK/sqlite3)
+    // for offline multilingual RL verification inside the same --unshare-all --cap-drop ALL namespace.
+    const extraPathDirs: string[] = [];
+    const seenRoBinds = new Set<string>(["/usr", "/bin", "/lib", "/lib64", "/etc/alternatives", ...jdkConfig]);
+    const extraRoRaw = process.env.RWKV_SANDBOX_EXTRA_RO_BINDS?.trim();
+    if (extraRoRaw) {
+      for (const raw of extraRoRaw.split(delimiter).map((s) => s.trim()).filter(Boolean)) {
+        if (existsSync(raw)) {
+          const rp = realpathSync(raw);
+          if (!seenRoBinds.has(rp)) {
+            seenRoBinds.add(rp);
+            this.prefix.push("--ro-bind", rp, rp);
+          }
+        }
+      }
+    }
+    const extraBinRaw = process.env.RWKV_SANDBOX_EXTRA_BIN_DIRS?.trim();
+    if (extraBinRaw) {
+      for (const raw of extraBinRaw.split(delimiter).map((s) => s.trim()).filter(Boolean)) {
+        if (existsSync(raw)) {
+          const rp = realpathSync(raw);
+          if (!seenRoBinds.has(rp)) {
+            seenRoBinds.add(rp);
+            this.prefix.push("--ro-bind", rp, rp);
+          }
+          extraPathDirs.push(rp);
+        }
+      }
+    }
+    const sandboxPath = [...extraPathDirs, "/opt/rwkv-pi/bin", "/usr/local/bin", "/usr/bin", "/bin"].join(":");
     this.prefix.push(
       "--bind", resolve(hostCwd), this.cwd, "--clearenv",
-      "--setenv", "HOME", "/home/sandbox", "--setenv", "PATH", "/opt/rwkv-pi/bin:/usr/local/bin:/usr/bin:/bin",
+      "--setenv", "HOME", "/home/sandbox", "--setenv", "PATH", sandboxPath,
       "--setenv", "LANG", "C.UTF-8",
     );
+    const extraEnvRaw = process.env.RWKV_SANDBOX_EXTRA_ENV?.trim();
+    if (extraEnvRaw) {
+      const allowedEnvKeys = new Set(["CARGO_HOME", "RUSTUP_HOME", "JAVA_HOME", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE"]);
+      for (const entry of extraEnvRaw.split(";").map((s) => s.trim()).filter(Boolean)) {
+        const eq = entry.indexOf("=");
+        if (eq <= 0) continue;
+        const k = entry.slice(0, eq).trim();
+        const v = entry.slice(eq + 1);
+        if (allowedEnvKeys.has(k)) this.prefix.push("--setenv", k, v);
+      }
+    }
   }
 
   private dockerPrefix(hostCwd: string, env: TaskEnvironment, spillHostDir?: string): string[] {

@@ -1,7 +1,7 @@
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { parseTree, getNodeValue, type Node, type ParseError } from "jsonc-parser";
 import { randomUUID } from "node:crypto";
-import { STOP_TEXTS, type ToolFormat } from "./prompt.js";
+import { STOP_TEXTS, type ThinkingMode, type ToolFormat } from "./prompt.js";
 
 const ajv = new Ajv2020({ strict: false, allErrors: false });
 const stopLookbehind = Math.max(...STOP_TEXTS.map(stop => stop.length));
@@ -256,6 +256,8 @@ export class ContinuationParser {
   private rawBytes = 0;
   private thinkStart = -1;
   private thinkEnd = -1;
+  private autoDecided: "pending" | "think" | "direct" = "pending";
+  private autoLeadOffset = 0;
   private reasonSent = 0;
   private textSent = 0;
   private lastChunkLen = 0;
@@ -263,8 +265,12 @@ export class ContinuationParser {
   private scanLineOffset = 0;
   private scanFence: FenceState | undefined;
   private cachedCallStart: number | undefined;
-  constructor(private thinking: boolean, private tools: any[], private choice: any = "auto", private format: ToolFormat = "xml", private recover = false) {}
-  get inThinking(): boolean { return this.thinking && this.thinkEnd < 0; }
+  constructor(private thinking: ThinkingMode, private tools: any[], private choice: any = "auto", private format: ToolFormat = "xml", private recover = false) {}
+  get inThinking(): boolean {
+    if (this.thinking === true) return this.thinkEnd < 0;
+    if (this.thinking === "auto") return this.autoDecided === "think" && this.thinkEnd < 0;
+    return false;
+  }
   private callStart(text: string, allowIncremental = true): number | undefined {
     if (!allowIncremental) {
       return this.format === "json" ? jsonCallStart(text) : callStart(text, true);
@@ -296,8 +302,54 @@ export class ContinuationParser {
     }
     return undefined;
   }
-  private split() {
+  private split(flushing = false) {
     if (!this.thinking) return { reasoning: "", text: this.raw, open: false };
+    if (this.thinking === "auto") {
+      if (this.autoDecided === "pending") {
+        const ws = this.raw.match(/^[ \t]*/)?.[0].length ?? 0;
+        const tail = this.raw.slice(ws);
+        if (!tail.length) {
+          if (!flushing) return { reasoning: "", text: "", open: false };
+          this.autoDecided = "direct";
+          this.autoLeadOffset = ws;
+        } else if ("<think>".startsWith(tail) && tail.length < 7 && !flushing) {
+          return { reasoning: "", text: "", open: false };
+        } else if (tail.startsWith("<think>") || tail.startsWith("<think ")) {
+          this.autoDecided = "think";
+          this.autoLeadOffset = ws;
+        } else {
+          this.autoDecided = "direct";
+          this.autoLeadOffset = ws;
+        }
+      }
+      if (this.autoDecided === "direct") {
+        return { reasoning: "", text: this.raw.slice(this.autoLeadOffset), open: false };
+      }
+      // autoDecided === "think": `this.raw` has `<think...>` starting at `this.autoLeadOffset`
+      if (this.thinkStart < 0) {
+        const idx = this.raw.indexOf(">", this.autoLeadOffset + 6);
+        if (idx >= 0 && !(idx >= 7 && this.raw.slice(idx - 7, idx + 1) === "</think>")) {
+          this.thinkStart = idx;
+        }
+      }
+      if (this.thinkStart >= 0 && this.thinkEnd < 0) {
+        const minRawIdx = this.thinkStart + 1;
+        const searchFrom = Math.max(minRawIdx, this.raw.length - 8 - this.lastChunkLen);
+        const rawIdx = this.raw.indexOf("</think>", searchFrom);
+        if (rawIdx >= minRawIdx) this.thinkEnd = rawIdx;
+      }
+      if (this.thinkStart < 0) return { reasoning: "", text: "", open: true };
+      if (this.thinkEnd < 0) {
+        const hold = Math.max(8, stopLookbehind);
+        const safeEnd = Math.max(this.thinkStart + 1, this.raw.length - hold);
+        return { reasoning: this.raw.slice(this.thinkStart + 1, safeEnd), text: "", open: true };
+      }
+      return {
+        reasoning: this.raw.slice(this.thinkStart + 1, Math.max(this.thinkStart + 1, this.thinkEnd)),
+        text: this.raw.slice(this.thinkEnd + 8).replace(/^\n/, ""),
+        open: false,
+      };
+    }
     const prefixLen = 6; // "<think".length
     if (this.thinkStart < 0) {
       if (this.raw.startsWith("</think>")) {
@@ -355,10 +407,14 @@ export class ContinuationParser {
     if (matchedStop !== undefined) {
       if (reason !== "stop" || !STOP_TEXTS.includes(matchedStop) || !this.raw.endsWith(matchedStop)) throw new Error("Invalid native stop metadata.");
       this.raw = this.raw.slice(0, -matchedStop.length);
-      if (this.thinkEnd >= 0 && this.thinkEnd - 6 + 8 > this.raw.length) this.thinkEnd = -1;
+      if (this.thinking === "auto") {
+        if (this.thinkEnd >= 0 && this.thinkEnd + 8 > this.raw.length) this.thinkEnd = -1;
+      } else if (this.thinkEnd >= 0 && this.thinkEnd - 6 + 8 > this.raw.length) {
+        this.thinkEnd = -1;
+      }
     }
     this.lastChunkLen = this.raw.length;
-    const { reasoning, text, open } = this.split();
+    const { reasoning, text, open } = this.split(true);
     const start = this.callStart(text, false);
     if (open && reason !== "length") throw new Error("Unclosed reasoning block.");
     if (start !== undefined && reason !== "stop") throw new Error("Truncated tool call; execution refused.");
@@ -380,10 +436,17 @@ export class ContinuationParser {
     if (!calls.length && (this.choice === "required" || (typeof this.choice === "object" && this.choice !== null)) && reason === "stop") throw new Error("Required tool call missing.");
     const deltas: Record<string, unknown>[] = [];
     if (open) {
-      const full = "<think" + this.raw, pos = full.indexOf(">");
-      if (pos >= 6 && full.slice(6, pos).trim() === "") {
-        const rest = full.slice(pos + 1 + this.reasonSent);
-        if (rest) deltas.push({ reasoning_content: rest });
+      if (this.thinking === "auto") {
+        if (this.thinkStart >= 0) {
+          const rest = this.raw.slice(this.thinkStart + 1 + this.reasonSent);
+          if (rest) deltas.push({ reasoning_content: rest });
+        }
+      } else {
+        const full = "<think" + this.raw, pos = full.indexOf(">");
+        if (pos >= 6 && full.slice(6, pos).trim() === "") {
+          const rest = full.slice(pos + 1 + this.reasonSent);
+          if (rest) deltas.push({ reasoning_content: rest });
+        }
       }
     } else if (reasoning.length > this.reasonSent) {
       deltas.push({ reasoning_content: reasoning.slice(this.reasonSent) });

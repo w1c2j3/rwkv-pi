@@ -1,5 +1,7 @@
 import type { Subagent, SubagentSpec } from "./subagents.js";
 
+export const MAX_PLAN_STEPS = 64;
+
 export interface PlannedStep extends SubagentSpec { name: string; write: boolean; dependsOn?: string[] }
 /** A plan is concrete dispatch data, not an extra user approval step. */
 export class SubagentPlan {
@@ -7,7 +9,7 @@ export class SubagentPlan {
   current?: { id: string; goal: string; steps: PlannedStep[]; executions: Record<string, string> };
   set(goal: string, steps: PlannedStep[], agents: Subagent[]) {
     if (agents.some(a => !a.finishedAt)) throw new Error("Wait for or cancel running subagents before changing the plan.");
-    if (!goal.trim() || !steps.length || steps.length > 16) throw new Error("Give a concrete goal and 1–16 steps.");
+    if (!goal.trim() || !steps.length || steps.length > MAX_PLAN_STEPS) throw new Error(`Give a concrete goal and 1–${MAX_PLAN_STEPS} steps.`);
     const seen = new Set<string>();
     for (const s of steps) {
       if (!s.name.trim() || !s.task.trim() || seen.has(s.name)) throw new Error("Each planned step needs a distinct name and complete task.");
@@ -19,10 +21,11 @@ export class SubagentPlan {
   }
   reset() { this.current = undefined; }
   /** Mark a completed-but-unapplied write step as rejected so it can be re-dispatched cleanly without wiping the plan. */
-  reject(name: string): void {
+  reject(name: string): boolean {
     const p = this.current;
-    if (!p || !Object.hasOwn(p.executions, name)) return;
+    if (!p || !Object.hasOwn(p.executions, name)) return false;
     delete p.executions[name];
+    return true;
   }
   prepare(names: string[] | undefined, agents: Subagent[]): PlannedStep[] {
     const p = this.current;

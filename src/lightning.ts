@@ -555,7 +555,14 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
     if (typeof init?.body !== "string") throw new Error("Expected serialized chat request.");
     const chat = JSON.parse(init.body);
     const format = config.toolFormat === "json" ? "json" : "xml";
-    const { prompt, thinking } = promptForRequest(chat, format);
+    const thinkingOverride = config.thinkingMode === "auto"
+      ? "auto"
+      : config.thinkingMode === "full"
+        ? true
+        : config.thinkingMode === "off"
+          ? false
+          : undefined;
+    const { prompt, thinking } = promptForRequest(chat, format, thinkingOverride);
     const count = consumePendingPromptCount(config, prompt) ?? await countFast(prompt, config, fetcher, init.signal);
     const max = Math.min(chat.max_tokens ?? config.maxTokens, config.maxTokens, config.contextWindow - count);
     if (!Number.isSafeInteger(max) || max < 1) throw new Error("RWKV context exhausted; input truncation is disabled.");
@@ -639,9 +646,9 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
             activeReader,
             activeParser,
             {
-              detectThinkingLoop: thinking,
+              detectThinkingLoop: Boolean(thinking),
               detectProseLoop: true,
-              bufferThinking: thinking,
+              bufferThinking: Boolean(thinking),
               maxThinkingTokens,
               vocabPath: config.vocabPath,
               streamIdleTimeoutMs,
@@ -684,7 +691,9 @@ export function lightningFetch(config: RwkvConfig, fetcher: typeof fetch): typeo
               : trimRepeatedThinking(outcome.thinkBody ?? "");
             // Emit ONLY the finalized thinking so pi-ai history, StallDetector, and prefix cache stay byte-identical.
             if (trimmedThink) send(chunk({ reasoning_content: trimmedThink }));
-            closedThink = `>${trimmedThink}</think>\n`;
+            closedThink = thinking === "auto"
+              ? ` <think>${trimmedThink}</think>\n`
+              : `>${trimmedThink}</think>\n`;
             const [thinkTok, combinedPrefill] = await Promise.all([
               countFast(closedThink, config, fetcher, init.signal),
               countFast(prompt + closedThink, config, fetcher, init.signal),

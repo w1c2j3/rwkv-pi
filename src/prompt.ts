@@ -2,6 +2,7 @@
 export const PROMPT_VERSION = "rwkv-pi-xml-continuation-v3";
 export const JSON_PROMPT_VERSION = "rwkv-pi-json-continuation-v1";
 export type ToolFormat = "xml" | "json";
+export type ThinkingMode = boolean | "auto";
 export const promptVersion = (format: ToolFormat = "xml") => format === "json" ? JSON_PROMPT_VERSION : PROMPT_VERSION;
 export function formatForPromptVersion(version: string): ToolFormat {
   if (version === PROMPT_VERSION) return "xml";
@@ -27,7 +28,7 @@ function text(content: unknown): string {
   throw new Error("RWKV continuation accepts text messages only.");
 }
 
-export function renderPrompt(messages: Message[], tools: unknown[] = [], thinking = false, generation = true, format: ToolFormat = "xml"): string {
+export function renderPrompt(messages: Message[], tools: unknown[] = [], thinking: ThinkingMode = false, generation = true, format: ToolFormat = "xml"): string {
   if (!messages.length) throw new Error("Empty conversation.");
   const system = collapseBlock(messages.filter(m => m.role === "system").map(m => text(m.content).trim()).filter(Boolean).join("\n"));
   let output = "";
@@ -60,18 +61,30 @@ export function renderPrompt(messages: Message[], tools: unknown[] = [], thinkin
         else parts.push(`<tool_call>${JSON.stringify({ name: f.name, arguments: args })}</tool_call>`);
       }
       if (jsonCalls.length) parts.push(JSON.stringify(jsonCalls.length === 1 ? jsonCalls[0] : jsonCalls));
-      // A tool-only turn must extend the generation prefix verbatim. An extra
-      // newline here merges its final token (11 -> 261), defeating prefix reuse.
-      output += `Assistant: <think>${reasoning}</think>\n${parts.join("\n")}\n\n`;
+      if (thinking === "auto" && !reasoning) {
+        output += `Assistant: ${parts.join("\n")}\n\n`;
+      } else {
+        // A tool-only turn must extend the generation prefix verbatim. An extra
+        // newline here merges its final token (11 -> 261), defeating prefix reuse.
+        output += `Assistant: <think>${reasoning}</think>\n${parts.join("\n")}\n\n`;
+      }
     } else throw new Error(`Unsupported role: ${m.role}`);
   }
-  if (generation) output += thinking ? "Assistant: <think" : "Assistant: <think></think>\n";
+  if (generation) output += thinking === "auto" ? "Assistant:" : thinking ? "Assistant: <think" : "Assistant: <think></think>\n";
   return output;
 }
 
-export function promptForRequest(request: Record<string, any>, format: ToolFormat = "xml"): { prompt: string; thinking: boolean } {
+export function promptForRequest(
+  request: Record<string, any>,
+  format: ToolFormat = "xml",
+  thinkingOverride?: ThinkingMode,
+): { prompt: string; thinking: ThinkingMode } {
   if (!Array.isArray(request.messages)) throw new Error("Missing chat messages.");
   const kwargs = request.chat_template_kwargs ?? {};
-  const thinking = kwargs.thinking ?? kwargs.fake_cot_mode === false;
+  const thinking: ThinkingMode = thinkingOverride !== undefined
+    ? thinkingOverride
+    : kwargs.thinking === "auto" || kwargs.thinking_mode === "auto"
+      ? "auto"
+      : Boolean(kwargs.thinking ?? kwargs.fake_cot_mode === false);
   return { prompt: renderPrompt(request.messages, request.tools ?? [], thinking, true, format), thinking };
 }
